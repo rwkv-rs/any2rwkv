@@ -13,6 +13,8 @@ public import Proofs.SampleComplexity
 #print axioms Proofs.gradient_descent_min_iterate
 #print axioms Proofs.gradient_descent_PL
 #print axioms Proofs.multistage_homotopy_bound
+#print axioms Proofs.uniform_affine_recurrence_bound
+#print axioms Proofs.uniform_homotopy_suboptimality
 
 #print axioms Proofs.gdn_delta_eq_rwkv7_dplr
 #print axioms Proofs.rwkv_unreachable_decay_measure
@@ -27,6 +29,12 @@ public import Proofs.SampleComplexity
 #print axioms Proofs.silu_canonical_gate_positive_error
 #print axioms Proofs.residual_absorption_monotone
 #print axioms Proofs.residual_network_error
+#print axioms Proofs.student_prefix_distillation_error
+#print axioms Proofs.student_prefix_distillation_ceiling
+#print axioms Proofs.student_prefix_distillation_ceiling_strict
+#print axioms Proofs.static_attention_rank_bound
+#print axioms Proofs.static_attention_identity_lower_bound
+#print axioms Proofs.static_attention_identity_lower_bound_tight
 
 #print axioms Proofs.sample_matrix_nonzero_kernel
 #print axioms Proofs.linear_identifiability_sample_lower_bound
@@ -34,6 +42,18 @@ public import Proofs.SampleComplexity
 #print axioms Proofs.empirical_mean_mse
 #print axioms Proofs.empirical_mean_sample_lower_bound
 #print axioms Proofs.coordinate_empirical_mean_sample_lower_bound
+#print axioms Proofs.le_cam_two_point
+#print axioms Proofs.finite_overlap_eq_one_sub_total_variation
+#print axioms Proofs.finite_product_overlap
+#print axioms Proofs.signed_reveal_moments
+#print axioms Proofs.signed_reveal_sample_overlap
+#print axioms Proofs.signed_reveal_observation_variance
+#print axioms Proofs.signed_reveal_minimax_one_dimensional
+#print axioms Proofs.signed_reveal_minimax_one_dimensional_sample_lower_bound
+#print axioms Proofs.signed_reveal_joint_mass_normalized
+#print axioms Proofs.signed_reveal_minimax
+#print axioms Proofs.signed_reveal_minimax_sample_lower_bound
+#print axioms Proofs.bounded_loss_hoeffding
 #print axioms Proofs.hoeffding_union_threshold
 #print axioms Proofs.finite_class_deviation_bound
 #print axioms Proofs.distillation_erm_excess_risk
@@ -41,3 +61,12 @@ public import Proofs.SampleComplexity
 #print axioms Proofs.distillation_cover_excess_risk
 #print axioms Proofs.least_squares_expected_risk
 #print axioms Proofs.least_squares_sample_complexity
+#print axioms Proofs.ridge_effective_dimensions
+#print axioms Proofs.ridge_effective_dimension_strict
+#print axioms Proofs.ridge_effective_dimension_lt_of_spectrum_lt
+#print axioms Proofs.ridge_variance_dimension_strict
+#print axioms Proofs.ridge_expected_prediction_risk
+#print axioms Proofs.ridge_variance_le_effective_dimension
+#print axioms Proofs.ridge_variance_budget_iff
+#print axioms Proofs.ridge_sample_complexity
+#print axioms Proofs.ridge_threshold_strictly_smaller
