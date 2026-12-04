@@ -4,6 +4,8 @@ public import Proofs.Convergence
 public import Mathlib.Data.Matrix.Mul
 public import Mathlib.MeasureTheory.Measure.Lebesgue.Basic
 public import Mathlib.Analysis.SpecialFunctions.Log.Basic
+public import Mathlib.Analysis.InnerProductSpace.PiL2
+public import Mathlib.LinearAlgebra.Matrix.Rank
 import Mathlib.Tactic
 
 /-! Exact recurrence transfers and bounds on the errors of approximate transfers. -/
@@ -377,6 +379,126 @@ theorem residual_network_error (source target : ℕ → E → E) (hS hT : ℕ �
   have hzero : err 0 = 0 := by simp [err, hinit]
   simpa only [hzero, zero_mul, zero_add, err] using h
 
+/-- A student-prefix fit with contractive incoming drift retains the finite geometric factor. -/
+theorem student_prefix_distillation_error (hS hT : ℕ → E) (hinit : hS 0 = hT 0)
+    {alpha eps : ℝ} (halpha : alpha ∈ Ico (0 : ℝ) 1) (depth : ℕ)
+    (hstep : ∀ i < depth, ‖hS (i + 1) - hT (i + 1)‖ ≤ alpha * ‖hS i - hT i‖ + eps) :
+    ‖hS depth - hT depth‖ ≤ eps * (1 - alpha ^ depth) / (1 - alpha) := by
+  simpa [hinit] using uniform_affine_recurrence_bound
+    (fun i => ‖hS i - hT i‖) halpha depth hstep
+
+theorem student_prefix_distillation_ceiling {alpha eps : ℝ}
+    (halpha : alpha ∈ Ico (0 : ℝ) 1) (heps : 0 ≤ eps) (depth : ℕ) :
+    eps * (1 - alpha ^ depth) / (1 - alpha) ≤ eps / (1 - alpha) := by
+  exact div_le_div_of_nonneg_right
+    (mul_le_of_le_one_right heps (sub_le_self _ (pow_nonneg halpha.1 _)))
+    (sub_nonneg.mpr halpha.2.le)
+
+theorem student_prefix_distillation_ceiling_strict {alpha eps : ℝ}
+    (halpha : alpha ∈ Ioo (0 : ℝ) 1) (heps : 0 < eps) (depth : ℕ) :
+    eps * (1 - alpha ^ depth) / (1 - alpha) < eps / (1 - alpha) := by
+  apply div_lt_div_of_pos_right _ (sub_pos.mpr halpha.2)
+  exact mul_lt_of_lt_one_right heps (sub_lt_self _ (pow_pos halpha.1 _))
+
 end Residuals
+
+section Retrieval
+
+/-- Squared Frobenius norm in the standard coordinate bases. -/
+noncomputable def frobeniusSq {ι κ : Type*} [Fintype ι] [Fintype κ] (A : Matrix ι κ ℝ) : ℝ :=
+  ∑ i, ∑ j, A i j ^ 2
+
+theorem static_attention_rank_bound {T m : ℕ} (Q K : Matrix (Fin T) (Fin m) ℝ) :
+    (Q * K.transpose).rank ≤ m := by
+  simpa using (Matrix.rank_mul_le_left Q K.transpose).trans Q.rank_le_card_width
+
+/-- Kernel directions of the key map retain their full error under identity retrieval. -/
+theorem static_attention_identity_lower_bound {T m : ℕ}
+    (Q K : Matrix (Fin T) (Fin m) ℝ) :
+    (T : ℝ) - m ≤ frobeniusSq (1 - Q * K.transpose) := by
+  classical
+  let V := EuclideanSpace ℝ (Fin T)
+  let key : V →ₗ[ℝ] (Fin m → ℝ) :=
+    K.transpose.mulVecLin.comp (WithLp.linearEquiv 2 ℝ (Fin T → ℝ)).toLinearMap
+  let S := LinearMap.ker key
+  let b := stdOrthonormalBasis ℝ S
+  let u (j : Fin (Module.finrank ℝ S)) : V := b j
+  let A := 1 - Q * K.transpose
+  have hu : Orthonormal ℝ u := b.orthonormal
+  have hdim : T ≤ m + Module.finrank ℝ S := by
+    have h := key.finrank_range_add_finrank_ker
+    rw [finrank_euclideanSpace_fin] at h
+    have hr := key.range.finrank_le
+    rw [Module.finrank_pi, Fintype.card_fin] at hr
+    change T ≤ m + Module.finrank ℝ (LinearMap.ker key)
+    omega
+  have hkernel (j : Fin (Module.finrank ℝ S)) :
+      K.transpose.mulVec (u j).ofLp = 0 := LinearMap.mem_ker.mp (b j).property
+  have hfixed (j : Fin (Module.finrank ℝ S)) : A.mulVec (u j).ofLp = (u j).ofLp := by
+    dsimp only [A]
+    rw [Matrix.sub_mulVec, Matrix.one_mulVec, ← Matrix.mulVec_mulVec, hkernel,
+      Matrix.mulVec_zero, sub_zero]
+  have hrow (i : Fin T) : (∑ j, (u j i) ^ 2) ≤ ∑ k, A i k ^ 2 := by
+    let row : V := WithLp.toLp 2 (A i)
+    have h := hu.sum_inner_products_le (s := univ) row
+    have hinner (j : Fin (Module.finrank ℝ S)) : ⟪u j, row⟫_ℝ = u j i := by
+      rw [EuclideanSpace.inner_eq_star_dotProduct]
+      rw [star_trivial]
+      exact congrFun (hfixed j) i
+    rw [EuclideanSpace.real_norm_sq_eq] at h
+    simpa only [hinner, Real.norm_eq_abs, sq_abs] using h
+  have hnorm (j : Fin (Module.finrank ℝ S)) : ∑ i, (u j i) ^ 2 = 1 := by
+    rw [← EuclideanSpace.real_norm_sq_eq, hu.norm_eq_one, one_pow]
+  calc
+    _ ≤ (Module.finrank ℝ S : ℝ) := by
+      have hr : (T : ℝ) ≤ (m : ℝ) + (Module.finrank ℝ S : ℝ) := by exact_mod_cast hdim
+      linarith
+    _ = ∑ j, ∑ i, (u j i) ^ 2 := by simp [hnorm]
+    _ = ∑ i, ∑ j, (u j i) ^ 2 := sum_comm
+    _ ≤ _ := sum_le_sum (fun i _ => hrow i)
+
+/-- The first m coordinate vectors attain the lower bound. -/
+theorem static_attention_identity_lower_bound_tight {T m : ℕ} (hm : m ≤ T) :
+    let Q : Matrix (Fin T) (Fin m) ℝ := fun i j => if i.val = j.val then 1 else 0
+    frobeniusSq (1 - Q * Q.transpose) = (T : ℝ) - m := by
+  classical
+  dsimp
+  let Q : Matrix (Fin T) (Fin m) ℝ := fun i j => if i.val = j.val then 1 else 0
+  change frobeniusSq (1 - Q * Q.transpose) = _
+  have hprod (i j : Fin T) : (Q * Q.transpose) i j =
+      if i = j ∧ i.val < m then 1 else 0 := by
+    rw [Matrix.mul_apply]
+    by_cases hi : i.val < m
+    · rw [sum_eq_single (⟨i.val, hi⟩ : Fin m)]
+      · rw [Matrix.transpose_apply]
+        simp [Q, hi, Fin.ext_iff, eq_comm]
+      · intro k _ hk
+        have hne : i.val ≠ k.val := fun h => hk (Fin.ext h.symm)
+        simp [Q, hne]
+      · simp
+    · have hz (k : Fin m) : i.val ≠ k.val := fun h => hi (h ▸ k.isLt)
+      simp [Q, hz, hi]
+  have hres (i j : Fin T) : ((1 - Q * Q.transpose : Matrix (Fin T) (Fin T) ℝ) i j) ^ 2 =
+      if i = j ∧ m ≤ i.val then 1 else 0 := by
+    rw [Matrix.sub_apply, Matrix.one_apply, hprod]
+    by_cases hij : i = j
+    · subst j
+      by_cases hi : i.val < m
+      · simp [hi, hi.not_ge]
+      · simp [hi, Nat.le_of_not_gt hi]
+    · simp [hij]
+  simp_rw [frobeniusSq, hres]
+  have hsum (i : Fin T) : (∑ j : Fin T, if i = j ∧ m ≤ i.val then (1 : ℝ) else 0) =
+      if m ≤ i.val then 1 else 0 := by
+    by_cases hi : m ≤ i.val <;> simp [hi]
+  rw [sum_congr rfl (fun i _ => hsum i)]
+  rw [Fin.sum_univ_eq_sum_range (fun i : ℕ => if m ≤ i then (1 : ℝ) else 0)]
+  conv_lhs => rw [← Nat.add_sub_of_le hm, sum_range_add]
+  have hz : (∑ x ∈ range m, if m ≤ x then (1 : ℝ) else 0) = 0 :=
+    sum_eq_zero (fun i hi => ite_eq_right (not_le_of_gt (mem_range.mp hi)))
+  rw [hz, zero_add]
+  simp [Nat.cast_sub hm]
+
+end Retrieval
 
 end Proofs

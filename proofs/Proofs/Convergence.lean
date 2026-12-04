@@ -234,4 +234,60 @@ theorem multistage_homotopy_bound (gap Delta rho : ℕ → ℝ)
   rw [← mul_add]
   exact hstage i
 
+/-- Keep the finite geometric factor when the multiplier and perturbation are uniform. -/
+theorem uniform_affine_recurrence_bound (err : ℕ → ℝ) {rho shock : ℝ}
+    (hrho : rho ∈ Set.Ico (0 : ℝ) 1) (K : ℕ)
+    (hstep : ∀ k < K, err (k + 1) ≤ rho * err k + shock) :
+    err K ≤ rho ^ K * err 0 + shock * (1 - rho ^ K) / (1 - rho) := by
+  have hden : 1 - rho ≠ 0 := sub_ne_zero.mpr hrho.2.ne'
+  induction K with
+  | zero => simp
+  | succ k ih =>
+    have hprefix := ih (fun j hj => hstep j (Nat.lt_succ_of_lt hj))
+    calc
+      _ ≤ rho * err k + shock := hstep k (Nat.lt_succ_self k)
+      _ ≤ rho * (rho ^ k * err 0 + shock * (1 - rho ^ k) / (1 - rho)) + shock :=
+        add_le_add_left (mul_le_mul_of_nonneg_left hprefix hrho.1) _
+      _ = _ := by rw [pow_succ]; field_simp; ring
+
+section UniformHomotopy
+
+variable {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E]
+
+/-- A uniform stage schedule controls the objective shock by the step length along the homotopy. -/
+theorem uniform_homotopy_suboptimality (source target : E) (gap Δ : ℕ → ℝ)
+    {K : ℕ} (hK : 0 < K) {rho M : ℝ} (hrho : rho ∈ Set.Ico (0 : ℝ) 1)
+    (hM : 0 ≤ M)
+    (hshock : ∀ k < K, Δ k ≤ M *
+      ‖homotopy source target ((k + 1 : ℕ) / (K : ℝ)) -
+        homotopy source target (k / (K : ℝ))‖)
+    (hstage : ∀ k < K, gap (k + 1) ≤ rho * (gap k + Δ k)) :
+    gap K ≤ rho ^ K * gap 0 + (rho / (1 - rho)) * (M * ‖target - source‖ / K) := by
+  have hKr : 0 < (K : ℝ) := by exact_mod_cast hK
+  let shock := M * ‖target - source‖ / (K : ℝ)
+  have hstep (k : ℕ) (hk : k < K) : gap (k + 1) ≤ rho * gap k + rho * shock := by
+    have hdist := (homotopy_lipschitz source target).dist_le_mul
+      ((k + 1 : ℕ) / (K : ℝ)) (k / (K : ℝ))
+    rw [dist_eq_norm, Real.dist_eq, Nat.cast_add, Nat.cast_one,
+      ← sub_div, add_sub_cancel_left, abs_of_nonneg (by positivity)] at hdist
+    have hΔ : Δ k ≤ shock := calc
+      _ ≤ _ := hshock k hk
+      _ ≤ M * (‖target - source‖ * (1 / (K : ℝ))) :=
+        mul_le_mul_of_nonneg_left (by
+          simpa only [Nat.cast_add, Nat.cast_one, coe_nnNorm] using hdist) hM
+      _ = shock := by simp [shock, div_eq_mul_inv, mul_assoc]
+    calc
+      _ ≤ rho * (gap k + Δ k) := hstage k hk
+      _ ≤ rho * (gap k + shock) :=
+        mul_le_mul_of_nonneg_left (add_le_add_right hΔ _) hrho.1
+      _ = _ := mul_add ..
+  refine (uniform_affine_recurrence_bound gap hrho K hstep).trans ?_
+  apply add_le_add_right
+  rw [div_mul_eq_mul_div]
+  apply div_le_div_of_nonneg_right _ (sub_nonneg.mpr hrho.2.le)
+  exact mul_le_of_le_one_right (mul_nonneg hrho.1 (by dsimp [shock]; positivity))
+    (sub_le_self _ (pow_nonneg hrho.1 _))
+
+end UniformHomotopy
+
 end Proofs
