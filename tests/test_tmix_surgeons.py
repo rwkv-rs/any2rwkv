@@ -1,0 +1,152 @@
+import pytest
+import torch
+from torch import nn
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention, Qwen3_5GatedDeltaNet
+from transformers.models.rwkv.configuration_rwkv import RwkvConfig
+from transformers.models.rwkv.modeling_rwkv import RwkvAttention
+
+from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, KDA2RWKVSurgeon, MLA2RWKVSurgeon
+from any2rwkv.tmix.gdn2rwkv import initialize_controls, rwkv_attention_reference
+from any2rwkv.tmix.gqa2rwkv import evaluate_gqa_recall, exact_gqa_attention
+from any2rwkv.tmix.kda2rwkv import kda_to_dplr
+from any2rwkv.tmix.qsa2gqa import DenseGQA
+from any2rwkv.tmix.qsa2rwkv import QSA2RWKVSurgeon
+from any2rwkv.utils import SurgeryIncompleteWarning
+
+
+@pytest.fixture(autouse=True, scope="module")
+def cpu_threads():
+    previous = torch.get_num_threads()
+    torch.set_num_threads(2)
+    yield
+    torch.set_num_threads(previous)
+
+
+@pytest.mark.parametrize("groups", [1, 2, 3])
+@torch.no_grad()
+def test_gdn_source_endpoint_and_canonical_contract(groups):
+    source = Qwen3_5GatedDeltaNet(
+        Qwen3_5TextConfig(
+            hidden_size=32,
+            num_hidden_layers=1,
+            layer_types=["linear_attention"],
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2 * groups,
+        ),
+        0,
+    ).eval()
+    hidden = torch.randn(2, 5, 32)
+    surgeon = GDN2RWKVSurgeon()
+    spec = surgeon.step0_load_architecture(source)
+    state = surgeon.step1_math_init(source, spec, hidden)
+    scaffold = state.module
+    assert spec.target.tmix_hidden_size == 256 * groups
+    torch.testing.assert_close(scaffold(hidden)[0], source(hidden), atol=1e-5, rtol=1e-3)
+    torch.testing.assert_close(
+        spec.target.k_proj.weight.reshape(2, groups, 128, 32),
+        spec.target.k_proj.weight.reshape(2, groups, 128, 32)[:, :1].expand(-1, groups, -1, -1),
+    )
+    with pytest.warns(SurgeryIncompleteWarning, match="source.conv1d.weight"):
+        surgeon.check_progress(state, spec)
+    scaffold.set_lambdas()
+    torch.testing.assert_close(
+        scaffold(hidden)[0], rwkv_attention_reference(spec.target, hidden)[0]
+    )
+    final = surgeon.step3_absorb_error(state, source, hidden)
+    assert surgeon.check_progress(final, spec, strict=True).is_complete
+
+
+def _gqa():
+    return Qwen3_5Attention(
+        Qwen3_5TextConfig(
+            hidden_size=32,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=256,
+        ),
+        0,
+    ).eval()
+
+
+@torch.no_grad()
+def test_gqa_value_split_exact_gate_and_recall():
+    source = _gqa()
+    hidden = torch.randn(2, 5, 32)
+    surgeon = GQA2RWKVSurgeon()
+    spec = surgeon.step0_load_architecture(source)
+    state = surgeon.step1_math_init(source, spec, hidden)
+    target = spec.target
+    torch.testing.assert_close(state.module(hidden)[0], exact_gqa_attention(source, hidden))
+    expected_values = source.v_proj(hidden).repeat(1, 1, 2)
+    torch.testing.assert_close(target.v_proj(hidden), expected_values)
+    source_gate = source.q_proj(hidden).reshape(2, 5, 2, 512)[..., 256:].flatten(-2).sigmoid()
+    torch.testing.assert_close((hidden @ target.g1).sigmoid() @ target.g2, source_gate)
+    state.module.set_lambdas()
+    torch.testing.assert_close(state.module(hidden)[0], rwkv_attention_reference(target, hidden)[0])
+    assert evaluate_gqa_recall(target, (8,))["teacher_recall_8_hit_at_1"] == 1
+    assert "E3_linear_q_nmse" in surgeon.run(source, hidden, mode="audit")[1].reports[0].metrics
+
+
+@torch.no_grad()
+def test_recall_probe_distinguishes_retrieval_from_a_collapsed_key():
+    target = RwkvAttention(RwkvConfig(hidden_size=128, head_size=128), 0)
+    initialize_controls(target)
+    target.r_proj.weight.copy_(torch.eye(128))
+    target.k_proj.weight.copy_(torch.eye(128))
+    assert evaluate_gqa_recall(target, (16,))["recall_16_hit_at_1"] == 1
+    target.k_proj.weight.zero_()
+    result = evaluate_gqa_recall(target, (16,))
+    assert result["recall_16_hit_at_1"] == 0
+    assert result["teacher_recall_16_hit_at_1"] == 1
+
+
+def test_sparse_to_dense_to_rwkv():
+    class Sparse(DenseGQA):
+        def forward(self, hidden):
+            return exact_gqa_attention(self, hidden) * 0.9
+
+    source = Sparse(_gqa())
+    _, result = QSA2RWKVSurgeon().run(source, torch.randn(2, 5, 32), mode="init_only", strict=True)
+    assert len(result.hops) == 2
+    assert result.hops[0].progress["final"].is_complete
+    assert "tmix_nmse" in result.hops[1].reports[-1].metrics
+
+
+def test_mla_latent_absorption_and_unaligned_contract():
+    source = nn.Module()
+    source.kv_a_proj_with_mqa = nn.Linear(32, 20, bias=False)
+    source.w_uk = nn.Linear(16, 128, bias=False)
+    source.w_uv = nn.Linear(16, 128, bias=False)
+    source.q_proj = nn.Linear(32, 128, bias=False)
+    source.o_proj = nn.Linear(128, 32, bias=False)
+    config = RwkvConfig(hidden_size=32, tmix_hidden_size=128, head_size=128)
+    with pytest.warns(SurgeryIncompleteWarning, match="a0"):
+        target, result = MLA2RWKVSurgeon(config).run(source)
+    torch.testing.assert_close(
+        target.k_proj.weight, source.w_uk.weight @ source.kv_a_proj_with_mqa.weight[:16]
+    )
+    assert set(result.progress["final"].resolved) == {f"{name}_proj.weight" for name in "rkvo"}
+
+
+def test_kda_diagonal_delta_update_and_unaligned_contract():
+    q, k, v = torch.randn(3, 8)
+    beta, log_decay = torch.rand(1), -torch.rand(8)
+    memory = torch.randn(8, 8)
+    decayed = memory * log_decay.exp()[:, None]
+    expected = decayed + k[:, None] * beta * (v - k @ decayed)[None]
+    _, write, value, left, right, decay = kda_to_dplr(q, k, v, beta, log_decay)
+    actual = memory * decay.exp()[:, None] + right[:, None] * (left @ memory)[None]
+    torch.testing.assert_close(actual + write[:, None] * value[None], expected)
+    source = nn.Module()
+    for name in "qkv":
+        setattr(source, f"{name}_proj", nn.Linear(32, 128, bias=False))
+    source.o_proj = nn.Linear(128, 32, bias=False)
+    config = RwkvConfig(hidden_size=32, tmix_hidden_size=128, head_size=128)
+    with pytest.warns(SurgeryIncompleteWarning, match="w0"):
+        _, result = KDA2RWKVSurgeon(config).run(source)
+    assert "k_proj.weight" in result.progress["final"].resolved
