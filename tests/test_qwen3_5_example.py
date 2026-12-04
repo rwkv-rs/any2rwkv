@@ -3,6 +3,7 @@ import math
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
@@ -16,9 +17,15 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 )
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention, RwkvCache
 
+from any2rwkv.utils import DistillConfig
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.eval import compare_eval_reports, run_uncheatable_eval
-from examples.qwen3_5.convert import convert_qwen35, load_source
+from examples.qwen3_5.convert import (
+    _load_calibration_tokens,
+    convert_qwen35,
+    global_kl_polish,
+    load_source,
+)
 from examples.qwen3_5.modeling import Qwen35RWKVForCausalLM
 from examples.qwen3_5.presets import PRESETS
 
@@ -124,6 +131,48 @@ def test_full_conversion_uses_cache_and_block_steps(tmp_path):
     )
     assert cache.load_v_first().shape[-1] == 512
     assert report["layers"][1]["errors"][-1]["stage"] == "block"
+
+
+def test_load_packed_calibration_tokens(tmp_path):
+    ids = torch.arange(20).reshape(4, 5)
+    pt = tmp_path / "tokens.pt"
+    safe = tmp_path / "tokens.safetensors"
+    torch.save(ids, pt)
+    save_file({"input_ids": ids}, safe)
+    torch.testing.assert_close(_load_calibration_tokens(pt), ids)
+    torch.testing.assert_close(_load_calibration_tokens(pt, count=2, length=3), ids[:2, :3])
+    torch.testing.assert_close(_load_calibration_tokens(safe, count=2, length=3), ids[:2, :3])
+
+
+def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path):
+    torch.manual_seed(12)
+    source = tiny_qwen("2b", layers=1)
+    ids = torch.randint(3, 31, (4, 6))
+    config = DistillConfig(epochs=1, batch_size=2)
+    options = dict(
+        calibration_ids=ids,
+        output_dir=tmp_path,
+        mode="full",
+        intra_config=config,
+        block_config=config,
+    )
+    target, initial = convert_qwen35(source, **options)
+    assert (tmp_path / "layers" / "layer_00.safetensors").is_file()
+    assert initial["validation_sequences"] == 1
+    restored, resumed = convert_qwen35(source, **options, resume=True)
+    assert json.dumps(initial, sort_keys=True) == json.dumps(resumed, sort_keys=True)
+    torch.testing.assert_close(
+        target(input_ids=ids, use_cache=False).logits,
+        restored(input_ids=ids, use_cache=False).logits,
+    )
+    target.requires_grad_(False)
+    shared_output_weights = target.lm_head.weight.detach().clone()
+    polish = global_kl_polish(source, target, ids, steps=2, lr=1e-5)
+    assert math.isfinite(polish["validation_kl_candidate"])
+    assert polish["validation_kl_after"] <= polish["validation_kl_before"]
+    assert len(polish["training_kl"]) == 2
+    assert all(not parameter.requires_grad for parameter in target.parameters())
+    torch.testing.assert_close(target.lm_head.weight, shared_output_weights)
 
 
 def test_audit_and_load_local_teacher(tmp_path):

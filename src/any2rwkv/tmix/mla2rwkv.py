@@ -4,10 +4,11 @@ import torch
 from torch import nn
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
-from ..utils.protocols import ArchitectureSpec, BlockSurgeon, SurgeryState
+from ..utils.protocols import ArchitectureSpec, SurgeryState
+from .base import TmixSurgeon
 
 
-class MLA2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, RwkvAttention]):
+class MLA2RWKVSurgeon(TmixSurgeon[nn.Module, RwkvAttention]):
     """Expand MLA latent K/V matrices, retaining progress for unresolved controls.
 
     The source can expose separate w_uk/w_uv linear maps or an interleaved

@@ -1,20 +1,28 @@
 """Convert Qwen3.5 text checkpoints to Qwen3.5 with RWKV-7 TimeMix."""
 
 import argparse
+import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import torch
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+from torch import nn
 from transformers import AutoConfig, AutoTokenizer
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
+from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
 from any2rwkv.cmix import IdentityCmixSurgeon
-from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon
+from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, evaluate_gqa_recall
+from any2rwkv.tmix.gqa2rwkv import require_gqa_acceptance
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.datasets import build_packed_sequences
 from any2rwkv.utils.metrics import ErrorReport
+from any2rwkv.utils.protocols import DistillConfig, distill_parameter_groups
 
 from .modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM
 from .presets import detect_variant
@@ -32,8 +40,8 @@ def load_source(checkpoint, **kwargs):
     return model.eval()
 
 
-def _homotopy_steps(surgeon, steps):
-    if isinstance(surgeon, GDN2RWKVSurgeon):
+def _homotopy_steps(gdn, steps, *, epoch_training):
+    if gdn:
         names = (
             ("lambda_a", "lambda_w"),
             ("lambda_norm", "lambda_g"),
@@ -45,7 +53,7 @@ def _homotopy_steps(surgeon, steps):
     active = {name: 0.0 for group in names for name in group}
     stages = []
     for group in names:
-        for value in (0.5, 1.0):
+        for value in (1.0,) if epoch_training and "lambda_feature" not in group else (0.5, 1.0):
             active.update(dict.fromkeys(group, value))
             stages.append({"steps": steps, **active})
     return stages
@@ -57,6 +65,224 @@ def _progress(report):
         "completion_ratio": report.completion_ratio,
         "is_complete": report.is_complete,
     }
+
+
+def _validation_count(count, fraction):
+    return min(count - 1, max(1, int(count * fraction))) if count > 1 and fraction else 0
+
+
+def _gqa_recall(mixer, *, verify_reference=False):
+    return evaluate_gqa_recall(
+        mixer,
+        use_flash=mixer.w0.is_cuda and mixer.w0.dtype == torch.bfloat16,
+        verify_reference=verify_reference,
+    )
+
+
+def _save_layer(path, mixer, entry, conversion_key):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        staging = Path(temporary.name)
+    try:
+        save_file(
+            {name: value.detach().cpu().contiguous() for name, value in mixer.state_dict().items()},
+            staging,
+            metadata={"report": json.dumps(entry), "conversion_key": conversion_key},
+        )
+        staging.replace(path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def _load_layer(path, mixer, conversion_key):
+    with safe_open(path, framework="pt") as checkpoint:
+        metadata = checkpoint.metadata()
+        if metadata["conversion_key"] != conversion_key:
+            raise ValueError(f"Layer checkpoint does not match this conversion: {path}")
+        mixer.load_state_dict({name: checkpoint.get_tensor(name) for name in checkpoint.keys()})
+    return json.loads(metadata["report"])
+
+
+@torch.no_grad()
+def global_kl_polish(
+    source,
+    target,
+    input_ids,
+    *,
+    validation_ids=None,
+    steps=0,
+    lr=1e-6,
+    decay_lr_scale=0.02,
+    batch_size=2,
+    grad_clip=1.0,
+    min_gqa_recall=0.9,
+):
+    """Fit end-to-end teacher KL by updating only the converted TimeMix weights."""
+    if steps <= 0:
+        return {}
+    if validation_ids is None:
+        count = _validation_count(len(input_ids), 0.1)
+        if not count:
+            raise ValueError("Global KL requires held-out token sequences")
+        input_ids, validation_ids = input_ids[:-count], input_ids[-count:]
+    device = target.device
+    source.to(device).eval()
+    target.to(device).eval()
+    mixers = {
+        index: layer.tmix
+        for index, layer in enumerate(target.model.layers)
+        if isinstance(layer.tmix, RwkvAttention)
+    }
+    named = [
+        (f"{index}.{name}", param)
+        for index, mixer in mixers.items()
+        for name, param in mixer.named_parameters()
+    ]
+    params = [param for _, param in named]
+    originals = [param.detach().clone() for param in params]
+    masters = [nn.Parameter(param.detach().float().clone()) for param in params]
+    groups = distill_parameter_groups(
+        ((name, master) for (name, _), master in zip(named, masters, strict=True)),
+        lr,
+        decay_lr_scale,
+    )
+    optimizer = torch.optim.AdamW(groups, weight_decay=0.0, fused=False)
+    gqa = {
+        index: mixer
+        for index, mixer in mixers.items()
+        if source.config.layer_types[index] == "full_attention"
+    }
+    recall_before = {index: _gqa_recall(mixer) for index, mixer in gqa.items()}
+
+    def batch_kl(ids, *, training):
+        ids = ids.to(device)
+        with torch.no_grad():
+            teacher = source.model(input_ids=ids, use_cache=False).last_hidden_state
+        student = target.model(input_ids=ids, use_cache=False).last_hidden_state
+        width = ids.shape[1]
+        # Bound peak vocabulary-projection memory independently of sequence length.
+        gradient = torch.empty_like(student) if training else None
+        total = torch.zeros((), device=device)
+        for start in range(0, width, 16):
+            tokens = slice(start, start + 16)
+            with torch.no_grad():
+                teacher_log = source.lm_head(teacher[:, tokens]).float().log_softmax(-1)
+            hidden = student[:, tokens].detach().requires_grad_(training)
+            student_log = target.lm_head(hidden).float().log_softmax(-1)
+            part = (teacher_log.exp() * (teacher_log - student_log)).sum() / ids.numel()
+            if training:
+                gradient[:, tokens] = torch.autograd.grad(part, hidden)[0]
+            total += part.detach()
+        if not torch.isfinite(total):
+            raise FloatingPointError("non-finite global KL")
+        if training:
+            gradients = torch.autograd.grad(student, params, gradient, allow_unused=True)
+            for master, grad in zip(masters, gradients, strict=True):
+                master.grad = None if grad is None else grad.detach().float()
+            nn.utils.clip_grad_norm_(masters, grad_clip, error_if_nonfinite=True)
+        return total.item()
+
+    def validation_kl():
+        return (
+            sum(
+                batch_kl(ids, training=False) * ids.numel()
+                for ids in validation_ids.split(batch_size)
+            )
+            / validation_ids.numel()
+        )
+
+    before = validation_kl()
+    print(f"Global KL validation before polish {before:.8g}", flush=True)
+    batches = input_ids.split(batch_size)
+    training_kl = []
+    accepted = False
+    original_requires_grad = [(param, param.requires_grad) for param in target.parameters()]
+    try:
+        target.requires_grad_(False)
+        for param in params:
+            param.requires_grad_(True)
+        for step in range(steps):
+            optimizer.zero_grad(set_to_none=True)
+            with torch.enable_grad():
+                training_kl.append(batch_kl(batches[step % len(batches)], training=True))
+            optimizer.step()
+            for param, master in zip(params, masters, strict=True):
+                param.copy_(master)
+        candidate = validation_kl()
+        recall_candidate = {index: _gqa_recall(mixer) for index, mixer in gqa.items()}
+        failures = {}
+        for index, metrics in recall_candidate.items():
+            try:
+                require_gqa_acceptance(metrics, min_gqa_recall)
+                if any(
+                    metrics[name] < value
+                    for name, value in recall_before[index].items()
+                    if name.startswith("recall_")
+                ):
+                    raise ValueError("recall regressed against the pre-polish model")
+            except ValueError as error:
+                failures[index] = str(error)
+        accepted = candidate <= before and not failures
+    finally:
+        for param, enabled in original_requires_grad:
+            param.requires_grad_(enabled)
+        if not accepted:
+            for param, original in zip(params, originals, strict=True):
+                param.copy_(original)
+    return {
+        "validation_kl_before": before,
+        "validation_kl_candidate": candidate,
+        "validation_kl_after": candidate if accepted else before,
+        "training_kl": training_kl,
+        "accepted": accepted,
+        "recall_before": recall_before,
+        "recall_after": recall_candidate if accepted else recall_before,
+        "recall_candidate": recall_candidate,
+        "recall_failures": failures,
+    }
+
+
+@torch.no_grad()
+def generation_smoke_test(model, tokenizer, *, max_new_tokens=128):
+    prompts = (
+        "What is 2 + 2? Answer in one sentence.",
+        "Name the capital of France. Answer with the city name.",
+        "Write one sentence that describes a sunset.",
+    )
+    eos = model.generation_config.eos_token_id
+    if eos is None:
+        eos = tokenizer.eos_token_id
+    eos = [eos] if isinstance(eos, int) else eos
+    records = []
+    for prompt in prompts:
+        encoded = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=True,
+            add_generation_prompt=True,
+            enable_thinking=False,
+            return_tensors="pt",
+            return_dict=True,
+        )
+        ids = encoded["input_ids"].to(model.device)
+        generated = model.generate(
+            ids,
+            use_cache=True,
+            do_sample=False,
+            max_new_tokens=max_new_tokens,
+            eos_token_id=eos,
+            pad_token_id=tokenizer.pad_token_id,
+            attention_mask=encoded["attention_mask"].to(model.device),
+        )[0, ids.shape[1] :].tolist()
+        answer = tokenizer.decode(generated, skip_special_tokens=True)
+        records.append(
+            {
+                "prompt": prompt,
+                "output": answer,
+                "generated_tokens": len(generated),
+                "finish_reason": "eos" if generated and generated[-1] in eos else "length",
+            }
+        )
+    return records
 
 
 @torch.no_grad()
@@ -75,6 +301,13 @@ def convert_qwen35(
     block_steps=1,
     cache=None,
     polish=None,
+    intra_config=None,
+    block_config=None,
+    resume=False,
+    min_gqa_recall=None,
+    global_kl_steps=0,
+    global_kl_lr=1e-6,
+    tokenizer=None,
 ):
     """Convert a loaded teacher and return (model, report), or (None, report) in audit mode."""
     if mode not in ("audit", "init_only", "full"):
@@ -96,11 +329,45 @@ def convert_qwen35(
         target.model.norm = source.model.norm
         target.lm_head = source.lm_head
 
+    output = Path(output_dir) if output_dir is not None else None
+    if resume and (mode != "full" or output is None):
+        raise ValueError("resume requires full conversion with an output directory")
+    if global_kl_steps and mode != "full":
+        raise ValueError("Global KL requires full conversion")
     rotary = source.model.rotary_emb.to(device)
     if calibration_ids is None:
         calibration_ids = torch.randint(
             config.vocab_size, (2, 8), generator=torch.Generator().manual_seed(42)
         )
+    batch_size = (intra_config or block_config or DistillConfig()).batch_size
+    count = (
+        _validation_count(len(calibration_ids), (intra_config or block_config).val_fraction)
+        if mode == "full" and (intra_config or block_config)
+        else 0
+    )
+    train = slice(None, -count or None)
+    validation = slice(-count, None) if count else slice(0, 0)
+    schedules = {
+        gdn: _homotopy_steps(gdn, intra_steps, epoch_training=intra_config is not None)
+        for gdn in (False, True)
+    }
+    conversion_key = hashlib.sha256(calibration_ids.cpu().contiguous().numpy().tobytes())
+    conversion_key.update(
+        json.dumps(
+            {
+                "source": source.config.to_dict(),
+                "shape": list(calibration_ids.shape),
+                "decay_scale": decay_scale,
+                "wkv_mode": wkv_mode,
+                "intra_config": asdict(intra_config) if intra_config else intra_steps,
+                "intra_stages": schedules,
+                "block_config": asdict(block_config) if block_config else block_steps,
+            },
+            sort_keys=True,
+            default=str,
+        ).encode()
+    )
+    conversion_key = conversion_key.hexdigest()
     base = source.model.embed_tokens(calibration_ids.to(source.model.embed_tokens.weight.device))
     teacher_hidden = base.to(device)
     student_hidden, first = teacher_hidden, None
@@ -114,9 +381,16 @@ def convert_qwen35(
         device=device,
         dtype=teacher_hidden.dtype,
     ).triu(1)[None, None]
-    output = Path(output_dir) if output_dir is not None else None
-    report = {"variant": asdict(variant), "mode": mode, "layers": []}
-    checks = []
+    report = {
+        "variant": asdict(variant),
+        "mode": mode,
+        "layers": [],
+        "training_sequences": len(calibration_ids[train]),
+        "validation_sequences": count,
+    }
+    if mode == "full":
+        report["min_gqa_recall"] = min_gqa_recall
+    restoring = resume
 
     for index, source_layer in enumerate(source.model.layers):
         source_layer.to(device)
@@ -125,8 +399,11 @@ def convert_qwen35(
         surgeon_type = GDN2RWKVSurgeon if gdn else GQA2RWKVSurgeon
         surgeon = surgeon_type(target_config=rwkv_config)
         normalized = source_layer.input_layernorm(teacher_hidden)
-        next_teacher = source_layer(
-            teacher_hidden, position_embeddings, None if gdn else causal, position_ids
+        next_teacher = torch.cat(
+            [
+                source_layer(hidden, position_embeddings, None if gdn else causal, position_ids)
+                for hidden in teacher_hidden.split(batch_size)
+            ]
         )
         entry = {"index": index, "source_tmix": source.config.layer_types[index]}
         if mode == "audit":
@@ -139,37 +416,103 @@ def convert_qwen35(
             )
             layer.input_layernorm = source_layer.input_layernorm
             layer.post_attention_layernorm = source_layer.post_attention_layernorm
+            checkpoint = output / "layers" / f"layer_{index:02d}.safetensors" if output else None
 
             def fit_block(candidate, cached_hidden, cached_first):
                 h = student_hidden if cached_hidden is None else cached_hidden.to(teacher_hidden)
                 f = first if cached_first is None else cached_first.to(teacher_hidden)
                 layer.tmix = candidate
-                return [(None, next_teacher)], lambda _: layer(h, f)[0]
+                if block_config is None:
+                    return [(None, next_teacher)], lambda _: layer(h, f)[0]
+                pairs = [((h[train], None if f is None else f[train]), next_teacher[train])]
+                val_pairs = (
+                    [
+                        (
+                            (h[validation], None if f is None else f[validation]),
+                            next_teacher[validation],
+                        )
+                    ]
+                    if count
+                    else None
+                )
+                return pairs, lambda inputs: layer(*inputs)[0], val_pairs
 
-            layer.tmix, result = surgeon.run(
-                mixer,
-                normalized,
-                mode=mode,
-                warn=False,
-                stages=_homotopy_steps(surgeon, intra_steps),
-                cache=cache,
-                block_forward=fit_block,
-                block_steps=block_steps,
-                target_block=layer,
-            )
-            student_hidden, first = layer(student_hidden, first)
-            result.reports.append(
-                ErrorReport.from_tensors("block", student_hidden, next_teacher, prefix="block_")
-            )
+            if restoring and checkpoint.is_file():
+                spec = surgeon.step0_load_architecture(mixer)
+                layer.tmix = spec.target
+                entry = _load_layer(checkpoint, layer.tmix, conversion_key)
+                spec.target_contract.check(layer.tmix, layer.tmix.state_dict()).assert_complete(
+                    f"resumed layer {index}"
+                )
+                if not gdn and min_gqa_recall is not None:
+                    metrics = entry.get("gqa_recall")
+                    if metrics is None:
+                        metrics = _gqa_recall(layer.tmix, verify_reference=True)
+                        entry["gqa_recall"] = metrics
+                    require_gqa_acceptance(metrics, min_gqa_recall)
+            else:
+                restoring = False
+                math_hidden = normalized[train]
+                if intra_config is not None:
+                    math_hidden = math_hidden[:16]
+                layer.tmix, result = surgeon.run(
+                    mixer,
+                    math_hidden,
+                    mode=mode,
+                    warn=False,
+                    stages=schedules[gdn],
+                    batch_iter=normalized[train].split(batch_size) if intra_config else None,
+                    val_iter=normalized[validation].split(batch_size) if count else None,
+                    intra_config=intra_config,
+                    block_config=block_config,
+                    cache=cache,
+                    block_forward=fit_block,
+                    block_steps=block_steps,
+                    target_block=layer,
+                )
+                check = result.progress["final"]
+                if allow_incomplete:
+                    check.warn_if_incomplete(f"layer {index}")
+                else:
+                    check.assert_complete(f"layer {index}")
+                entry["progress"] = {
+                    stage: _progress(value) for stage, value in result.progress.items()
+                }
+                entry["cmix"] = _progress(cmix.progress["final"])
+                entry["errors"] = [value.to_dict() for value in result.reports]
+                if mode == "full" and not gdn and min_gqa_recall is not None:
+                    entry["gqa_recall"] = _gqa_recall(layer.tmix, verify_reference=True)
+                    try:
+                        require_gqa_acceptance(entry["gqa_recall"], min_gqa_recall)
+                    except ValueError as error:
+                        raise ValueError(f"Layer {index:02d} {error}") from error
+
+            pairs = [
+                layer(hidden, None if first is None else first[start : start + batch_size])
+                for start, hidden in zip(
+                    range(0, len(student_hidden), batch_size),
+                    student_hidden.split(batch_size),
+                    strict=True,
+                )
+            ]
+            student_hidden = torch.cat([hidden for hidden, _ in pairs])
+            first = torch.cat([value for _, value in pairs])
+            if entry["errors"][-1]["stage"] != "block":
+                measured = validation if count else slice(None)
+                block = ErrorReport.from_tensors(
+                    "block", student_hidden[measured], next_teacher[measured], prefix="block_"
+                )
+                entry["errors"].append(block.to_dict())
+                if mode == "full" and checkpoint is not None:
+                    _save_layer(checkpoint, layer.tmix, entry, conversion_key)
+                    print(
+                        f"Layer {index:02d} {entry['source_tmix']} "
+                        f"block NMSE {block.metrics['block_nmse']:.8g}",
+                        flush=True,
+                    )
             if cache is not None:
                 cache.store(student_hidden, v_first=first)
                 cache.advance()
-            checks.append((index, result.progress["final"]))
-            entry["progress"] = {
-                stage: _progress(value) for stage, value in result.progress.items()
-            }
-            entry["cmix"] = _progress(cmix.progress["final"])
-            entry["errors"] = [value.to_dict() for value in result.reports]
             if offload_source_layers:
                 layer.cpu()
         report["layers"].append(entry)
@@ -178,22 +521,53 @@ def convert_qwen35(
             source_layer.cpu()
     if offload_source_layers:
         rotary.cpu()
-    if output is not None:
-        output.mkdir(parents=True, exist_ok=True)
-        (output / "surgery_report.json").write_text(json.dumps(report, indent=2) + "\n")
-    for index, check in checks:
-        if allow_incomplete:
-            check.warn_if_incomplete(f"layer {index}")
-        else:
-            check.assert_complete(f"layer {index}")
     if target is not None:
         target.eval()
         if mode == "full" and polish is not None:
             with torch.enable_grad():
                 polish(source, target)
+        if global_kl_steps:
+            if not count:
+                raise ValueError("Global KL requires a held-out calibration split")
+            report["global_kl"] = global_kl_polish(
+                source,
+                target,
+                calibration_ids[train],
+                validation_ids=calibration_ids[validation],
+                steps=global_kl_steps,
+                lr=global_kl_lr,
+                batch_size=batch_size,
+                decay_lr_scale=(intra_config or DistillConfig()).decay_lr_scale,
+                min_gqa_recall=min_gqa_recall if min_gqa_recall is not None else 0.0,
+            )
+    if output is not None:
+        output.mkdir(parents=True, exist_ok=True)
+        report_path = output / "surgery_report.json"
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+        if target is not None:
+            # Keep device-to-host transfers outside the safetensors serializer.
+            weights = target.state_dict()
+            if target.lm_head.weight is target.model.embed_tokens.weight:
+                del weights["lm_head.weight"]
+            weights = {name: value.detach().cpu() for name, value in weights.items()}
+            target.save_pretrained(output, state_dict=weights)
+            del weights
+    if target is not None and mode == "full" and tokenizer is not None:
+        target.to(device)
+        report["generation"] = generation_smoke_test(target, tokenizer)
         if output is not None:
-            target.save_pretrained(output)
+            report_path.write_text(json.dumps(report, indent=2) + "\n")
     return target, report
+
+
+def _load_calibration_tokens(path, *, count=None, length=None):
+    if path.suffix == ".pt":
+        ids = torch.load(path, map_location="cpu", weights_only=True)
+        if isinstance(ids, dict):
+            ids = ids["input_ids"]
+    else:
+        ids = load_file(path)["input_ids"]
+    return ids[:count, :length]
 
 
 def main():
@@ -207,12 +581,22 @@ def main():
     parser.add_argument("--decay-scale", type=float, default=8.0)
     parser.add_argument("--wkv-mode", choices=("fp32io16", "fp16"), default="fp32io16")
     parser.add_argument(
-        "--calibration-tokens", type=Path, help="Packed token IDs in a safetensors file"
+        "--calibration-tokens", type=Path, help="Packed token IDs in a .pt or .safetensors file"
     )
-    parser.add_argument("--calibration-count", type=int, default=8)
-    parser.add_argument("--context-length", type=int, default=64)
-    parser.add_argument("--intra-steps", type=int, default=1)
-    parser.add_argument("--block-steps", type=int, default=1)
+    parser.add_argument("--calibration-count", type=int)
+    parser.add_argument("--context-length", type=int)
+    parser.add_argument("--intra-steps", type=int)
+    parser.add_argument("--block-steps", type=int)
+    parser.add_argument("--intra-epochs", type=int, default=1)
+    parser.add_argument("--block-epochs", type=int, default=1)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--decay-lr-scale", type=float, default=0.02)
+    parser.add_argument("--val-fraction", type=float, default=0.1)
+    parser.add_argument("--min-gqa-recall", type=float, default=0.9)
+    parser.add_argument("--global-kl-steps", type=int, default=0)
+    parser.add_argument("--global-kl-lr", type=float, default=1e-6)
+    parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
     source = load_source(
@@ -223,17 +607,24 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(args.source)
     ids = None
     if args.calibration_tokens:
-        from safetensors.torch import load_file
-
-        ids = load_file(args.calibration_tokens)["input_ids"]
+        ids = _load_calibration_tokens(
+            args.calibration_tokens, count=args.calibration_count, length=args.context_length
+        )
     elif args.mode == "full":
         ids = build_packed_sequences(
-            tokenizer, count=args.calibration_count, context_length=args.context_length
+            tokenizer, count=args.calibration_count or 8, context_length=args.context_length or 64
         ).input_ids
     cache = (
         LastLayerCache(args.output / "calibration_cache", 0)
         if (args.mode == "full" and args.offload_source_layers)
         else None
+    )
+    intra_config = DistillConfig(
+        epochs=args.intra_epochs,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        decay_lr_scale=args.decay_lr_scale,
+        val_fraction=args.val_fraction,
     )
     target, _ = convert_qwen35(
         source,
@@ -245,8 +636,17 @@ def main():
         allow_incomplete=args.allow_incomplete,
         decay_scale=args.decay_scale,
         wkv_mode=args.wkv_mode,
-        intra_steps=args.intra_steps,
-        block_steps=args.block_steps,
+        intra_steps=args.intra_steps if args.intra_steps is not None else 1,
+        block_steps=args.block_steps if args.block_steps is not None else 1,
+        intra_config=intra_config if args.intra_steps is None else None,
+        block_config=(
+            replace(intra_config, epochs=args.block_epochs) if args.block_steps is None else None
+        ),
+        resume=args.resume,
+        min_gqa_recall=args.min_gqa_recall,
+        global_kl_steps=args.global_kl_steps,
+        global_kl_lr=args.global_kl_lr,
+        tokenizer=tokenizer,
         cache=cache,
     )
     if target is not None:

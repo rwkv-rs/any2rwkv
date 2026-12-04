@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Generic, TypeVar
 
 import torch
@@ -93,11 +94,11 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
             report.warn_if_incomplete(state.stage)
         return report
 
-    def run_stages(self, state, source, stages: Iterable[dict], *, batch_iter=None):
+    def run_stages(self, state, source, stages: Iterable[dict], *, batch_iter=None, **kwargs):
         if isinstance(batch_iter, Iterator):
             batch_iter = tuple(batch_iter)
         for stage in stages:
-            state = self.step2_intra_block_distill(state, source, batch_iter, **stage)
+            state = self.step2_intra_block_distill(state, source, batch_iter, **(kwargs | stage))
         return state
 
     def run(
@@ -113,6 +114,9 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
         target_block=None,
         block_forward=None,
         block_steps=0,
+        intra_config=None,
+        block_config=None,
+        val_iter=None,
         warn=True,
         strict=False,
     ) -> tuple[TTarget, SurgeryResult]:
@@ -127,10 +131,10 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
         result.progress["math_init"] = self.check_progress(state, spec, warn=False)
         if mode == "full":
             batches = calibration if batch_iter is None else batch_iter
-            state = (
-                self.step2_intra_block_distill(state, source, batches)
-                if stages is None
-                else self.run_stages(state, source, stages, batch_iter=batches)
+            if stages is None:
+                stages = ({},)
+            state = self.run_stages(
+                state, source, stages, batch_iter=batches, config=intra_config, val_iter=val_iter
             )
             result.progress["intra_block_distill"] = self.check_progress(state, spec, warn=False)
         state = self.step3_absorb_error(state, source, calibration)
@@ -143,6 +147,7 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
                 cache,
                 forward=block_forward,
                 steps=block_steps,
+                config=block_config,
             )
         state.stage = "final"
         result.progress["final"] = self.check_progress(state, spec, warn=warn, strict=strict)
@@ -154,21 +159,174 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
         return state.module, result
 
 
-def fit_outputs(module: nn.Module, pairs: Iterable, forward: Callable, *, steps, lr=1e-3):
-    """Fit a module to fixed teacher outputs with normalized squared error."""
+@dataclass(frozen=True)
+class DistillConfig:
+    epochs: int = 1
+    batch_size: int = 2
+    lr: float = 1e-3
+    decay_lr_scale: float = 0.02
+    warmup_ratio: float = 0.1
+    grad_clip: float = 1.0
+    val_fraction: float = 0.1
+    patience: int | None = None
+    min_delta: float = 1e-5
+
+
+@dataclass(frozen=True)
+class DistillSummary:
+    train_nmse: float
+    val_nmse: float | None
+    best_epoch: int
+    steps: int
+
+
+def distill_parameter_groups(named_parameters, lr, decay_lr_scale):
+    groups = ({"params": [], "lr": lr}, {"params": [], "lr": lr * decay_lr_scale})
+    for name, parameter in named_parameters:
+        groups[name.rsplit(".", 1)[-1] in {"w0", "w1", "w2"}]["params"].append(parameter)
+    return [group for group in groups if group["params"]]
+
+
+def _slice_pair(inputs, teacher, part):
+    if isinstance(inputs, tuple):
+        return tuple(tensor[part] if tensor is not None else None for tensor in inputs), teacher[
+            part
+        ]
+    return inputs[part], teacher[part]
+
+
+def _batch_pairs(pairs, batch_size):
+    for inputs, teacher in pairs:
+        if inputs is None:
+            yield inputs, teacher
+            continue
+        for start in range(0, teacher.shape[0], batch_size):
+            yield _slice_pair(inputs, teacher, slice(start, start + batch_size))
+
+
+def fit_outputs(
+    module: nn.Module,
+    pairs: Iterable,
+    forward: Callable,
+    *,
+    steps=None,
+    lr=None,
+    config: DistillConfig | None = None,
+    val_pairs=None,
+) -> DistillSummary:
+    """Fit fixed teacher outputs and restore the best held-out NMSE parameters."""
+    legacy = config is None and steps is not None
+    config = config or DistillConfig(val_fraction=0.0 if legacy else 0.1)
+    if lr is not None:
+        config = replace(config, lr=lr)
+    if config.batch_size < 1 or not 0 <= config.val_fraction < 1:
+        raise ValueError("distillation requires a positive batch size and val_fraction in [0, 1)")
+    if config.epochs < 0 or (steps is not None and steps < 0) or not 0 <= config.warmup_ratio <= 1:
+        raise ValueError(
+            "distillation requires nonnegative epochs/steps and warmup_ratio in [0, 1]"
+        )
     pairs = tuple(pairs)
-    if not pairs or not steps:
-        return
-    parameters = [parameter for parameter in module.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.AdamW(parameters, lr=lr, fused=False)
-    with torch.enable_grad():
-        for step in range(steps):
-            inputs, teacher = pairs[step % len(pairs)]
-            optimizer.zero_grad(set_to_none=True)
-            prediction = forward(inputs)
-            loss = F.mse_loss(prediction.float(), teacher.float())
-            loss = loss / teacher.float().square().mean().clamp_min(1e-8)
-            gradients = torch.autograd.grad(loss, parameters, allow_unused=True)
-            for parameter, gradient in zip(parameters, gradients, strict=True):
-                parameter.grad = gradient
-            optimizer.step()
+    if not pairs or steps == 0 or config.epochs == 0:
+        return DistillSummary(train_nmse=0.0, val_nmse=None, best_epoch=0, steps=0)
+    if not legacy:
+        if val_pairs is None and config.val_fraction and all(x is not None for x, _ in pairs):
+            count = sum(len(teacher) for _, teacher in pairs)
+            split = count - max(1, int(count * config.val_fraction))
+            if split > 0:
+                training, val_pairs = [], []
+                for inputs, teacher in pairs:
+                    if split >= len(teacher):
+                        training.append((inputs, teacher))
+                    elif split <= 0:
+                        val_pairs.append((inputs, teacher))
+                    else:
+                        training.append(_slice_pair(inputs, teacher, slice(None, split)))
+                        val_pairs.append(_slice_pair(inputs, teacher, slice(split, None)))
+                    split -= len(teacher)
+                pairs = training
+        pairs = tuple(_batch_pairs(pairs, config.batch_size))
+    validation = tuple(_batch_pairs(val_pairs or (), config.batch_size))
+    named = [(name, param) for name, param in module.named_parameters() if param.requires_grad]
+    parameters = [param for _, param in named]
+    # Keep sub-BF16 updates and optimizer statistics in FP32.
+    masters = [
+        nn.Parameter(param.detach().float())
+        if param.dtype in (torch.bfloat16, torch.float16)
+        else param
+        for param in parameters
+    ]
+    groups = distill_parameter_groups(
+        ((name, master) for (name, _), master in zip(named, masters, strict=True)),
+        config.lr,
+        config.decay_lr_scale,
+    )
+    optimizer = torch.optim.AdamW(groups, fused=False)
+    total = steps if steps is not None else config.epochs * len(pairs)
+    warmup = min(total - 1, math.ceil(config.warmup_ratio * total))
+
+    def lr_factor(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = (step - warmup) / max(total - warmup, 1)
+        return (1 + math.cos(math.pi * progress)) / 2
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
+
+    def errors(inputs, teacher):
+        prediction = forward(inputs).float()
+        teacher = teacher.float()
+        return F.mse_loss(prediction, teacher, reduction="sum"), teacher.square().sum()
+
+    @torch.no_grad()
+    def evaluate(batches):
+        error = energy = 0.0
+        for inputs, teacher in batches:
+            squared, denominator = errors(inputs, teacher)
+            error += squared.item()
+            energy += denominator.item()
+        score = error / max(energy, 1e-8)
+        if not math.isfinite(score):
+            raise FloatingPointError("non-finite distillation validation NMSE")
+        return score
+
+    best_epoch = stale = completed = 0
+    best = [parameter.detach().clone() for parameter in parameters] if validation else []
+    best_val = evaluate(validation) if validation else None
+    significant_val = best_val
+    try:
+        with torch.enable_grad():
+            for step in range(total):
+                inputs, teacher = pairs[step % len(pairs)]
+                optimizer.zero_grad(set_to_none=True)
+                error, energy = errors(inputs, teacher)
+                loss = error / energy.clamp_min(1e-8)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("non-finite distillation loss")
+                gradients = torch.autograd.grad(loss, parameters, allow_unused=True)
+                for master, gradient in zip(masters, gradients, strict=True):
+                    master.grad = None if gradient is None else gradient.detach().to(master.dtype)
+                nn.utils.clip_grad_norm_(masters, config.grad_clip, error_if_nonfinite=True)
+                optimizer.step()
+                with torch.no_grad():
+                    for parameter, master in zip(parameters, masters, strict=True):
+                        if parameter is not master:
+                            parameter.copy_(master)
+                scheduler.step()
+                completed += 1
+                if validation and (completed % len(pairs) == 0 or completed == total):
+                    epoch = math.ceil(completed / len(pairs))
+                    score = evaluate(validation)
+                    if score < best_val:
+                        best_val, best_epoch = score, epoch
+                        best = [parameter.detach().clone() for parameter in parameters]
+                    if score < significant_val - config.min_delta:
+                        significant_val, stale = score, 0
+                    else:
+                        stale += 1
+                    if config.patience is not None and stale > 0 and stale >= config.patience:
+                        break
+    finally:
+        with torch.no_grad():
+            for parameter, snapshot in zip(parameters, best):
+                parameter.copy_(snapshot)
+    return DistillSummary(evaluate(pairs), best_val, best_epoch, completed)

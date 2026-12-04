@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from ..tmix.gdn2rwkv import least_squares
+from ..utils.math_ops import least_squares
 from ..utils.metrics import ErrorReport
 from ..utils.protocols import ArchitectureSpec, SurgeryState
 from .base import EmbLMHeadSurgeon
