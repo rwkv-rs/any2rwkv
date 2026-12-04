@@ -1,3 +1,7 @@
+import ast
+from importlib.util import resolve_name
+from pathlib import Path
+
 import pytest
 import torch
 from torch import nn
@@ -12,6 +16,7 @@ from any2rwkv.utils import (
     WeightContract,
 )
 from any2rwkv.utils.cache import LastLayerCache
+from any2rwkv.utils.protocols import DistillConfig, fit_outputs
 
 
 def test_contract_distinguishes_missing_assigned_nonfinite_and_scaffold():
@@ -87,3 +92,71 @@ def test_cache_advances_hidden_and_first_value_together(tmp_path):
     with pytest.raises(FileNotFoundError):
         cache.advance()
     torch.testing.assert_close(cache.load(), hidden)
+
+
+def test_import_boundaries():
+    root = Path(__file__).resolve().parents[1]
+    library = root / "src" / "any2rwkv"
+    architecture_packages = {"tmix", "cmix", "emb_lmhead", "hc"}
+    rules = [
+        (list((library / "utils").rglob("*.py")), architecture_packages),
+        (
+            [
+                path
+                for domain in architecture_packages - {"tmix"}
+                for path in (library / domain).rglob("*.py")
+            ],
+            {"tmix"},
+        ),
+        (
+            [
+                library / "tmix" / file
+                for file in ("gqa2rwkv.py", "mla2rwkv.py", "kda2rwkv.py", "qsa2gqa.py")
+            ]
+            + list((root / "examples").rglob("*.py")),
+            {"tmix.gdn2rwkv"},
+        ),
+    ]
+    violations = []
+    for paths, forbidden in rules:
+        for path in paths:
+            package = (
+                "any2rwkv." + ".".join(path.parent.relative_to(library).parts)
+                if path.is_relative_to(library)
+                else ".".join(path.parent.relative_to(root).parts)
+            )
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Import):
+                    imported = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    module = resolve_name("." * node.level + (node.module or ""), package)
+                    imported = [module, *(f"{module}.{alias.name}" for alias in node.names)]
+                else:
+                    continue
+                for module in imported:
+                    if any(
+                        module == f"any2rwkv.{domain}" or module.startswith(f"any2rwkv.{domain}.")
+                        for domain in forbidden
+                    ):
+                        violations.append(
+                            f"{path.relative_to(root)}:{node.lineno} imports {module}"
+                        )
+    assert not violations, "\n".join(violations)
+
+
+def test_distillation_rolls_back_to_best_validation_epoch():
+    model = nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        model.weight.fill_(1.0)
+    inputs = torch.ones(4, 1)
+    summary = fit_outputs(
+        model,
+        [(inputs, 2 * inputs)],
+        model,
+        val_pairs=[(inputs, inputs)],
+        config=DistillConfig(epochs=5, patience=1, lr=0.1),
+    )
+    assert summary.val_nmse == 0.0
+    assert summary.best_epoch == 0
+    assert summary.steps == 2
+    torch.testing.assert_close(model.weight, torch.ones_like(model.weight))

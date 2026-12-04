@@ -1,0 +1,236 @@
+"""Shared surgery operations on the canonical RWKV-7 TimeMix."""
+
+from dataclasses import asdict
+
+import torch
+import torch.nn.functional as F
+from transformers.models.rwkv.modeling_rwkv import RwkvAttention, load_flash_rwkv2
+
+from ..utils.math_ops import fit_channel_affine, least_squares
+from ..utils.metrics import ErrorReport
+from ..utils.protocols import BlockSurgeon, DistillConfig, TIntermediate, TSource, fit_outputs
+
+
+class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
+    def _distill_scaffold(
+        self,
+        state,
+        teacher,
+        batch_iter,
+        *,
+        steps,
+        config: DistillConfig | None,
+        val_iter,
+        lambdas,
+    ):
+        scaffold = state.module
+        scaffold.set_lambdas(1.0, **lambdas)
+        controls = {name: getattr(scaffold, name) for name in scaffold.lambda_names}
+        if batch_iter is None or not any(controls.values()):
+            return state
+
+        @torch.no_grad()
+        def pairs(batches):
+            batches = (batches,) if isinstance(batches, torch.Tensor) else batches
+            return [(hidden, teacher(hidden)) for hidden in batches]
+
+        summary = fit_outputs(
+            scaffold.canonical,
+            pairs(batch_iter),
+            lambda hidden: scaffold(hidden)[0],
+            steps=steps if config is None else None,
+            config=config,
+            val_pairs=None if val_iter is None else pairs(val_iter),
+        )
+        state.reports.append(ErrorReport("intra_distill", asdict(summary) | controls))
+        return state
+
+    def step4_blockwise_distill(self, state, source_block, target_block=None, cache=None, **kwargs):
+        return distill_block(state, target_block, cache, **kwargs)
+
+
+def dplr_scan(r, k, v, left, right, log_decay, state=None):
+    """DPLR recurrence, with the state indexed by key then value."""
+    batch, _, heads, width = r.shape
+    if state is None:
+        state = r.new_zeros(batch, heads, width, v.shape[-1], dtype=torch.float32)
+    else:
+        state = state.float()
+    output = []
+    for rt, kt, vt, at, bt, wt in zip(
+        *(tensor.float().unbind(1) for tensor in (r, k, v, left, right, log_decay)), strict=True
+    ):
+        correction = (at.unsqueeze(-2) @ state).squeeze(-2)
+        state = (
+            state * wt.exp().unsqueeze(-1)
+            + bt.unsqueeze(-1) * correction.unsqueeze(-2)
+            + kt.unsqueeze(-1) * vt.unsqueeze(-2)
+        )
+        output.append((rt.unsqueeze(-2) @ state).squeeze(-2))
+    return torch.stack(output, dim=1), state
+
+
+def dplr_forward(r, k, v, left, right, log_decay, *, flash=False, decay_scale=8.0):
+    if not flash:
+        return dplr_scan(r, k, v, left, right, log_decay)[0]
+    logits = (-log_decay / decay_scale).clamp(1e-8, 1 - 1e-6).logit().expand_as(r)
+    result = load_flash_rwkv2().pretrain_tmix_wkv7_recurrent_bf16(
+        *(
+            value.flatten(-2).to(torch.bfloat16).contiguous()
+            for value in (r, logits, k, v, left, right)
+        ),
+        head_size=r.shape[-1],
+        decay_scale=decay_scale,
+    )
+    return result.reshape_as(v).float()
+
+
+def prepare_wkv(attn, hidden, first, shift=None):
+    previous = (
+        F.pad(hidden[:, :-1], (0, 0, 1, 0))
+        if shift is None
+        else torch.cat((shift[:, None], hidden[:, :-1]), dim=1)
+    )
+    delta = previous - hidden
+    shifted = [hidden + delta * getattr(attn, f"x_{name}") for name in "rwkvag"]
+    if attn.layer_idx and first is None:
+        first = attn.v_proj(shifted[3])
+    return attn._prepare_wkv(*shifted, first)
+
+
+def readout(attn, raw, r, k, v, gate):
+    shape = (attn.num_heads, attn.head_size)
+    normalized = attn.g_norm(raw.reshape(-1, attn.tmix_hidden_size).to(attn.g_norm.weight))
+    shortcut = (r.float() * k.float()).unflatten(-1, shape) * attn.r_k.float()
+    shortcut = shortcut.sum(-1, keepdim=True) * v.float().unflatten(-1, shape)
+    boundary = normalized.reshape_as(r).float() + shortcut.flatten(-2)
+    features = boundary * gate.float()
+    return attn.o_proj(features.to(attn.o_proj.weight)), features
+
+
+def _reference_features(attn, hidden, v_first=None, shift=None, state=None):
+    r, decay, k, v, left, right, gate, first = prepare_wkv(attn, hidden, v_first, shift)
+    log_decay = -attn.config.decay_scale * (decay.float() + attn.w0.flatten().float()).sigmoid()
+    shape = (attn.num_heads, attn.head_size)
+    raw, next_state = dplr_scan(
+        *(value.unflatten(-1, shape) for value in (r, k, v, left, right, log_decay)),
+        None if state is None else state.transpose(-1, -2),
+    )
+    return raw, (r, k, v, gate), first, next_state
+
+
+def wkv_features(attn: RwkvAttention, hidden, v_first=None):
+    r, decay, k, v, left, right, gate, _ = prepare_wkv(attn, hidden, v_first)
+    if hidden.is_cuda and hidden.dtype == torch.bfloat16:
+        raw = load_flash_rwkv2().pretrain_tmix_wkv7_recurrent_bf16(
+            *(tensor.contiguous() for tensor in (r, decay, k, v, left, right)),
+            head_size=attn.head_size,
+            decay_scale=attn.config.decay_scale,
+            decay_bias=attn.w0.flatten(),
+        )
+    else:
+        log_decay = -attn.config.decay_scale * (decay.float() + attn.w0.flatten().float()).sigmoid()
+        raw, _ = dplr_scan(
+            *(
+                tensor.unflatten(-1, (attn.num_heads, attn.head_size))
+                for tensor in (r, k, v, left, right, log_decay)
+            )
+        )
+    return raw, (r, k, v, gate)
+
+
+def rwkv_reference(attn: RwkvAttention, hidden, v_first=None, shift=None, state=None):
+    """PyTorch reference for the pinned RwkvAttention, including its cache layout."""
+    raw, inputs, first, next_state = _reference_features(attn, hidden, v_first, shift, state)
+    output, _ = readout(attn, raw, *inputs)
+    return output, first, hidden[:, -1], next_state.transpose(-1, -2).contiguous()
+
+
+def rwkv_forward(attn: RwkvAttention, hidden, v_first=None, *, cache=None):
+    """Dispatch to the pinned FlashRWKV2 path or the PyTorch reference."""
+    flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
+    shift = state = None
+    if cache is not None:
+        shift, state, _ = cache.layer_states(
+            attn.layer_idx, hidden, training=torch.is_grad_enabled()
+        )
+    if flash and cache is not None and not torch.is_grad_enabled():
+        r, decay, k, v, left, right, gate, first = prepare_wkv(attn, hidden, v_first, shift)
+        backend = load_flash_rwkv2()
+        shape = (-1, attn.num_heads, attn.head_size)
+        raw = cache.recurrent_forward(
+            backend,
+            *(value.reshape(shape).contiguous() for value in (r, decay, k, v, left, right)),
+            state,
+            attn.w0.flatten(),
+            cache.recurrent_metadata(backend, *hidden.shape[:2], hidden.device),
+        )
+        output, _ = readout(attn, raw, r, k, v, gate)
+        cache.update_layer(attn.layer_idx, attention_shift=hidden[:, -1], training=False)
+        return output, first
+    if flash:
+        if attn.layer_idx and v_first is None:
+            previous = F.pad(hidden[:, :-1], (0, 0, 1, 0))
+            if shift is not None:
+                previous = torch.cat((shift[:, None], hidden[:, :-1]), dim=1)
+            v_first = attn.v_proj(hidden + (previous - hidden) * attn.x_v)
+        result = attn(hidden, v_first, shift, state, use_unfused_projections=True)
+    else:
+        result = rwkv_reference(attn, hidden, v_first, shift, state)
+    output, first, next_shift, next_state = result
+    if cache is not None:
+        cache.update_layer(attn.layer_idx, next_shift, next_state, training=torch.is_grad_enabled())
+    return output, first
+
+
+def initialize_controls(target: RwkvAttention):
+    """Set a neutral recurrence and a constant unit gate before assigning projections."""
+    assigned = set()
+    with torch.no_grad():
+        for name, parameter in target.named_parameters():
+            if name in {"r_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight"}:
+                continue
+            parameter.fill_(
+                {
+                    "w0": -12,
+                    "a0": -12,
+                    "v0": -16,
+                    "k_k": 1,
+                    "g_norm.weight": 1,
+                }.get(name, 0)
+            )
+            assigned.add(name)
+        target.g2[0].fill_(2)
+    return assigned
+
+
+def absorb_output_residual(target: RwkvAttention, hidden, teacher, *, norm_target=None):
+    """Fit channelwise normalization and the output residual on calibration activations."""
+    raw, inputs = wkv_features(target, hidden)
+    if norm_target is not None:
+        flat = raw.float().reshape(-1, target.tmix_hidden_size)
+        group = F.group_norm(flat, target.num_heads, eps=target.g_norm.eps)
+        weight, bias, _ = fit_channel_affine(group, norm_target)
+        target.g_norm.weight.copy_(weight)
+        target.g_norm.bias.copy_(bias)
+    prediction, features = readout(target, raw, *inputs)
+    design = features.flatten(0, 1).float()
+    residual = (teacher.float() - prediction.float()).flatten(0, 1)
+    correction = least_squares(design, residual)
+    target.o_proj.weight.add_(correction.to(target.o_proj.weight))
+
+
+def distill_block(state, target_block, cache, *, forward=None, steps=0, config=None):
+    if forward is not None and (steps or config is not None):
+        hidden, first = (cache.load(), cache.load_v_first()) if cache is not None else (None, None)
+        pairs, predict, *validation = forward(state.module, hidden, first)
+        summary = fit_outputs(
+            state.module,
+            pairs,
+            predict,
+            steps=steps if config is None else None,
+            config=config,
+            val_pairs=validation[0] if validation else None,
+        )
+        state.reports.append(ErrorReport("block_distill", asdict(summary)))
+    return state

@@ -7,7 +7,7 @@ from transformers.models.rwkv.configuration_rwkv import RwkvConfig
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
 from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, KDA2RWKVSurgeon, MLA2RWKVSurgeon
-from any2rwkv.tmix.gdn2rwkv import initialize_controls, rwkv_attention_reference
+from any2rwkv.tmix.base import initialize_controls, rwkv_reference
 from any2rwkv.tmix.gqa2rwkv import evaluate_gqa_recall, exact_gqa_attention
 from any2rwkv.tmix.kda2rwkv import kda_to_dplr
 from any2rwkv.tmix.qsa2gqa import DenseGQA
@@ -52,11 +52,41 @@ def test_gdn_source_endpoint_and_canonical_contract(groups):
     with pytest.warns(SurgeryIncompleteWarning, match="source.conv1d.weight"):
         surgeon.check_progress(state, spec)
     scaffold.set_lambdas()
-    torch.testing.assert_close(
-        scaffold(hidden)[0], rwkv_attention_reference(spec.target, hidden)[0]
-    )
+    torch.testing.assert_close(scaffold(hidden)[0], rwkv_reference(spec.target, hidden)[0])
     final = surgeon.step3_absorb_error(state, source, hidden)
     assert surgeon.check_progress(final, spec, strict=True).is_complete
+
+
+@torch.no_grad()
+def test_gdn_partial_transfer_keeps_erase_contracting():
+    source = Qwen3_5GatedDeltaNet(
+        Qwen3_5TextConfig(
+            hidden_size=16,
+            num_hidden_layers=1,
+            layer_types=["linear_attention"],
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_num_key_heads=1,
+            linear_num_value_heads=1,
+        ),
+        0,
+    ).eval()
+    source.in_proj_qkv.weight.fill_(0.05)
+    source.conv1d.weight.zero_()
+    source.conv1d.weight[..., -1].fill_(1)
+    hidden = torch.ones(1, 192, 16)
+    surgeon = GDN2RWKVSurgeon()
+    spec = surgeon.step0_load_architecture(source)
+    state = surgeon.step1_math_init(source, spec, hidden)
+    target = spec.target
+    target.k_proj.weight.fill_(-0.05)
+    target.x_k.zero_()
+    target.a0.fill_(12)
+    target.a1.zero_()
+    target.w0.fill_(-24)
+    target.w1.zero_()
+    state.module.set_lambdas(0.0, lambda_a=1.0, lambda_w=1.0)
+    assert torch.isfinite(state.module(hidden)[0]).all()
 
 
 def _gqa():
@@ -86,8 +116,19 @@ def test_gqa_value_split_exact_gate_and_recall():
     torch.testing.assert_close(target.v_proj(hidden), expected_values)
     source_gate = source.q_proj(hidden).reshape(2, 5, 2, 512)[..., 256:].flatten(-2).sigmoid()
     torch.testing.assert_close((hidden @ target.g1).sigmoid() @ target.g2, source_gate)
+    target.o_proj.weight.mul_(1.1)
+    state.module.set_lambdas(0.000001)
+    torch.testing.assert_close(
+        state.module(hidden)[0], exact_gqa_attention(source, hidden), atol=1e-5, rtol=1e-4
+    )
+    state.module.set_lambdas(0.5)
+    assert state.module(hidden)[0].isfinite().all()
+    state.module.set_lambdas(0.999999)
+    torch.testing.assert_close(
+        state.module(hidden)[0], rwkv_reference(target, hidden)[0], atol=1e-5, rtol=1e-4
+    )
     state.module.set_lambdas()
-    torch.testing.assert_close(state.module(hidden)[0], rwkv_attention_reference(target, hidden)[0])
+    torch.testing.assert_close(state.module(hidden)[0], rwkv_reference(target, hidden)[0])
     assert evaluate_gqa_recall(target, (8,))["teacher_recall_8_hit_at_1"] == 1
     assert "E3_linear_q_nmse" in surgeon.run(source, hidden, mode="audit")[1].reports[0].metrics
 

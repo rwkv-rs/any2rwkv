@@ -5,9 +5,9 @@ import copy
 import torch
 from torch import nn
 
+from ..utils.math_ops import least_squares
 from ..utils.metrics import ErrorReport
 from ..utils.protocols import ArchitectureSpec, BlockSurgeon, SurgeryState, fit_outputs
-from .gdn2rwkv import least_squares
 from .gqa2rwkv import _exact, _parts, _rotary_embedding, exact_gqa_attention
 
 

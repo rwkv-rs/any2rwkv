@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from transformers.models.rwkv.modeling_rwkv import RwkvFeedForward
 
-from ..tmix.gdn2rwkv import least_squares
+from ..utils.math_ops import least_squares
 from ..utils.metrics import ErrorReport
 from ..utils.protocols import ArchitectureSpec, SurgeryState, fit_outputs
 from .base import CmixSurgeon

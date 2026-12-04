@@ -6,8 +6,9 @@ import torch
 from torch import nn
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
-from ..utils.protocols import ArchitectureSpec, BlockSurgeon, SurgeryState
-from .gdn2rwkv import initialize_controls, least_squares
+from ..utils.math_ops import least_squares
+from ..utils.protocols import ArchitectureSpec, SurgeryState
+from .base import TmixSurgeon, initialize_controls
 
 
 def kda_to_dplr(query, key, value, beta, log_decay):
@@ -15,7 +16,7 @@ def kda_to_dplr(query, key, value, beta, log_decay):
     return query, key, value * beta, -(key * log_decay.exp()), key * beta, log_decay
 
 
-class KDA2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, RwkvAttention]):
+class KDA2RWKVSurgeon(TmixSurgeon[nn.Module, RwkvAttention]):
     """Transfer KDA projections and fit channelwise decay when supplied by the source.
 
     Sources may expose log_decay(hidden) and beta_logits(hidden) for activation

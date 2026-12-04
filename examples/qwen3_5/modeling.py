@@ -16,12 +16,7 @@ from transformers.models.rwkv.configuration_rwkv import RwkvConfig
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention, RwkvCache
 from transformers.utils.deprecation import deprecate_kwarg
 
-from any2rwkv.tmix.gdn2rwkv import (
-    ALPHAS,
-    attention_forward,
-    initialize_controls,
-    rwkv_attention_reference,
-)
+from any2rwkv.tmix.base import initialize_controls, rwkv_forward, rwkv_reference
 
 from .presets import detect_variant
 
@@ -57,7 +52,7 @@ class Qwen35RWKVConfig(PreTrainedConfig):
                 head_size=128,
                 decay_scale=8.0,
                 gate_low_rank_dim=geometry.tmix_hidden_size,
-                decay_low_rank_dim=geometry.gdn_value_heads * len(ALPHAS),
+                decay_low_rank_dim=geometry.gdn_value_heads * 8,
                 a_low_rank_dim=geometry.gdn_value_heads * 2,
             )
         self.rwkv_config = rwkv_config if isinstance(rwkv_config, dict) else rwkv_config.to_dict()
@@ -86,7 +81,7 @@ class Qwen35RWKVDecoderLayer(nn.Module):
     def forward(self, hidden, v_first=None, cache=None, mask=None):
         inputs = self.input_layernorm(hidden)
         if mask is None:
-            mixed, v_first = attention_forward(self.tmix, inputs, v_first, cache=cache)
+            mixed, v_first = rwkv_forward(self.tmix, inputs, v_first, cache=cache)
         else:
             shift = state = None
             if cache is not None:
@@ -96,7 +91,7 @@ class Qwen35RWKVDecoderLayer(nn.Module):
             outputs, values = [], []
             for index, active in enumerate(mask.unbind(1)):
                 first = None if v_first is None else v_first[:, index : index + 1]
-                output, first, next_shift, next_state = rwkv_attention_reference(
+                output, first, next_shift, next_state = rwkv_reference(
                     self.tmix, inputs[:, index : index + 1], first, shift, state
                 )
                 shift = torch.where(active[:, None], next_shift, 0 if shift is None else shift)

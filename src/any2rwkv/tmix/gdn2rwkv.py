@@ -8,10 +8,20 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
-from transformers.models.rwkv.modeling_rwkv import RwkvAttention, load_flash_rwkv2
+from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
+from ..utils.math_ops import default_calibration, fit_channel_affine, geometric_mean, least_squares
 from ..utils.metrics import ErrorReport, nmse
-from ..utils.protocols import ArchitectureSpec, BlockSurgeon, SurgeryState, fit_outputs
+from ..utils.protocols import ArchitectureSpec, DistillConfig, SurgeryState
+from .base import (
+    TmixSurgeon,
+    absorb_output_residual,
+    dplr_forward,
+    dplr_scan,
+    initialize_controls,
+    prepare_wkv,
+    rwkv_forward,
+)
 
 CLAMP_EPS = 1e-6
 ALPHAS = (0.125, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
@@ -21,21 +31,6 @@ def _apply_shift(hidden: torch.Tensor, weight: torch.Tensor, mu: torch.Tensor) -
     previous = torch.cat((torch.zeros_like(hidden[:, :1]), hidden[:, :-1]), dim=1)
     shifted = hidden + (previous - hidden) * mu.view(1, 1, -1)
     return F.linear(shifted, weight).float()
-
-
-def least_squares(design: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-    """Small-ridge normal-equation least squares, returning output-by-input weights."""
-    design = design.float()
-    target = target.float()
-    rows, columns = design.shape
-    ridge = ((design.square().sum() / columns).clamp_min(1.0)) * 1e-6
-    if rows < columns:
-        gram = design @ design.T
-        gram.diagonal().add_(ridge)
-        return torch.linalg.solve(gram, target).T @ design
-    gram = design.T @ design
-    gram.diagonal().add_(ridge)
-    return torch.linalg.solve(gram, design.T @ target).T
 
 
 def _closed_shift(source, segment: slice) -> tuple[torch.Tensor, torch.Tensor]:
@@ -50,143 +45,36 @@ def _closed_shift(source, segment: slice) -> tuple[torch.Tensor, torch.Tensor]:
     return output_weight, mu
 
 
-def geometric_mean(value: torch.Tensor, dim=(0, 1)) -> torch.Tensor:
-    return torch.exp(value.float().clamp_min(1e-30).log().mean(dim=dim))
+def _fit_shift_als(hidden, teacher, weight, mu, *, steps=4):
+    inputs = hidden.float()
+    previous = F.pad(inputs[:, :-1], (0, 0, 1, 0))
+    delta = previous - inputs
+    width = teacher.shape[-1]
+    teacher = _unit(teacher).flatten(-2)
+    split = max(hidden.shape[0] - max(hidden.shape[0] // 5, 1), 1)
+    validation = slice(split, None) if split < hidden.shape[0] else slice(None)
 
+    def direction_error(w, mix):
+        shifted = inputs[validation] + delta[validation] * mix
+        prediction = _unit(F.linear(shifted, w).unflatten(-1, (-1, width)))
+        return nmse(prediction.flatten(-2), teacher[validation])
 
-def fit_channel_affine(actual: torch.Tensor, target: torch.Tensor):
-    actual = actual.float().reshape(-1, actual.shape[-1])
-    target = target.float().reshape(-1, target.shape[-1])
-    actual_mean = actual.mean(0)
-    target_mean = target.mean(0)
-    centered_actual = actual - actual_mean
-    centered_target = target - target_mean
-    weight = (centered_actual * centered_target).sum(0) / centered_actual.square().sum(0).clamp_min(
-        1e-12
-    )
-    bias = target_mean - weight * actual_mean
-    fitted = actual * weight + bias
-    return weight, bias, nmse(fitted, target)
-
-
-def _scan(r, k, v, left, right, log_decay, state=None):
-    """DPLR recurrence, with the state indexed by key then value."""
-    batch, _, heads, width = r.shape
-    if state is None:
-        state = r.new_zeros(batch, heads, width, width, dtype=torch.float32)
-    else:
-        state = state.float()
-    output = []
-    for rt, kt, vt, at, bt, wt in zip(
-        *(tensor.float().unbind(1) for tensor in (r, k, v, left, right, log_decay)), strict=True
-    ):
-        correction = (at.unsqueeze(-2) @ state).squeeze(-2)
-        state = (
-            state * wt.exp().unsqueeze(-1)
-            + bt.unsqueeze(-1) * correction.unsqueeze(-2)
-            + kt.unsqueeze(-1) * vt.unsqueeze(-2)
-        )
-        output.append((rt.unsqueeze(-2) @ state).squeeze(-2))
-    return torch.stack(output, dim=1), state
-
-
-def _prepare(attn, hidden, first, shift=None):
-    previous = (
-        F.pad(hidden[:, :-1], (0, 0, 1, 0))
-        if shift is None
-        else torch.cat((shift[:, None], hidden[:, :-1]), dim=1)
-    )
-    delta = previous - hidden
-    shifted = [hidden + delta * getattr(attn, f"x_{name}") for name in "rwkvag"]
-    if attn.layer_idx and first is None:
-        first = attn.v_proj(shifted[3])
-    return attn._prepare_wkv(*shifted, first)
-
-
-def _readout(attn, raw, r, k, v, gate):
-    shape = (attn.num_heads, attn.head_size)
-    normalized = attn.g_norm(raw.reshape(-1, attn.tmix_hidden_size).to(attn.g_norm.weight))
-    shortcut = (r.float() * k.float()).unflatten(-1, shape) * attn.r_k.float()
-    shortcut = shortcut.sum(-1, keepdim=True) * v.float().unflatten(-1, shape)
-    boundary = normalized.reshape_as(r).float() + shortcut.flatten(-2)
-    features = boundary * gate.float()
-    return attn.o_proj(features.to(attn.o_proj.weight)), features
-
-
-def _reference_features(attn, hidden, v_first=None, shift=None, state=None):
-    r, decay, k, v, left, right, gate, first = _prepare(attn, hidden, v_first, shift)
-    log_decay = -attn.config.decay_scale * (decay.float() + attn.w0.flatten().float()).sigmoid()
-    shape = (attn.num_heads, attn.head_size)
-    raw, next_state = _scan(
-        *(value.unflatten(-1, shape) for value in (r, k, v, left, right, log_decay)),
-        None if state is None else state.transpose(-1, -2),
-    )
-    return raw, (r, k, v, gate), first, next_state
-
-
-def rwkv_attention_reference(attn: RwkvAttention, hidden, v_first=None, shift=None, state=None):
-    """PyTorch reference for the pinned RwkvAttention, including its cache layout."""
-    raw, readout, first, next_state = _reference_features(attn, hidden, v_first, shift, state)
-    output, _ = _readout(attn, raw, *readout)
-    return output, first, hidden[:, -1], next_state.transpose(-1, -2).contiguous()
-
-
-def attention_forward(attn, hidden, v_first=None, *, cache=None):
-    """Dispatch to the pinned FlashRWKV2 path or the PyTorch reference."""
-    flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
-    shift = state = None
-    if cache is not None:
-        shift, state, _ = cache.layer_states(
-            attn.layer_idx, hidden, training=torch.is_grad_enabled()
-        )
-    if flash and cache is not None and not torch.is_grad_enabled():
-        r, decay, k, v, left, right, gate, first = _prepare(attn, hidden, v_first, shift)
-        backend = load_flash_rwkv2()
-        shape = (-1, attn.num_heads, attn.head_size)
-        raw = cache.recurrent_forward(
-            backend,
-            *(value.reshape(shape).contiguous() for value in (r, decay, k, v, left, right)),
-            state,
-            attn.w0.flatten(),
-            cache.recurrent_metadata(backend, *hidden.shape[:2], hidden.device),
-        )
-        output, _ = _readout(attn, raw, r, k, v, gate)
-        cache.update_layer(attn.layer_idx, attention_shift=hidden[:, -1], training=False)
-        return output, first
-    if flash:
-        if attn.layer_idx and v_first is None:
-            previous = F.pad(hidden[:, :-1], (0, 0, 1, 0))
-            if shift is not None:
-                previous = torch.cat((shift[:, None], hidden[:, :-1]), dim=1)
-            v_first = attn.v_proj(hidden + (previous - hidden) * attn.x_v)
-        result = attn(hidden, v_first, shift, state, use_unfused_projections=True)
-    else:
-        result = rwkv_attention_reference(attn, hidden, v_first, shift, state)
-    output, first, next_shift, next_state = result
-    if cache is not None:
-        cache.update_layer(attn.layer_idx, next_shift, next_state, training=torch.is_grad_enabled())
-    return output, first
-
-
-def initialize_controls(target):
-    """Set a neutral recurrence and a constant unit gate before assigning projections."""
-    assigned = set()
-    with torch.no_grad():
-        for name, parameter in target.named_parameters():
-            if name in {"r_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight"}:
-                continue
-            parameter.fill_(
-                {
-                    "w0": -12,
-                    "a0": -12,
-                    "v0": -16,
-                    "k_k": 1,
-                    "g_norm.weight": 1,
-                }.get(name, 0)
-            )
-            assigned.add(name)
-        target.g2[0].fill_(2)
-    return assigned
+    baseline = best_error = direction_error(weight, mu)
+    best = weight, mu
+    x, dx, y = (value[:split].flatten(0, 1) for value in (inputs, delta, teacher))
+    delta_gram = dx.T @ dx
+    for _ in range(steps):
+        w = least_squares(x + dx * mu, y)
+        gram = delta_gram * (w.T @ w)
+        gram.diagonal().add_(gram.diagonal().mean().clamp_min(1.0) * 1e-6)
+        residual = y - F.linear(x, w)
+        mu, info = torch.linalg.solve_ex(gram, (dx * (residual @ w)).sum(0))
+        if info.item() or not (torch.isfinite(w).all() & torch.isfinite(mu).all()):
+            break
+        error = direction_error(w, mu)
+        if math.isfinite(error) and error < best_error:
+            best, best_error = (w, mu), error
+    return best, baseline, best_error
 
 
 def _gdn_parts(source, hidden, *, taps=None, activate=True, omit_bias=False):
@@ -222,11 +110,21 @@ def _unit(tensor):
     return tensor * (tensor.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
 
 
-def _gdn_raw(q, k, v, beta, decay):
+def _gdn_raw(q, k, v, beta, decay, *, flash=True):
     key = _unit(k)
     read = _unit(q) / math.sqrt(q.shape[-1])
     erase = beta * decay.exp()
-    return _scan(read, key, beta * v, -key, key * erase, decay)[0]
+    flash = flash and q.is_cuda
+    return dplr_forward(
+        read,
+        key,
+        beta * v,
+        -key,
+        key * erase,
+        decay,
+        flash=flash,
+        decay_scale=max(8.0, -decay.min().item() + 1e-3) if flash else 8.0,
+    )
 
 
 def _rms(source, raw):
@@ -236,13 +134,6 @@ def _rms(source, raw):
 
 def _source_output(source, raw, z):
     return source.out_proj((_rms(source, raw) * F.silu(z)).flatten(-2).to(source.out_proj.weight))
-
-
-def _calibration(source, calibration, width):
-    if calibration is not None:
-        return calibration
-    parameter = next(source.parameters())
-    return torch.randn((2, 8, width), generator=torch.Generator().manual_seed(42)).to(parameter)
 
 
 class GDNScaffoldTimeMix(nn.Module):
@@ -269,9 +160,9 @@ class GDNScaffoldTimeMix(nn.Module):
     def forward(self, hidden, v_first=None):
         target = self.canonical
         if all(getattr(self, name) == 1 for name in self.lambda_names):
-            return attention_forward(target, hidden, v_first)
+            return rwkv_forward(target, hidden, v_first)
         raw_q, raw_k, raw_v, beta, source_decay, z = _gdn_parts(self.source, hidden)
-        r, logits, k, v, left, right, gate, first = _prepare(target, hidden, v_first)
+        r, logits, k, v, left, right, gate, first = prepare_wkv(target, hidden, v_first)
         shape = (target.num_heads, target.head_size)
         r, k, v, left, right, gate = (
             t.float().unflatten(-1, shape) for t in (r, k, v, left, right, gate)
@@ -285,10 +176,24 @@ class GDNScaffoldTimeMix(nn.Module):
             r, self.lambda_front * self.lambda_rho
         )
         direction = (-source_key).lerp(left, self.lambda_front)
-        erase = (source_key * beta * source_decay.exp()).lerp(right, self.lambda_a)
+        # A shared direction keeps the rank-one update negative semidefinite throughout.
+        rate = (-left * right).sum(-1, keepdim=True).clamp(0, 1)
+        rate = (beta * source_decay.exp()).lerp(rate, self.lambda_a)
+        erase = -direction * rate
         write_key = source_key.lerp(k, self.lambda_front)
         value = (raw_v * beta).lerp(v, self.lambda_gamma)
-        raw = _scan(read, write_key, value, direction, erase, decay)[0]
+        raw = dplr_forward(
+            read,
+            write_key,
+            value,
+            direction,
+            erase,
+            decay,
+            flash=hidden.is_cuda and hidden.dtype == torch.bfloat16,
+            decay_scale=max(target.config.decay_scale, -decay.detach().min().item() + 1e-3)
+            if hidden.is_cuda
+            else target.config.decay_scale,
+        )
         norm = target.g_norm(raw.flatten(-2).reshape(-1, target.tmix_hidden_size).to(target.w0))
         shortcut = (read * write_key * target.r_k).sum(-1, keepdim=True) * value
         norm = _rms(self.source, raw).lerp(
@@ -308,6 +213,16 @@ def _fit_gdn(source, target, hidden):
     )
     front = [_closed_shift(source, segment) for segment in segments]
     repeats = source.num_v_heads // source.num_k_heads
+    metrics = {}
+    for index, (name, teacher) in enumerate(zip(("q", "k"), (q, k), strict=True)):
+        teacher = teacher[:, :, ::repeats]
+        if target.layer_idx:
+            front[index], baseline, refined = _fit_shift_als(hidden, teacher, *front[index])
+        else:
+            projected = _apply_shift(hidden.float(), *front[index]).reshape_as(teacher)
+            baseline = refined = nmse(_unit(projected), _unit(teacher))
+        metrics[f"D4_{name}_direction_closed_nmse"] = baseline
+        metrics[f"D4_{name}_direction_als_nmse"] = refined
     front = [
         (
             weight.unflatten(0, (-1, target.head_size)).repeat_interleave(repeats, 0).flatten(0, 1),
@@ -375,31 +290,28 @@ def _fit_gdn(source, target, hidden):
     target.g_norm.bias.copy_(bias)
     target.o_proj.weight.copy_(source.out_proj.weight)
     return {
+        **metrics,
+        "D9_legacy_decay_outside_fraction": (
+            (-decay < math.exp(-0.5) * CLAMP_EPS) | (-decay > math.exp(-0.5) * (1 - CLAMP_EPS))
+        )
+        .float()
+        .mean()
+        .item(),
+        "D9_legacy_fast_decay_outside_fraction": (-decay > math.exp(-0.5) * (1 - CLAMP_EPS))
+        .float()
+        .mean()
+        .item(),
         "D9_decay_outside_fraction": ((decay_ratio < CLAMP_EPS) | (decay_ratio > 1 - CLAMP_EPS))
         .float()
         .mean()
         .item(),
+        "D9_fast_decay_outside_fraction": (decay_ratio > 1 - CLAMP_EPS).float().mean().item(),
+        "D9_slow_decay_outside_fraction": (decay_ratio < CLAMP_EPS).float().mean().item(),
         "D10_group_norm_affine_nmse": norm_error,
     }
 
 
-def absorb_output(target, hidden, teacher, *, norm_target=None):
-    """Fit channelwise normalization and the output residual on calibration activations."""
-    raw, readout, _, _ = _reference_features(target, hidden)
-    if norm_target is not None:
-        flat = raw.reshape(-1, target.tmix_hidden_size)
-        group = F.group_norm(flat, target.num_heads, eps=target.g_norm.eps)
-        weight, bias, _ = fit_channel_affine(group, norm_target)
-        target.g_norm.weight.copy_(weight)
-        target.g_norm.bias.copy_(bias)
-    prediction, features = _readout(target, raw, *readout)
-    design = features.flatten(0, 1).float()
-    residual = (teacher.float() - prediction.float()).flatten(0, 1)
-    correction = least_squares(design, residual)
-    target.o_proj.weight.add_(correction.to(target.o_proj.weight))
-
-
-class GDN2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, GDNScaffoldTimeMix]):
+class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
     def __init__(self, *, decay_scale=8.0, target_config=None, layer_idx=None):
         self.decay_scale = decay_scale
         self.target_config = target_config
@@ -432,7 +344,7 @@ class GDN2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, GDNScaffoldTimeMix]
     def step1_math_init(self, source, spec, calibration=None):
         target = spec.target
         assigned = initialize_controls(target)
-        hidden = _calibration(source, calibration, target.hidden_size)
+        hidden = default_calibration(source, calibration, target.hidden_size)
         metrics = _fit_gdn(source, target, hidden)
         assigned.update(f"{name}_proj.weight" for name in "rkvo")
         return SurgeryState(
@@ -441,18 +353,26 @@ class GDN2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, GDNScaffoldTimeMix]
             reports=[ErrorReport("math_init", metrics)],
         )
 
-    def step2_intra_block_distill(self, state, source, batch_iter=None, *, steps=1, **lambdas):
-        scaffold = state.module
-        scaffold.set_lambdas(1.0, **lambdas)
-        if batch_iter is not None:
-            batches = (batch_iter,) if isinstance(batch_iter, torch.Tensor) else batch_iter
-            pairs = []
-            with torch.no_grad():
-                for hidden in batches:
-                    *components, gate = _gdn_parts(source, hidden)
-                    pairs.append((hidden, _source_output(source, _gdn_raw(*components), gate)))
-            fit_outputs(scaffold.canonical, pairs, lambda x: scaffold(x)[0], steps=steps)
-        return state
+    def step2_intra_block_distill(
+        self,
+        state,
+        source,
+        batch_iter=None,
+        *,
+        steps=1,
+        config: DistillConfig | None = None,
+        val_iter=None,
+        **lambdas,
+    ):
+        return self._distill_scaffold(
+            state,
+            source,
+            batch_iter,
+            steps=steps,
+            config=config,
+            val_iter=val_iter,
+            lambdas=lambdas,
+        )
 
     @torch.no_grad()
     def step3_absorb_error(self, state, source, calibration=None, **kwargs):
@@ -460,7 +380,7 @@ class GDN2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, GDNScaffoldTimeMix]
         if calibration is not None:
             *parts, gate = _gdn_parts(source, calibration)
             source_raw = _gdn_raw(*parts)
-            absorb_output(
+            absorb_output_residual(
                 target,
                 calibration,
                 _source_output(source, source_raw, gate),
@@ -468,18 +388,15 @@ class GDN2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, GDNScaffoldTimeMix]
             )
         return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
 
-    def step4_blockwise_distill(self, state, source_block, target_block=None, cache=None, **kwargs):
-        return distill_block(state, target_block, cache, **kwargs)
-
     @torch.no_grad()
     def step5_collect_metrics(self, source, candidate, calibration=None, **kwargs):
-        hidden = _calibration(source, calibration, source.in_proj_qkv.in_features)
+        hidden = default_calibration(source, calibration, source.in_proj_qkv.in_features)
         q, k, v, beta, decay, z = _gdn_parts(source, hidden)
-        raw = _gdn_raw(q, k, v, beta, decay)
+        raw = _gdn_raw(q, k, v, beta, decay, flash=candidate is not None)
         teacher = _source_output(source, raw, z)
         if candidate is not None:
             return ErrorReport.from_tensors(
-                "final", attention_forward(candidate, hidden)[0], teacher, prefix="tmix_"
+                "final", rwkv_forward(candidate, hidden)[0], teacher, prefix="tmix_"
             )
         report = ErrorReport("audit")
         for label, kwargs in (
@@ -511,7 +428,9 @@ class GDN2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, GDNScaffoldTimeMix]
         read = _unit(q) / math.sqrt(target.head_size)
         erase = beta * decay.exp()
         rho = geometric_mean((q.square().sum(-1) + 1e-6).rsqrt()) / math.sqrt(target.head_size)
-        raw_read = _scan(q * rho[None, None, :, None], key, beta * v, -key, key * erase, decay)[0]
+        raw_read = dplr_scan(q * rho[None, None, :, None], key, beta * v, -key, key * erase, decay)[
+            0
+        ]
         report.metrics["D5_read_gain"] = nmse(_source_output(source, raw_read, z), teacher)
         key_norm = (k.square().sum(-1, keepdim=True) + 1e-6).sqrt()
         for label, ka in (
@@ -520,14 +439,14 @@ class GDN2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, GDNScaffoldTimeMix]
         ):
             factor = (1 + (erase - 1) * ka).clamp_min(1e-6)
             gamma = geometric_mean(beta / (key_norm * factor))
-            substitute = _scan(read, k * factor, v * gamma, -key, key * erase, decay)[0]
+            substitute = dplr_scan(read, k * factor, v * gamma, -key, key * erase, decay)[0]
             report.metrics[label] = nmse(_source_output(source, substitute, z), teacher)
         rate = (
             (target.a0.flatten().float() + hidden.float() @ target.a1.float() @ target.a2.float())
             .sigmoid()
             .reshape_as(q)
         )
-        raw_erase = _scan(read, key, beta * v, -key, key * rate, decay)[0]
+        raw_erase = dplr_scan(read, key, beta * v, -key, key * rate, decay)[0]
         report.metrics["D8_erase"] = nmse(_source_output(source, raw_erase, z), teacher)
         clamped = decay.clamp(
             -target.config.decay_scale * (1 - CLAMP_EPS), -target.config.decay_scale * CLAMP_EPS
@@ -535,7 +454,7 @@ class GDN2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, GDNScaffoldTimeMix]
         logits = (hidden.float() @ target.w1.float()).tanh() @ target.w2.float()
         fitted = -target.config.decay_scale * (logits + target.w0.flatten().float()).sigmoid()
         for label, alternative in (("D9_clamp", clamped), ("D9_decay", fitted.reshape_as(q))):
-            raw_decay = _scan(
+            raw_decay = dplr_scan(
                 read, key, beta * v, -key, key * beta * alternative.exp(), alternative
             )[0]
             report.metrics[label] = nmse(_source_output(source, raw_decay, z), teacher)
@@ -550,13 +469,5 @@ class GDN2RWKVSurgeon(BlockSurgeon[nn.Module, RwkvAttention, GDNScaffoldTimeMix]
             source.out_proj(gated.flatten(-2).to(source.out_proj.weight)), teacher
         )
         report.metrics.update(initialized.reports[0].metrics)
-        report.metrics["D12_canonical"] = nmse(attention_forward(target, hidden)[0], teacher)
+        report.metrics["D12_canonical"] = nmse(rwkv_forward(target, hidden)[0], teacher)
         return report
-
-
-def distill_block(state, target_block, cache, *, forward=None, steps=0):
-    if forward is not None and steps:
-        hidden, first = (cache.load(), cache.load_v_first()) if cache is not None else (None, None)
-        pairs, predict = forward(state.module, hidden, first)
-        fit_outputs(state.module, pairs, predict, steps=steps)
-    return state
