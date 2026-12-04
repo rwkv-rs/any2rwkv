@@ -1,0 +1,236 @@
+import json
+import math
+
+import pytest
+import torch
+from transformers import AutoModelForCausalLM
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5ForCausalLM,
+    Qwen3_5ForConditionalGeneration,
+)
+from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+    Qwen3_5MoeForCausalLM,
+    Qwen3_5MoeSparseMoeBlock,
+)
+from transformers.models.rwkv.modeling_rwkv import RwkvAttention, RwkvCache
+
+from any2rwkv.utils.cache import LastLayerCache
+from any2rwkv.utils.eval import compare_eval_reports, run_uncheatable_eval
+from examples.qwen3_5.convert import convert_qwen35, load_source
+from examples.qwen3_5.modeling import Qwen35RWKVForCausalLM
+from examples.qwen3_5.presets import PRESETS
+
+
+@pytest.fixture(autouse=True, scope="module")
+def cpu_threads():
+    previous = torch.get_num_threads()
+    torch.set_num_threads(2)
+    yield
+    torch.set_num_threads(previous)
+
+
+def tiny_qwen(variant, *, layers=2):
+    width, k_heads, v_heads, q_heads, kv_heads = {
+        "2b": (256, 2, 2, 1, 1),
+        "27b": (96, 2, 6, 3, 1),
+        "35b": (96, 2, 4, 2, 1),
+    }[variant]
+    config_cls = Qwen3_5MoeTextConfig if variant == "35b" else Qwen3_5TextConfig
+    model_cls = Qwen3_5MoeForCausalLM if variant == "35b" else Qwen3_5ForCausalLM
+    kwargs = (
+        {
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 32,
+            "shared_expert_intermediate_size": 32,
+        }
+        if variant == "35b"
+        else {"intermediate_size": 64}
+    )
+    return model_cls(
+        config_cls(
+            vocab_size=32,
+            hidden_size=width,
+            num_hidden_layers=layers,
+            max_position_embeddings=128,
+            layer_types=["linear_attention", "full_attention"][:layers],
+            head_dim=256,
+            num_attention_heads=q_heads,
+            num_key_value_heads=kv_heads,
+            linear_num_key_heads=k_heads,
+            linear_num_value_heads=v_heads,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_conv_kernel_dim=4,
+            tie_word_embeddings=variant == "2b",
+            bos_token_id=1,
+            eos_token_id=2,
+            pad_token_id=0,
+            **kwargs,
+        )
+    ).eval()
+
+
+@pytest.mark.parametrize("variant", ["2b", "27b", "35b"])
+@torch.no_grad()
+def test_conversion_roundtrip(variant, tmp_path):
+    torch.manual_seed(42)
+    source = tiny_qwen(variant)
+    ids = torch.tensor([[3, 4, 5, 6], [5, 6, 7, 8]])
+    model, report = convert_qwen35(source, calibration_ids=ids, output_dir=tmp_path)
+    assert all(layer["progress"]["final"]["is_complete"] for layer in report["layers"])
+    assert (tmp_path / "surgery_report.json").exists()
+    for index, layer in enumerate(model.model.layers):
+        assert isinstance(layer.tmix, RwkvAttention)
+        assert layer.mlp is source.model.layers[index].mlp
+    assert isinstance(model.model.layers[0].mlp, Qwen3_5MoeSparseMoeBlock) == (variant == "35b")
+    assert (model.config.hidden_size != model.model.rwkv_config.tmix_hidden_size) == (
+        variant != "2b"
+    )
+    reloaded, info = Qwen35RWKVForCausalLM.from_pretrained(tmp_path, output_loading_info=True)
+    assert not info["missing_keys"] and not info["unexpected_keys"]
+    assert isinstance(AutoModelForCausalLM.from_config(reloaded.config), Qwen35RWKVForCausalLM)
+    full = model(ids, use_cache=False).logits
+    torch.testing.assert_close(reloaded(ids, use_cache=False).logits, full)
+    prefix = reloaded(ids[:, :2], use_cache=True)
+    assert isinstance(prefix.cache, RwkvCache)
+    suffix = reloaded(ids[:, 2:], cache=prefix.cache, use_cache=True)
+    assert suffix.cache.get_seq_length() == ids.shape[1]
+    torch.testing.assert_close(suffix.logits, full[:, 2:], atol=1e-5, rtol=1e-4)
+    assert reloaded.generate(ids, max_new_tokens=2, do_sample=False).shape[1] >= 5
+
+    padded = torch.cat((torch.zeros_like(ids[:, :1]), ids), dim=1)
+    mask = padded != 0
+    torch.testing.assert_close(reloaded(padded, attention_mask=mask).logits[:, 1:], full)
+
+
+def test_full_conversion_uses_cache_and_block_steps(tmp_path):
+    torch.manual_seed(2)
+    source = tiny_qwen("35b")
+    ids = torch.tensor([[2, 4, 5, 6], [5, 8, 2, 1]])
+    cache = LastLayerCache(tmp_path)
+    initial, _ = convert_qwen35(source, calibration_ids=ids)
+    trained, report = convert_qwen35(
+        source,
+        calibration_ids=ids,
+        mode="full",
+        offload_source_layers=True,
+        cache=cache,
+    )
+    assert not torch.equal(
+        initial.model.layers[1].tmix.o_proj.weight, trained.model.layers[1].tmix.o_proj.weight
+    )
+    assert cache.load_v_first().shape[-1] == 512
+    assert report["layers"][1]["errors"][-1]["stage"] == "block"
+
+
+def test_audit_and_load_local_teacher(tmp_path):
+    config = Qwen3_5Config(
+        text_config=tiny_qwen("2b").config,
+        vision_config={
+            "depth": 1,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_heads": 2,
+            "out_hidden_size": 256,
+            "num_position_embeddings": 16,
+        },
+    )
+    source = Qwen3_5ForConditionalGeneration(config)
+    source.save_pretrained(tmp_path)
+    loaded, info = load_source(tmp_path, output_loading_info=True)
+    assert not info["missing_keys"]
+    for key, tensor in source.model.language_model.state_dict().items():
+        torch.testing.assert_close(loaded.model.state_dict()[key], tensor)
+    target, report = convert_qwen35(loaded, mode="audit", output_dir=tmp_path)
+    assert target is None
+    assert "D12_canonical" in report["layers"][0]["errors"][0]["metrics"]
+    assert "E5_decay" in report["layers"][1]["errors"][0]["metrics"]
+    assert PRESETS["qwen3_5-27b"].gdn_value_heads == 48
+    assert PRESETS["qwen3_5-35b-a3b"].num_experts == 256
+
+
+class TextTokenizer:
+    bos_token_id = 1
+    eos_token_id = 2
+
+    def encode(self, text, **kwargs):
+        return [ord(character) % 29 + 3 for character in text]
+
+
+def test_uncheatable_sliding_window_and_report(tmp_path):
+    source = tiny_qwen("2b", layers=1)
+    source.lm_head.weight.data.zero_()
+    path = tmp_path / "local.jsonl"
+    path.write_text(json.dumps({"content": "aébcdef", "category": "news"}) + "\n")
+    report = run_uncheatable_eval(
+        source,
+        TextTokenizer(),
+        path,
+        context_length=4,
+        stride=2,
+    )
+    assert report["news"]["tokens"] == 7
+    assert report["news"]["bytes"] == 8
+    assert report["news"]["nll"] == pytest.approx(7 * math.log(32))
+    comparison = compare_eval_reports(report, report, tmp_path)
+    assert comparison["metrics"]["news/bits_per_byte"]["delta"] == 0
+    assert "news/compression_rate" in (tmp_path / "eval_comparison.md").read_text()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashRWKV2 requires CUDA")
+@pytest.mark.parametrize("wkv_mode", ["fp32io16", "fp16"])
+# The pinned FlashRWKV2 backward kernel still calls TileLang's deprecated T.symbolic.
+@pytest.mark.filterwarnings(
+    r"ignore:T\.symbolic.*is deprecated:DeprecationWarning:tilelang\.utils\.deprecated"
+)
+@torch.no_grad()
+def test_cuda_flashrwkv2_cache(wkv_mode):
+    torch.manual_seed(13)
+    source = tiny_qwen("35b").to("cuda", dtype=torch.bfloat16)
+    ids = torch.tensor([[3, 4, 5, 6]], device="cuda")
+    model, _ = convert_qwen35(source, calibration_ids=ids, wkv_mode=wkv_mode)
+    full = model(ids, use_cache=False).logits
+    prefix = model(ids[:, :2], use_cache=True)
+    suffix = model(ids[:, 2:], cache=prefix.cache, use_cache=True)
+    shift, state, _ = suffix.cache.layer_states(0, model.model.embed_tokens(ids), training=False)
+    assert shift.shape[-1] == source.config.hidden_size
+    assert state.shape[-3:] == (source.config.linear_num_value_heads, 128, 128)
+    assert state.dtype == (torch.float16 if wkv_mode == "fp16" else torch.float32)
+    torch.testing.assert_close(suffix.logits.float(), full[:, 2:].float(), atol=0.035, rtol=0.15)
+    if wkv_mode == "fp32io16":
+        with torch.enable_grad():
+            loss = model(ids, use_cache=False).logits.float().square().mean()
+            gradients = torch.autograd.grad(loss, model.model.layers[0].tmix.w1)[0]
+        assert torch.isfinite(gradients).all() and gradients.abs().max() > 0
+
+
+def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):
+    import sys
+    from types import ModuleType
+
+    from examples.qwen3_5.eval import evaluate_qwen35
+
+    lm_eval = ModuleType("lm_eval")
+    huggingface = ModuleType("lm_eval.models.huggingface")
+    calls = []
+
+    def hflm(**kwargs):
+        calls.append(kwargs)
+        return kwargs["pretrained"]
+
+    def simple_evaluate(*, model, tasks, num_fewshot, limit):
+        assert tasks == ["hellaswag"] and num_fewshot == 3 and limit == 2
+        return {"results": {"hellaswag": {"acc,none": model}}}
+
+    lm_eval.simple_evaluate = simple_evaluate
+    huggingface.HFLM = hflm
+    monkeypatch.setitem(sys.modules, "lm_eval", lm_eval)
+    monkeypatch.setitem(sys.modules, "lm_eval.models.huggingface", huggingface)
+    comparison = evaluate_qwen35(
+        0.75, 0.5, tasks=["hellaswag"], num_fewshot=3, limit=2, output_dir=tmp_path
+    )
+    assert [call["pretrained"] for call in calls] == [0.75, 0.5]
+    assert comparison["metrics"]["lm_eval/hellaswag/acc,none"]["delta"] == -0.25

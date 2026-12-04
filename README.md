@@ -1,63 +1,51 @@
 # Any2RWKV
 
-Any2RWKV implements a research conversion of the Qwen3.5-2B text backbone to RWKV
-recurrent token mixing. Each GDN
-layer keeps its complete source frontend, control projections, `RMSNormGated`,
-and `out_proj`; only its matrix-state recurrence is executed by RWKV-7 WKV. Each
-GQA layer copies the source Q/K/V/O, norms, RoPE, and output gate into a pure
-RWKV positive-feature state, with trainable token shifts, decay, rank-one state
-corrections, value residuals, normalization and the RKV readout term. New components
-start with zero contribution or identity behavior, preserving transferred outputs.
-The first layer's values are carried through both layerwise caches and model forward.
-Qwen embeddings, decoder RMSNorm, MLP, residual
-structure, tokenizer, and tied LM head remain unchanged.
+Architecture surgery for converting sequence mixers to RWKV-7. The library uses the RWKV
+modules and recurrent cache from `transformers-rwkv` and the CUDA kernels from FlashRWKV2.
 
-An opt-in [GQA priming path](docs/gqa_priming.md) transfers the full signed Q/K/V
-representations into one RWKV7 DPLR state per query head, with adaptive K/V head
-expansion (AGQA). It provides a separate GQA-only layerwise alignment entry and
-checkpoint schema. The existing positive-feature conversion and scaffold commands
-remain the default; their acceptance checks do not apply to the priming variant.
+`any2rwkv.tmix` contains GDN, GQA, QSA, MLA and KDA surgeries. QSA composes a sparse-to-dense
+GQA surgery with the GQA-to-RWKV surgery. Separate packages cover channel mixing, vocabulary
+transplants and residual connections.
 
-During layerwise distillation the frozen source GQA block is a teacher only. An
-external gate mixes teacher and pure RWKV outputs through the fixed schedule
-`0.9 → 0.75 → 0.5 → 0.25 → 0.1 → 0.0`; the loss always includes a four-times
-weighted pure RWKV term. Distillation optimizes the pure RWKV TMix parameters
-directly. Each epoch selects for both validation Block NMSE and recall with learned
-dynamics enabled. Only an accepted gate-zero candidate becomes a layer checkpoint.
-Runtime and final checkpoints contain no GQA teacher, sidecar,
-eviction policy, beta, or temporary gate. With fixed inputs this loss equals
-`[4 + (1 - g)^2] * NMSE(R, G)`: the gate schedule changes the loss scale but adds
-no retrieval capacity. Validation Block NMSE tracks improvement from initialization;
-there is no arbitrary `0.003` quality cutoff. Each final GQA layer must pass recall,
-reference/operator parity, and fixed-state cache checks before saving.
+A block surgeon loads the architecture and derives a weight contract in Step 0. Step 1 assigns
+mathematical initialization weights. Steps 2 and 3 train and remove transitional scaffolds.
+Step 4 aligns the complete decoder block using the preceding converted block's activations.
+Step 5 measures output error. Weight reports track which parameters were assigned and which
+scaffold parameters remain. MLA, KDA and uncalibrated SwiGLU conversions may report unresolved
+weights.
 
-The historical additive layer-3 baseline has validation Block NMSE `0.03286`.
-The current v3 schema expands its trainable RWKV dynamics. Controlled experiments
-compare against continued training with the added components frozen. The synthetic
-recall probe exercises learned forgetting, but does not establish language recall.
-The selected conservative 12-epoch candidate reaches Block NMSE `0.02949` with
-hit@1 `1.0` at all four tested distances. A longer candidate reached `0.02573` but
-was rejected after its full-model math generation regressed. Model generation is
-evaluated separately, including whether answers finish with an EOS token.
-The directory-level warm-start path has now completed all 24 layers: six GQA layers
-passed gate-zero recall, global KL fell from `0.219678` to `0.183399`, and the three
-fixed generation prompts all finished with EOS. This is a smoke test rather than a
-full language evaluation.
-See [the GQA migration analysis and acceptance evidence](docs/gqa2rwkv.md).
+## Qwen3.5 conversion
 
-The product path requires the pinned `rwkv-rs/transformers-rwkv` revision and
-FlashRWKV2's native D128/D256 training and FP16 inference kernels. There is no
-Torch, FLA, or FP32-state recurrence fallback.
+The example supports Qwen3.5-2B, Qwen3.5-27B Dense and Qwen3.5-35B-A3B MoE. It converts each
+linear-attention or full-attention layer and keeps the original Qwen MLP or sparse MoE block.
 
-## Usage
-
-The project uses [uv](https://docs.astral.sh/uv/) and a `src` package layout.
-
-```bash
+```sh
 uv sync
-uv run python -m any2rwkv.qwen2rwkv.qwen3_5.align.train \
-  --source /home/caizus/Weights/Qwen/Qwen3.5-2B \
-  --output /path/to/Qwen3.5-2B-RWKV \
-  --agentic nvidia/Nemotron-SFT-Agentic-v2 \
-  --math nvidia/Nemotron-SFT-Math-v4
+uv run python -m examples.qwen3_5.convert Qwen/Qwen3.5-2B outputs/qwen35-rwkv --mode init_only
+uv run python -m examples.qwen3_5.convert Qwen/Qwen3.5-27B outputs/qwen35-27b-rwkv \
+  --mode full --offload-source-layers
 ```
+
+- `audit` writes per-layer component measurements to `surgery_report.json`.
+- `init_only` fits and exports the scaffold-free initialization.
+- `full` runs homotopy and blockwise distillation. Supply `--calibration-tokens` with an
+  `input_ids` tensor in safetensors format, or use the default Nemotron Agentic and Math packing.
+- `--offload-source-layers` stages one decoder layer at a time on the compute device and uses a
+  disk-backed hidden-state and first-layer-value cache during full conversion.
+
+Load a converted checkpoint with `Qwen35RWKVForCausalLM.from_pretrained` from
+`examples.qwen3_5.modeling`. Importing that module also registers the checkpoint type with
+`AutoConfig` and `AutoModelForCausalLM`.
+
+## Evaluation
+
+```sh
+uv sync --group eval
+uv run --group eval python -m examples.qwen3_5.eval Qwen/Qwen3.5-2B outputs/qwen35-rwkv outputs/eval \
+  --tasks hellaswag --limit 100 --uncheatable /path/to/benchmark.jsonl
+```
+
+The evaluator uses EleutherAI lm-eval through HFLM and computes sliding-window NLL, bits per byte
+and compression rate on Uncheatable Eval data. Pass `--uncheatable` without a path to use the
+local checkout under `~/Projects/MachineLearning/uncheatable-eval`. The comparison writes
+`eval_comparison.json` and `eval_comparison.md`.

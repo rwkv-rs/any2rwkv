@@ -30,22 +30,20 @@ Download them under `~/Datasets/`.
 
 ## Directory Conventions
 
-This project uses a `src` layout. Official Python packages are placed uniformly under `src/any2rwkv/`, and tests under `tests/`. The directory is organized by “source model family -> transfer mechanism/runtime boundary”, not split by temporary experiments, developers, or task names.
+Reusable code lives under `src/any2rwkv/` and is organized by the component being converted.
+Complete model assemblies and their conversion and evaluation entry points live under `examples/`.
+Tests live under `tests/`.
 
 ```text
 src/any2rwkv/
-├── __init__.py
-├── py.typed
-└── <model>2rwkv/
-    ├── <any_tmix>2rwkv.py
-    ├── transformers/
-    │   └── modeling_<model>2rwkv.py
-    └── align/
-        ├── datasets.py
-        ├── last_layer_cache.py
-        ├── model_<model>.py
-        ├── model_<model>2rwkv.py
-        └── train.py
+├── utils/       # Contracts, protocols, pipelines, calibration and evaluation
+├── tmix/        # Token-mixing conversions
+├── cmix/        # Channel-mixing conversions
+├── emb_lmhead/  # Embedding and output-head conversions
+└── hc/          # Residual stream and hyper-connection conversions
+examples/
+└── qwen3_5/     # Dense and MoE model assembly and CLIs
+tests/
 ```
 Adding any file requires waiting for user confirmation.
 For solutions rejected after cross-validation between theoretical analysis and experimental results, they must be cleaned up promptly, and the reason must be stated in the GitHub commit.

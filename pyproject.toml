@@ -5,14 +5,16 @@ description = "Research tools for converting attention-based architectures to RW
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@6076320748c0266116d8030a0a4e6e25bbb15f49",
+    "FlashRWKV2 @ git+https://github.com/rwkv-rs/FlashRWKV2.git@d664556480079ce3a147ab1d73aca443f05d3103",
+    "accelerate>=1.0",
     "datasets>=4.0",
     "safetensors>=0.5",
     "torch==2.13.0",
-    "transformers @ git+https://github.com/rwkv-rs/transformers-rwkv.git@fe9df14d52d96ead6a5c9e03e49d3076d3ece01a",
+    "transformers @ git+https://github.com/rwkv-rs/transformers-rwkv.git@5c1461f4b2a74b23011a96b03fd20b03adf23eaf",
 ]
 
 [dependency-groups]
+eval = ["lm-eval>=0.4"]
 dev = [
     "pytest>=8.3",
     "ruff>=0.12",
@@ -28,6 +30,7 @@ allow-direct-references = true
 [tool.pytest.ini_options]
 addopts = "-ra"
 testpaths = ["tests"]
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100
