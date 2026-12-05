@@ -199,6 +199,18 @@ def distill_parameter_groups(named_parameters, lr, decay_lr_scale):
     return [group for group in groups if group["params"]]
 
 
+def distill_lr_schedule(optimizer, total, warmup_ratio):
+    warmup = min(total - 1, math.ceil(warmup_ratio * total))
+
+    def lr_factor(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = (step - warmup) / max(total - warmup, 1)
+        return (1 + math.cos(math.pi * progress)) / 2
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
+
+
 def _slice_pair(inputs, teacher, part):
     if isinstance(inputs, tuple):
         return tuple(tensor[part] if tensor is not None else None for tensor in inputs), teacher[
@@ -274,15 +286,7 @@ def fit_outputs(
     )
     optimizer = torch.optim.AdamW(groups, fused=False)
     total = steps if steps is not None else config.epochs * len(pairs)
-    warmup = min(total - 1, math.ceil(config.warmup_ratio * total))
-
-    def lr_factor(step):
-        if step < warmup:
-            return (step + 1) / warmup
-        progress = (step - warmup) / max(total - warmup, 1)
-        return (1 + math.cos(math.pi * progress)) / 2
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
+    scheduler = distill_lr_schedule(optimizer, total, config.warmup_ratio)
 
     def errors(inputs, teacher):
         prediction = forward(inputs).float()
