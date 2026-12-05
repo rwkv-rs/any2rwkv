@@ -250,12 +250,12 @@ def _distributed_worker(rank, rendezvous):
         wrapper = SimpleNamespace(
             loglikelihood=predict, loglikelihood_rolling=predict, generate_until=predict
         )
-        requests = [SimpleNamespace(args=(index,)) for index in range(5)]
+        requests = [SimpleNamespace(args=(index,)) for index in (0, 1, 0, 2, 3)]
         results = _evaluate_distributed(
             wrapper, lambda: {"results": wrapper.loglikelihood(requests)}
         )
         if rank == 0:
-            assert results["results"] == [(index % 2, index) for index in range(5)]
+            assert results["results"] == [(0, 0), (1, 1), (0, 0), (0, 2), (1, 3)]
             assert results["workers"][0]["requests_per_rank"] == [3, 2]
     finally:
         dist.destroy_process_group()

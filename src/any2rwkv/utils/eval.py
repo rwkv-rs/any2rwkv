@@ -80,11 +80,24 @@ def _evaluate_distributed(wrapper, evaluate):
         return True, results
 
     def dispatch(method, requests):
-        args = [request.args for request in requests]
-        parts = [args[index::size] for index in range(size)]
+        parts = [[] for _ in range(size)]
+        positions = [[] for _ in range(size)]
+        likelihood_ranks = {}
+        for index, request in enumerate(requests):
+            if method == "loglikelihood":
+                # Keep the answer choices for a prompt on one worker for HFLM's logits cache.
+                worker = likelihood_ranks.setdefault(request.args[0], len(likelihood_ranks) % size)
+            else:
+                worker = index % size
+            parts[worker].append(request.args)
+            positions[worker].append(index)
         work.append({"method": method, "requests_per_rank": [len(part) for part in parts]})
         _, results = exchange([(method, part) for part in parts])
-        return [results[index % size][index // size] for index in range(len(args))]
+        responses = [None] * len(requests)
+        for indices, values in zip(positions, results, strict=True):
+            for index, value in zip(indices, values, strict=True):
+                responses[index] = value
+        return responses
 
     if rank != 0:
         while exchange()[0]:
@@ -306,8 +319,9 @@ def compare_benchmarks(source, converted):
 
 def compare_eval_reports(source_report, converted_report, output_dir=None):
     """Compare numeric metrics and optionally write JSON and Markdown reports."""
-    source = dict(_numbers({k: v for k, v in source_report.items() if k != "benchmarks"}))
-    converted = dict(_numbers({k: v for k, v in converted_report.items() if k != "benchmarks"}))
+    metadata = {"benchmarks", "evaluation"}
+    source = dict(_numbers({k: v for k, v in source_report.items() if k not in metadata}))
+    converted = dict(_numbers({k: v for k, v in converted_report.items() if k not in metadata}))
     metrics = {
         name: {
             "source": source[name],
@@ -324,6 +338,10 @@ def compare_eval_reports(source_report, converted_report, output_dir=None):
         )
     result = {"metrics": metrics, "markdown": "\n".join(lines) + "\n"}
     if "benchmarks" in source_report:
+        before_options = {k: v for k, v in source_report["evaluation"].items() if k != "workers"}
+        after_options = {k: v for k, v in converted_report["evaluation"].items() if k != "workers"}
+        if before_options != after_options:
+            raise ValueError("Source and converted evaluations used different benchmark settings")
         rows = compare_benchmarks(source_report["benchmarks"], converted_report["benchmarks"])
         result["benchmarks"] = rows
         result["passed_relative_gap"] = all(
