@@ -132,6 +132,10 @@ def evaluate_qwen35(
     batch_size=1,
     context_length=2048,
     stride=None,
+    benchmarks=(),
+    samples_per_suite=500,
+    sample_seed=42,
+    confirm_run_code=False,
 ):
     options = dict(
         tasks=tasks,
@@ -141,10 +145,14 @@ def evaluate_qwen35(
         batch_size=batch_size,
         context_length=context_length,
         stride=stride,
+        benchmarks=benchmarks,
+        samples_per_suite=samples_per_suite,
+        sample_seed=sample_seed,
+        confirm_run_code=confirm_run_code,
     )
     before = _measure_model(source, source_tokenizer, **options)
     after = _measure_model(converted, converted_tokenizer or source_tokenizer, **options)
-    return compare_eval_reports(before, after, output_dir)
+    return compare_eval_reports(before, after, output_dir) if before is not None else None
 
 
 def main():
