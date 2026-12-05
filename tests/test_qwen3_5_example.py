@@ -1,8 +1,11 @@
 import json
 import math
+from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
@@ -21,13 +24,20 @@ from any2rwkv.tmix import GQA2RWKVSurgeon
 from any2rwkv.tmix.base import rwkv_reference
 from any2rwkv.utils import DistillConfig
 from any2rwkv.utils.cache import LastLayerCache
-from any2rwkv.utils.eval import compare_eval_reports, run_uncheatable_eval
+from any2rwkv.utils.eval import (
+    _evaluate_distributed,
+    _suite_samples,
+    compare_benchmarks,
+    compare_eval_reports,
+    run_uncheatable_eval,
+)
 from examples.qwen3_5.convert import (
     _load_calibration_tokens,
     convert_qwen35,
     global_kl_polish,
     load_source,
 )
+from examples.qwen3_5.eval import _flash_prefill
 from examples.qwen3_5.modeling import Qwen35RWKVForCausalLM
 from examples.qwen3_5.presets import PRESETS
 
@@ -197,6 +207,7 @@ def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path)
     assert initial["validation_sequences"] == 1
     assert initial["training_sequences"] == 3
     assert initial["math_calibration_sequences"] == 2
+    assert all(error["stage"] != "intra_distill" for error in initial["layers"][0]["errors"])
     restored, resumed = convert_qwen35(source, **options, resume=True)
     assert json.dumps(initial, sort_keys=True) == json.dumps(resumed, sort_keys=True)
     torch.testing.assert_close(
@@ -211,6 +222,77 @@ def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path)
     assert len(polish["training_kl"]) == 2
     assert all(not parameter.requires_grad for parameter in target.parameters())
     torch.testing.assert_close(target.lm_head.weight, shared_output_weights)
+
+
+def _distributed_worker(rank, rendezvous):
+    torch.set_num_threads(1)
+    torch.manual_seed(42)
+    source = tiny_qwen("2b", layers=1)
+    ids = torch.randint(3, 31, (7, 6))
+    target, _ = convert_qwen35(source, calibration_ids=ids[:2])
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=30)
+    )
+    try:
+        polish = global_kl_polish(
+            source, target, ids[:4], validation_ids=ids[4:], steps=2, validation_interval=1
+        )
+        assert polish["world_size"] == 2
+        assert polish["validation_sequences"] == 3
+        weights = torch.nn.utils.parameters_to_vector(target.model.layers[0].tmix.parameters())
+        replicas = [torch.empty_like(weights) for _ in range(2)]
+        dist.all_gather(replicas, weights)
+        torch.testing.assert_close(replicas[0], replicas[1], rtol=0, atol=0)
+
+        def predict(requests):
+            return [(rank, request.args[0]) for request in requests]
+
+        wrapper = SimpleNamespace(
+            loglikelihood=predict, loglikelihood_rolling=predict, generate_until=predict
+        )
+        requests = [SimpleNamespace(args=(index,)) for index in range(5)]
+        results = _evaluate_distributed(
+            wrapper, lambda: {"results": wrapper.loglikelihood(requests)}
+        )
+        if rank == 0:
+            assert results["results"] == [(index % 2, index) for index in range(5)]
+            assert results["workers"][0]["requests_per_rank"] == [3, 2]
+    finally:
+        dist.destroy_process_group()
+
+
+def test_distributed_kl_and_eval_dispatch(tmp_path):
+    torch.multiprocessing.spawn(
+        _distributed_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2
+    )
+
+
+def test_sampled_benchmarks_pair_questions_and_compute_macro_average():
+    tasks = {"task_b": SimpleNamespace(eval_docs=range(6)),
+             "task_a": SimpleNamespace(eval_docs=range(6))}
+    plan = _suite_samples(tasks, 5, 42)
+    assert sum(map(len, plan.values())) == 5
+    assert plan == _suite_samples(dict(reversed(list(tasks.items()))), 5, 42)
+    assert sum(map(len, _suite_samples(tasks, 500, 42).values())) == 12
+    before = {"MMLU": {"score": 0.5, "count": 1, "documents": {"task_a": {"0": "hash"}}}}
+    after = {"MMLU": before["MMLU"] | {"score": 0.48}}
+    results = compare_benchmarks(before, after)
+    assert results["MMLU"]["absolute_gap"] == pytest.approx(0.02)
+    assert results["Macro average"]["relative_gap"] == pytest.approx(0.04)
+    after["MMLU"]["documents"] = {"task_a": {"1": "other"}}
+    with pytest.raises(ValueError, match="different MMLU questions"):
+        compare_benchmarks(before, after)
+
+
+def test_bucketed_rwkv_prefill_preserves_padded_generation():
+    source = tiny_qwen("2b", layers=1)
+    model, _ = convert_qwen35(source)
+    context = torch.tensor([[4, 6, 3], [0, 0, 5], [0, 6, 7]])
+    mask = context.ne(0)
+    expected = model.generate(context, attention_mask=mask, max_new_tokens=3)
+    cache = _flash_prefill(model, context, mask)
+    suffix = model.generate(context[:, -1:], cache=cache, attention_mask=mask, max_new_tokens=3)
+    torch.testing.assert_close(expected[:, -3:], suffix[:, -3:])
 
 
 def test_audit_and_load_local_teacher(tmp_path):
