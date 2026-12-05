@@ -36,6 +36,7 @@ from .modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM
 from .presets import detect_variant
 
 DEFAULT_GLOBAL_KL_LR = 3e-5
+DEFAULT_GLOBAL_KL_HIDDEN_WEIGHT = 1.0
 
 
 def load_source(checkpoint, **kwargs):
@@ -139,6 +140,17 @@ def _training_batches(packs, size, seed, *, rank, world_size):
         order = order[global_batch:]
 
 
+def _decoder_states(model, ids, *, capture):
+    if not capture:
+        outputs = model(input_ids=ids, use_cache=False, output_hidden_states=False)
+        return outputs.last_hidden_state, ()
+    # Both models expose the normalized final state in hidden_states[-1].
+    final_layer = []
+    with model.norm.register_forward_pre_hook(lambda _, args: final_layer.append(args[0])):
+        outputs = model(input_ids=ids, use_cache=False, output_hidden_states=True)
+    return outputs.last_hidden_state, (*outputs.hidden_states[1:-1], final_layer[0])
+
+
 @torch.no_grad()
 def global_kl_polish(
     source,
@@ -150,16 +162,20 @@ def global_kl_polish(
     steps=0,
     lr=DEFAULT_GLOBAL_KL_LR,
     decay_lr_scale=0.075,
+    init_gqa_decay=False,
+    hidden_weight=DEFAULT_GLOBAL_KL_HIDDEN_WEIGHT,
     batch_size=2,
     grad_clip=1.0,
     warmup_ratio=0.1,
     validation_interval=None,
+    abort_on_regression=False,
+    target_validation_kl=None,
     seed=42,
     min_gqa_recall=0.0,
     freeze_gqa_recall=False,
     checkpoint=None,
 ):
-    """Fit TimeMix to teacher KL with token-weighted data parallelism."""
+    """Fit TimeMix to teacher logits and decoder states with data parallelism."""
     if steps <= 0:
         return {}
     if validation_ids is None:
@@ -175,6 +191,10 @@ def global_kl_polish(
     training_count = sum(map(len, packs))
     if batch_size < 1 or not 0 <= warmup_ratio <= 1:
         raise ValueError("Global KL requires a positive batch size and warmup ratio in [0, 1]")
+    if not math.isfinite(hidden_weight) or hidden_weight < 0:
+        raise ValueError("Global KL hidden weight must be finite and nonnegative")
+    if init_gqa_decay and freeze_gqa_recall:
+        raise ValueError("Global KL GQA decay initialization requires unfrozen recall parameters")
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     rank = dist.get_rank() if dist.is_initialized() else 0
     global_batch = batch_size * world_size
@@ -200,6 +220,30 @@ def global_kl_polish(
         for index, mixer in mixers.items()
         if source.config.layer_types[index] == "full_attention"
     }
+    spectra = {}
+    if init_gqa_decay:
+        for index, mixer in gqa.items():
+            logits = torch.linspace(-7.5, -1.5, mixer.head_size, device=device, dtype=torch.float32)
+            spectrum = logits.repeat(mixer.num_heads).reshape_as(mixer.w0)
+            mixer.w0.copy_(spectrum)
+            # Keep the unrounded spectrum in the FP32 optimizer master.
+            spectra[f"{index}.w0"] = spectrum
+    initial_w0 = {index: mixer.w0.detach().clone() for index, mixer in gqa.items()}
+
+    def gqa_decay_stats():
+        stats = {}
+        for index, mixer in gqa.items():
+            weights = mixer.w0.detach().float()
+            delta = (weights - initial_w0[index]).abs()
+            stats[index] = {
+                "min": weights.min().item(),
+                "max": weights.max().item(),
+                "mean": weights.mean().item(),
+                "changed_channels": delta.count_nonzero().item(),
+                "max_abs_delta": delta.max().item(),
+            }
+        return stats
+
     # These are the TimeMix parameters read by the feature-space recall probe.
     recall_parameters = {
         "r_proj.weight", "k_proj.weight", "x_w", "x_g", "w0", "w1", "w2", "a0", "a1", "a2",
@@ -213,7 +257,10 @@ def global_kl_polish(
     ]
     params = [param for _, param in named]
     best = [param.detach().clone() for param in params]
-    masters = [nn.Parameter(param.detach().float().clone()) for param in params]
+    masters = [
+        nn.Parameter(spectra[name] if name in spectra else param.detach().float().clone())
+        for name, param in named
+    ]
     groups = distill_parameter_groups(
         ((name, master) for (name, _), master in zip(named, masters, strict=True)),
         lr,
@@ -231,12 +278,36 @@ def global_kl_polish(
             dist.broadcast_object_list(metrics)
         return metrics[0]
 
-    def batch_kl(ids, *, training):
+    def batch_losses(ids, *, training):
         ids = ids.to(device=device, dtype=torch.long)
+        capture = not training or hidden_weight > 0
         with torch.no_grad():
-            teacher = source.model(input_ids=ids, use_cache=False).last_hidden_state
-        student = target.model(input_ids=ids, use_cache=False).last_hidden_state.flatten(0, 1)
-        teacher = teacher.flatten(0, 1)
+            teacher, teacher_layers = _decoder_states(source.model, ids, capture=capture)
+            teacher, teacher_layers = teacher.detach(), tuple(h.detach() for h in teacher_layers)
+        student, student_layers = _decoder_states(target.model, ids, capture=capture)
+        student, teacher = student.flatten(0, 1), teacher.flatten(0, 1)
+        hidden_totals = None
+        hidden_gradients = ()
+        if capture:
+            with torch.no_grad():
+                hidden_totals = torch.stack([
+                    torch.stack(((s.float() - t.float()).square().sum(), t.float().square().sum()))
+                    for s, t in zip(student_layers, teacher_layers, strict=True)
+                ])
+                if training:
+                    if world_size > 1:
+                        dist.all_reduce(hidden_totals)
+                    energy = hidden_totals[:, 1].clamp_min(
+                        1e-12 * teacher_layers[0].numel() * world_size
+                    )
+                    # The later gradient reduction averages ranks, so compensate for that here.
+                    scale = (2 * hidden_weight * world_size / len(student_layers)) / energy
+                    hidden_gradients = tuple(
+                        ((s.float() - t.float()) * weight).to(s.dtype)
+                        for s, t, weight in zip(student_layers, teacher_layers, scale, strict=True)
+                    )
+                    hidden_totals = (hidden_totals[:, 0] / energy).mean()
+            del teacher_layers
         gradient = torch.empty_like(student) if training else None
         token_kl = torch.empty(ids.numel(), device=device, dtype=torch.float32)
         # Bound peak vocabulary-projection memory independently of batch and sequence length.
@@ -251,8 +322,10 @@ def global_kl_polish(
                 gradient[tokens] = torch.autograd.grad(part.sum() / ids.numel(), hidden)[0]
             token_kl[tokens] = part.detach()
         if not training:
-            return token_kl.view_as(ids)
-        gradients = torch.autograd.grad(student, params, gradient, allow_unused=True)
+            return token_kl.view_as(ids), hidden_totals
+        gradients = torch.autograd.grad(
+            (student, *student_layers), params, (gradient, *hidden_gradients), allow_unused=True
+        )
         if world_size > 1:
             # Reduce FP32 gradients before clipping and updating the FP32 master weights.
             flat = torch.cat([
@@ -274,27 +347,32 @@ def global_kl_polish(
         if world_size > 1:
             dist.all_reduce(mean)
             mean.div_(world_size)
-        return mean, grad_norm
+        return mean, hidden_totals, grad_norm
 
-    def validation_kl():
+    def validation_losses():
         total = torch.zeros(len(band_slices), device=device, dtype=torch.float64)
+        hidden = torch.zeros((len(target.model.layers), 2), device=device, dtype=torch.float64)
         for ids in validation_ids[rank::world_size].split(batch_size):
             if ids.numel():
-                values = batch_kl(ids, training=False)
+                values, hidden_totals = batch_losses(ids, training=False)
                 total += torch.stack([
                     values[:, band].sum(dtype=torch.float64) for band in band_slices
                 ])
+                hidden += hidden_totals
         if world_size > 1:
             dist.all_reduce(total)
+            dist.all_reduce(hidden)
         score = (total.sum() / validation_ids.numel()).item()
-        if not math.isfinite(score):
-            raise FloatingPointError("non-finite global KL validation loss")
+        min_energy = 1e-12 * validation_ids.numel() * target.config.hidden_size
+        hidden_nmse = (hidden[:, 0] / hidden[:, 1].clamp_min(min_energy)).mean().item()
+        if not math.isfinite(score) or not math.isfinite(hidden_nmse):
+            raise FloatingPointError("non-finite Global KL validation metric")
         means = (total / (len(validation_ids) * band_lengths)).tolist()
         bands = [
             {"start": band.start + 1, "end": band.stop, "kl": mean}
             for band, mean in zip(band_slices, means, strict=True)
         ]
-        return score, bands
+        return score, bands, hidden_nmse
 
     def save_best():
         if checkpoint is None or rank != 0:
@@ -310,27 +388,33 @@ def global_kl_polish(
                 "step": str(best_step),
                 "validation_kl": str(best_kl),
                 "validation_kl_by_position": json.dumps(best_bands),
+                "validation_hidden_nmse": str(best_hidden),
             },
         )
 
     recall_before = recall_metrics()
-    before, before_bands = validation_kl()
-    best_kl, best_bands = before, before_bands
+    before, before_bands, before_hidden = validation_losses()
+    best_kl, best_bands, best_hidden = before, before_bands, before_hidden
     best_recall = recall_candidate = recall_before
     best_step = 0
+    decay_before = gqa_decay_stats()
     if rank == 0:
         print(
-            f"Global KL validation before polish {before:.8g} across {world_size} ranks, "
+            f"Global KL before polish validation_kl={before:.8g}, "
+            f"validation_hidden_nmse={before_hidden:.8g} across {world_size} ranks, "
             f"bands {[round(band['kl'], 6) for band in before_bands]}, "
             f"{len(params)} trainable TimeMix tensors across {len(mixers)} layers",
             flush=True,
         )
+        print(f"Global KL initial GQA w0 {json.dumps(decay_before)}", flush=True)
     batches = _training_batches(packs, batch_size, seed, rank=rank, world_size=world_size)
     training_kl = []
+    training_hidden_nmse = []
     history = []
     original_requires_grad = [(param, param.requires_grad) for param in target.parameters()]
-    candidate, candidate_bands = before, before_bands
+    candidate, candidate_bands, candidate_hidden = before, before_bands, before_hidden
     failures = {}
+    stop_reason = None
     try:
         target.requires_grad_(False)
         for param in params:
@@ -339,14 +423,18 @@ def global_kl_polish(
             ids = next(batches)
             optimizer.zero_grad(set_to_none=True)
             with torch.enable_grad():
-                loss, grad_norm = batch_kl(ids, training=True)
-            loss = loss.item()
-            if not math.isfinite(loss):
+                kl, hidden_nmse, grad_norm = batch_losses(ids, training=True)
+            kl = kl.item()
+            hidden_nmse = hidden_nmse.item() if hidden_nmse is not None else 0.0
+            if not math.isfinite(kl + hidden_weight * hidden_nmse):
                 raise FloatingPointError("non-finite global KL training loss")
-            training_kl.append(loss)
+            training_kl.append(kl)
+            if hidden_weight > 0:
+                training_hidden_nmse.append(hidden_nmse)
             if rank == 0 and (step == 1 or step % 10 == 0 and step <= 50):
                 print(
-                    f"Global KL step {step}/{steps} training {loss:.8g}, "
+                    f"Global KL step {step}/{steps} training_kl={kl:.8g}, "
+                    f"training_hidden_nmse={hidden_nmse:.8g}, "
                     f"grad norm {grad_norm.item():.6g}, lr {scheduler.get_last_lr()[0]:.6g}",
                     flush=True,
                 )
@@ -356,7 +444,7 @@ def global_kl_polish(
                 param.copy_(master)
             if step % validation_interval and step != steps:
                 continue
-            candidate, candidate_bands = validation_kl()
+            candidate, candidate_bands, candidate_hidden = validation_losses()
             recall_candidate = recall_metrics()
             failures = {}
             for index, metrics in recall_candidate.items():
@@ -370,24 +458,35 @@ def global_kl_polish(
                         raise ValueError("recall regressed against the pre-polish model")
                 except ValueError as error:
                     failures[index] = str(error)
+            decay_stats = gqa_decay_stats()
             history.append({
                 "step": step,
                 "kl": candidate,
                 "kl_by_position": candidate_bands,
+                "hidden_nmse": candidate_hidden,
+                "gqa_w0": decay_stats,
                 "recall_failures": failures,
             })
             if candidate < best_kl and not failures:
                 best_step, best_kl, best_recall = step, candidate, recall_candidate
-                best_bands = candidate_bands
+                best_bands, best_hidden = candidate_bands, candidate_hidden
                 best = [param.detach().clone() for param in params]
                 save_best()
             if rank == 0:
                 print(
-                    f"Global KL step {step}/{steps} validation {candidate:.8g}, "
+                    f"Global KL step {step}/{steps} validation_kl={candidate:.8g}, "
+                    f"validation_hidden_nmse={candidate_hidden:.8g}, "
                     f"bands {[round(band['kl'], 6) for band in candidate_bands]}, "
                     f"best {best_kl:.8g} at step {best_step}, recall failures {sorted(failures)}",
                     flush=True,
                 )
+                print(f"Global KL step {step}/{steps} GQA w0 {json.dumps(decay_stats)}", flush=True)
+            if abort_on_regression and candidate > before:
+                stop_reason = "validation_regression"
+            elif target_validation_kl is not None and best_kl < target_validation_kl:
+                stop_reason = "validation_target"
+            if stop_reason:
+                break
     finally:
         for param, enabled in original_requires_grad:
             param.requires_grad_(enabled)
@@ -399,7 +498,12 @@ def global_kl_polish(
         "validation_kl_candidate": candidate,
         "validation_kl_after": best_kl,
         "validation_kl_after_by_position": best_bands,
+        "validation_hidden_nmse_before": before_hidden,
+        "validation_hidden_nmse_candidate": candidate_hidden,
+        "validation_hidden_nmse_after": best_hidden,
+        "gqa_w0_before": decay_before,
         "best_step": best_step,
+        "stop_reason": stop_reason,
         "validation_history": history,
         "world_size": world_size,
         "batch_size_per_rank": batch_size,
@@ -409,10 +513,13 @@ def global_kl_polish(
         "validation_context_length": validation_ids.shape[1],
         "lr": lr,
         "decay_lr_scale": decay_lr_scale,
+        "init_gqa_decay": init_gqa_decay,
+        "hidden_weight": hidden_weight,
         "warmup_ratio": warmup_ratio,
         "seed": seed,
         "freeze_gqa_recall": freeze_gqa_recall,
         "training_kl": training_kl,
+        "training_hidden_nmse": training_hidden_nmse,
         "accepted": best_step > 0,
         "recall_before": recall_before,
         "recall_after": best_recall,
@@ -829,9 +936,21 @@ def main():
     parser.add_argument("--global-kl-steps", type=int, default=0)
     parser.add_argument("--global-kl-lr", type=float, default=DEFAULT_GLOBAL_KL_LR)
     parser.add_argument("--global-kl-decay-lr-scale", type=float, default=0.075)
+    parser.add_argument(
+        "--global-kl-init-gqa-decay", action="store_true",
+        help="Initialize GQA w0 logits from -7.5 to -1.5 within each head",
+    )
+    parser.add_argument(
+        "--global-kl-hidden-weight", type=float, default=DEFAULT_GLOBAL_KL_HIDDEN_WEIGHT,
+        help="Weight of the mean decoder-layer NMSE in the training objective",
+    )
     parser.add_argument("--global-kl-batch-size", type=int, default=2, help="Sequences per GPU")
     parser.add_argument("--global-kl-warmup-ratio", type=float, default=0.1)
     parser.add_argument("--global-kl-validation-interval", type=int)
+    parser.add_argument("--global-kl-abort-on-regression", action="store_true",
+                        help="Stop if held-out KL exceeds the initial checkpoint's KL")
+    parser.add_argument("--global-kl-target-validation-kl", type=float,
+                        help="Stop when the best held-out KL falls below this value")
     parser.add_argument("--global-kl-seed", type=int, default=42)
     parser.add_argument("--global-kl-freeze-gqa-recall", action="store_true")
     parser.add_argument(
@@ -864,8 +983,12 @@ def main():
     global_options = dict(
         batch_size=args.global_kl_batch_size,
         decay_lr_scale=args.global_kl_decay_lr_scale,
+        init_gqa_decay=args.global_kl_init_gqa_decay,
+        hidden_weight=args.global_kl_hidden_weight,
         warmup_ratio=args.global_kl_warmup_ratio,
         validation_interval=args.global_kl_validation_interval,
+        abort_on_regression=args.global_kl_abort_on_regression,
+        target_validation_kl=args.global_kl_target_validation_kl,
         seed=args.global_kl_seed,
         freeze_gqa_recall=args.global_kl_freeze_gqa_recall,
         checkpoint=args.output / "global_kl_best.safetensors",

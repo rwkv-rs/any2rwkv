@@ -246,9 +246,26 @@ def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path,
     frozen_mlp = target.model.layers[1].mlp.gate_proj.weight.detach().clone()
     long_ids = ids.repeat(1, 45)
     with torch.no_grad():
-        teacher = source(input_ids=long_ids[-1:], use_cache=False).logits.log_softmax(-1)
-        student = target(input_ids=long_ids[-1:], use_cache=False).logits.log_softmax(-1)
-        expected = (teacher.exp() * (teacher - student)).sum(-1)
+        teacher_layers, student_layers = [], []
+        with source.model.norm.register_forward_pre_hook(
+            lambda _, args: teacher_layers.append(args[0])
+        ):
+            teacher = source(input_ids=long_ids[-1:], use_cache=False, output_hidden_states=True)
+        with target.model.norm.register_forward_pre_hook(
+            lambda _, args: student_layers.append(args[0])
+        ):
+            student = target(input_ids=long_ids[-1:], use_cache=False, output_hidden_states=True)
+        teacher_log = teacher.logits.log_softmax(-1)
+        student_log = student.logits.log_softmax(-1)
+        expected = (teacher_log.exp() * (teacher_log - student_log)).sum(-1)
+        expected_nmse = sum(
+            (actual - reference).square().mean() / reference.square().mean()
+            for actual, reference in zip(
+                (*student.hidden_states[1:-1], *student_layers),
+                (*teacher.hidden_states[1:-1], *teacher_layers),
+                strict=True,
+            )
+        ) / len(target.model.layers)
 
     def reject_synthetic_probe(*args, **kwargs):
         pytest.fail("Global KL called the GQA recall probe with its threshold disabled")
@@ -266,6 +283,7 @@ def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path,
             min_gqa_recall=0.0,
         )
     assert polish["validation_kl_before"] == pytest.approx(expected.mean().item(), abs=1e-6)
+    assert polish["validation_hidden_nmse_before"] == pytest.approx(expected_nmse.item(), abs=1e-6)
     bands = polish["validation_kl_before_by_position"]
     assert [(band["start"], band["end"]) for band in bands] == [
         (1, 67), (68, 135), (136, 202), (203, 270)
@@ -276,6 +294,7 @@ def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path,
     assert math.isfinite(polish["validation_kl_candidate"])
     assert polish["validation_kl_after"] <= polish["validation_kl_before"]
     assert len(polish["training_kl"]) == 2
+    assert len(polish["training_hidden_nmse"]) == 2
     assert all(not parameter.requires_grad for parameter in target.parameters())
     assert len(gqa_gradients) == 2
     assert all(gradient.abs().max() > 0 for gradient in gqa_gradients)
@@ -283,6 +302,65 @@ def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path,
     torch.testing.assert_close(
         target.model.layers[1].mlp.gate_proj.weight, frozen_mlp, rtol=0, atol=0
     )
+
+
+def test_global_kl_initializes_gqa_spectrum_and_can_train_on_kl_alone():
+    torch.manual_seed(42)
+    source = tiny_qwen("2b")
+    ids = torch.randint(3, 31, (4, 6))
+    target, _ = convert_qwen35(source, calibration_ids=ids[:2])
+    mixer = target.model.layers[1].tmix
+    initial_weights = []
+
+    def capture_initial_weights(module, inputs):
+        if not initial_weights:
+            initial_weights.append(mixer.w0.detach().clone())
+
+    with target.model.register_forward_pre_hook(capture_initial_weights):
+        result = global_kl_polish(
+            source, target, ids[:2], validation_ids=ids[2:], steps=1, lr=1e-3,
+            init_gqa_decay=True, decay_lr_scale=1.0, hidden_weight=0.0,
+        )
+    expected = torch.linspace(-7.5, -1.5, mixer.head_size).repeat(mixer.num_heads)
+    torch.testing.assert_close(initial_weights[0].flatten(), expected)
+    assert set(result["gqa_w0_before"]) == {1}
+    assert result["validation_history"][0]["gqa_w0"][1]["changed_channels"] > 0
+    assert result["training_hidden_nmse"] == []
+    assert math.isfinite(result["validation_hidden_nmse_after"])
+
+
+@pytest.mark.parametrize("regression", [False, True])
+def test_global_kl_stops_at_validation_check(regression):
+    torch.manual_seed(42)
+    source = tiny_qwen("2b", layers=1)
+    ids = torch.randint(3, 31, (4, 6))
+    target, _ = convert_qwen35(source, calibration_ids=ids[:2])
+    baseline_weights = torch.nn.utils.parameters_to_vector(target.parameters()).detach().clone()
+    validation_calls = 0
+
+    def regress_validation(module, inputs, output):
+        nonlocal validation_calls
+        if regression and not torch.is_grad_enabled():
+            validation_calls += 1
+            if validation_calls > 1:
+                output.last_hidden_state.mul_(100)
+
+    with target.model.register_forward_hook(regress_validation):
+        result = global_kl_polish(
+            source, target, ids[:2], validation_ids=ids[2:], steps=4, validation_interval=1,
+            abort_on_regression=regression, target_validation_kl=None if regression else 0.15,
+        )
+    assert len(result["training_kl"]) == 1
+    if regression:
+        assert result["stop_reason"] == "validation_regression"
+        assert result["validation_kl_candidate"] > result["validation_kl_before"]
+        assert result["best_step"] == 0
+        torch.testing.assert_close(
+            torch.nn.utils.parameters_to_vector(target.parameters()), baseline_weights,
+        )
+    else:
+        assert result["stop_reason"] == "validation_target"
+        assert result["validation_kl_after"] < 0.15
 
 
 def _distributed_worker(rank, rendezvous):
