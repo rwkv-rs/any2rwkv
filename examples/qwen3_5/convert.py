@@ -166,7 +166,9 @@ def global_kl_polish(
     steps=0,
     lr=DEFAULT_GLOBAL_KL_LR,
     decay_lr_scale=0.075,
+    gqa_decay_lr_scale=None,
     init_gqa_decay=False,
+    train_norms=False,
     hidden_weight=DEFAULT_GLOBAL_KL_HIDDEN_WEIGHT,
     logit_weight=1.0,
     final_hidden_weight=0.0,
@@ -174,6 +176,7 @@ def global_kl_polish(
     grad_clip=1.0,
     warmup_ratio=0.1,
     validation_interval=None,
+    first_validation_step=None,
     abort_on_regression=False,
     target_validation_kl=None,
     seed=42,
@@ -181,7 +184,7 @@ def global_kl_polish(
     freeze_gqa_recall=False,
     checkpoint=None,
 ):
-    """Fit TimeMix to teacher logits and decoder states with data parallelism."""
+    """Fit TimeMix and optional decoder norms to the teacher with data parallelism."""
     if steps <= 0:
         return {}
     if validation_ids is None:
@@ -209,6 +212,12 @@ def global_kl_polish(
         validation_interval = max(1, (training_count + global_batch - 1) // global_batch)
     if validation_interval < 1:
         raise ValueError("Global KL validation interval must be positive")
+    if first_validation_step is not None and not 1 <= first_validation_step <= steps:
+        raise ValueError("Global KL first validation step must be within the run")
+    if gqa_decay_lr_scale is None:
+        gqa_decay_lr_scale = 1.0 if init_gqa_decay else decay_lr_scale
+    if not math.isfinite(gqa_decay_lr_scale) or gqa_decay_lr_scale < 0:
+        raise ValueError("Global KL GQA decay LR scale must be finite and nonnegative")
     device = target.device
     source.to(device).eval()
     target.to(device).eval()
@@ -265,6 +274,18 @@ def global_kl_polish(
         for name, param in mixer.named_parameters()
         if not (freeze_gqa_recall and index in gqa and name in recall_parameters)
     ]
+    norm_parameters = []
+    if train_norms:
+        norm_parameters = [
+            (f"model.layers.{index}.{name}.{parameter_name}", param)
+            for index, layer in enumerate(target.model.layers)
+            for name in ("input_layernorm", "post_attention_layernorm")
+            for parameter_name, param in getattr(layer, name).named_parameters()
+        ]
+        norm_parameters.extend(
+            (f"model.norm.{name}", param) for name, param in target.model.norm.named_parameters()
+        )
+        named.extend(norm_parameters)
     params = [param for _, param in named]
     best = [param.detach().clone() for param in params]
     # Keep the shortcut's step size in its original gauge. Condition small key and value
@@ -283,13 +304,16 @@ def global_kl_polish(
     for master, scale in zip(masters, scales, strict=True):
         if scale is not None:
             master.mul_(scale)
+    gqa_decay_names = {f"{index}.{name}" for index in gqa for name in ("w0", "w1", "w2")}
+    named_masters = [(name, master) for (name, _), master in zip(named, masters, strict=True)]
     groups = distill_parameter_groups(
-        ((name, master) for (name, _), master in zip(named, masters, strict=True)),
+        ((name, master) for name, master in named_masters if name not in gqa_decay_names),
         lr,
         decay_lr_scale,
-        full_rate_decay={f"{index}.{name}" for index in gqa for name in ("w0", "w1", "w2")}
-        if init_gqa_decay else (),
     )
+    gqa_decay_masters = [master for name, master in named_masters if name in gqa_decay_names]
+    if gqa_decay_masters:
+        groups.append({"params": gqa_decay_masters, "lr": lr * gqa_decay_lr_scale})
     optimizer = torch.optim.AdamW(groups, weight_decay=0.0, fused=device.type == "cuda")
     scheduler = distill_lr_schedule(optimizer, steps, warmup_ratio)
 
@@ -433,9 +457,12 @@ def global_kl_polish(
         _save_safetensors(
             Path(checkpoint),
             {
-                f"{index}.{name}": value
-                for index, mixer in mixers.items()
-                for name, value in mixer.state_dict().items()
+                **{
+                    f"{index}.{name}": value
+                    for index, mixer in mixers.items()
+                    for name, value in mixer.state_dict().items()
+                },
+                **dict(norm_parameters),
             },
             {
                 "step": str(best_step),
@@ -456,7 +483,8 @@ def global_kl_polish(
             f"Global KL before polish validation_kl={before:.8g}, "
             f"validation_hidden_nmse={before_hidden:.8g} across {world_size} ranks, "
             f"bands {[round(band['kl'], 6) for band in before_bands]}, "
-            f"{len(params)} trainable TimeMix tensors across {len(mixers)} layers",
+            f"{len(params) - len(norm_parameters)} trainable TimeMix tensors across "
+            f"{len(mixers)} layers, {len(norm_parameters)} trainable decoder norm tensors",
             flush=True,
         )
         print(f"Global KL initial GQA w0 {json.dumps(decay_before)}", flush=True)
@@ -503,7 +531,7 @@ def global_kl_polish(
             scheduler.step()
             for param, master, scale in zip(params, masters, scales, strict=True):
                 param.copy_(master if scale is None else master / scale)
-            if step % validation_interval and step != steps:
+            if step % validation_interval and step not in (first_validation_step, steps):
                 continue
             candidate, candidate_bands, candidate_hidden = validation_losses()
             recall_candidate = recall_metrics()
@@ -574,7 +602,9 @@ def global_kl_polish(
         "validation_context_length": validation_ids.shape[1],
         "lr": lr,
         "decay_lr_scale": decay_lr_scale,
+        "gqa_decay_lr_scale": gqa_decay_lr_scale,
         "init_gqa_decay": init_gqa_decay,
+        "train_norms": train_norms,
         "logit_weight": logit_weight,
         "final_hidden_weight": final_hidden_weight,
         "hidden_weight": hidden_weight,
@@ -1001,6 +1031,10 @@ def main():
     parser.add_argument("--global-kl-lr", type=float, default=DEFAULT_GLOBAL_KL_LR)
     parser.add_argument("--global-kl-decay-lr-scale", type=float, default=0.075)
     parser.add_argument(
+        "--global-kl-gqa-decay-lr-scale", type=float,
+        help="LR multiplier for GQA w0, w1, and w2; defaults to 1.0 when initialized in this run",
+    )
+    parser.add_argument(
         "--global-kl-init-gqa-decay", action="store_true",
         help="Initialize GQA w0 logits from -7.5 to -1.5 within each head",
     )
@@ -1016,9 +1050,15 @@ def main():
         "--global-kl-hidden-weight", type=float, default=DEFAULT_GLOBAL_KL_HIDDEN_WEIGHT,
         help="Weight of the mean decoder-layer NMSE in the training objective",
     )
+    parser.add_argument(
+        "--global-kl-train-norms", action="store_true",
+        help="Also train decoder input, post-attention, and final norms",
+    )
     parser.add_argument("--global-kl-batch-size", type=int, default=2, help="Sequences per GPU")
     parser.add_argument("--global-kl-warmup-ratio", type=float, default=0.1)
     parser.add_argument("--global-kl-validation-interval", type=int)
+    parser.add_argument("--global-kl-first-validation-step", type=int,
+                        help="Validate at this step in addition to the regular interval")
     parser.add_argument("--global-kl-abort-on-regression", action="store_true",
                         help="Stop if held-out KL exceeds the initial checkpoint's KL")
     parser.add_argument("--global-kl-target-validation-kl", type=float,
@@ -1055,12 +1095,15 @@ def main():
     global_options = dict(
         batch_size=args.global_kl_batch_size,
         decay_lr_scale=args.global_kl_decay_lr_scale,
+        gqa_decay_lr_scale=args.global_kl_gqa_decay_lr_scale,
         init_gqa_decay=args.global_kl_init_gqa_decay,
+        train_norms=args.global_kl_train_norms,
         logit_weight=args.global_kl_logit_weight,
         final_hidden_weight=args.global_kl_final_hidden_weight,
         hidden_weight=args.global_kl_hidden_weight,
         warmup_ratio=args.global_kl_warmup_ratio,
         validation_interval=args.global_kl_validation_interval,
+        first_validation_step=args.global_kl_first_validation_step,
         abort_on_regression=args.global_kl_abort_on_regression,
         target_validation_kl=args.global_kl_target_validation_kl,
         seed=args.global_kl_seed,
