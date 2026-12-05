@@ -22,7 +22,7 @@ STANDARD_BENCHMARKS = {
     "C-Eval": ("ceval-valid", "acc", "none"),
     "GSM8K": ("gsm8k_cot", "exact_match", "flexible-extract"),
     "MATH-500": ("hendrycks_math500", "exact_match", "none"),
-    "HumanEval": ("humaneval", "pass_at_k", "create_test"),
+    "HumanEval": ("humaneval", "pass@1", "create_test"),
     "MBPP": ("mbpp", "pass_at_1", "none"),
 }
 
@@ -53,9 +53,7 @@ def _benchmark_scores(results, plans):
             if sorted(recorded) != indices or len(selected) != len(indices):
                 raise ValueError(f"{name} evaluated a different sample than requested")
             documents[name] = {str(index): document for index, document in recorded.items()}
-            for entry in selected:
-                value = entry[metric]
-                values.append(value["pass@1"] if isinstance(value, Mapping) else value)
+            values.extend(entry[metric] for entry in selected)
         scores[suite] = {"score": fmean(values), "count": len(values), "documents": documents}
     return scores
 

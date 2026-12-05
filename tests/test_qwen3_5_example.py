@@ -25,6 +25,7 @@ from any2rwkv.tmix.base import rwkv_reference
 from any2rwkv.utils import DistillConfig
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.eval import (
+    _benchmark_scores,
     _evaluate_distributed,
     _suite_samples,
     compare_benchmarks,
@@ -282,6 +283,11 @@ def test_sampled_benchmarks_pair_questions_and_compute_macro_average():
     after["MMLU"]["documents"] = {"task_a": {"1": "other"}}
     with pytest.raises(ValueError, match="different MMLU questions"):
         compare_benchmarks(before, after)
+    samples = {"humaneval": [
+        {"doc_id": 0, "doc_hash": "hash", "filter": "create_test", "pass@1": 1.0}
+    ]}
+    scores = _benchmark_scores({"samples": samples}, {"HumanEval": {"humaneval": [0]}})
+    assert scores["HumanEval"]["score"] == 1.0
 
 
 def test_bucketed_rwkv_prefill_preserves_padded_generation():
