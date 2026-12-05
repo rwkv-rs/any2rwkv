@@ -164,6 +164,8 @@ def global_kl_polish(
     decay_lr_scale=0.075,
     init_gqa_decay=False,
     hidden_weight=DEFAULT_GLOBAL_KL_HIDDEN_WEIGHT,
+    logit_weight=1.0,
+    final_hidden_weight=0.0,
     batch_size=2,
     grad_clip=1.0,
     warmup_ratio=0.1,
@@ -191,8 +193,9 @@ def global_kl_polish(
     training_count = sum(map(len, packs))
     if batch_size < 1 or not 0 <= warmup_ratio <= 1:
         raise ValueError("Global KL requires a positive batch size and warmup ratio in [0, 1]")
-    if not math.isfinite(hidden_weight) or hidden_weight < 0:
-        raise ValueError("Global KL hidden weight must be finite and nonnegative")
+    weights = (logit_weight, final_hidden_weight, hidden_weight)
+    if any(not math.isfinite(weight) or weight < 0 for weight in weights) or not any(weights):
+        raise ValueError("Global KL loss weights must be finite, nonnegative, and not all zero")
     if init_gqa_decay and freeze_gqa_recall:
         raise ValueError("Global KL GQA decay initialization requires unfrozen recall parameters")
     world_size = dist.get_world_size() if dist.is_initialized() else 1
@@ -308,23 +311,48 @@ def global_kl_polish(
                     )
                     hidden_totals = (hidden_totals[:, 0] / energy).mean()
             del teacher_layers
-        gradient = torch.empty_like(student) if training else None
-        token_kl = torch.empty(ids.numel(), device=device, dtype=torch.float32)
-        # Bound peak vocabulary-projection memory independently of batch and sequence length.
-        for start in range(0, ids.numel(), 256):
-            tokens = slice(start, start + 256)
+        final_nmse = None
+        final_gradient = None
+        if training and final_hidden_weight > 0:
             with torch.no_grad():
-                teacher_log = source.lm_head(teacher[tokens]).float().log_softmax(-1)
-            hidden = student[tokens].detach().requires_grad_(training)
-            student_log = target.lm_head(hidden).float().log_softmax(-1)
-            part = (teacher_log.exp() * (teacher_log - student_log)).sum(-1)
+                error = student.float() - teacher.float()
+                totals = torch.stack((error.square().sum(), teacher.float().square().sum()))
+                if world_size > 1:
+                    dist.all_reduce(totals)
+                energy = totals[1].clamp_min(1e-12 * teacher.numel() * world_size)
+                final_nmse = totals[0] / energy
+                final_gradient = (error * (2 * final_hidden_weight * world_size / energy)).to(
+                    student.dtype
+                )
+        token_kl = None
+        if not training or logit_weight > 0:
+            token_kl = torch.empty(ids.numel(), device=device, dtype=torch.float32)
+            logit_gradient = torch.empty_like(student) if training else None
+            # Bound peak vocabulary-projection memory independently of batch and sequence length.
+            for start in range(0, ids.numel(), 256):
+                tokens = slice(start, start + 256)
+                with torch.no_grad():
+                    teacher_log = source.lm_head(teacher[tokens]).float().log_softmax(-1)
+                hidden = student[tokens].detach().requires_grad_(training)
+                student_log = target.lm_head(hidden).float().log_softmax(-1)
+                part = (teacher_log.exp() * (teacher_log - student_log)).sum(-1)
+                if training:
+                    loss = part.sum() * (logit_weight / ids.numel())
+                    logit_gradient[tokens] = torch.autograd.grad(loss, hidden)[0]
+                token_kl[tokens] = part.detach()
             if training:
-                gradient[tokens] = torch.autograd.grad(part.sum() / ids.numel(), hidden)[0]
-            token_kl[tokens] = part.detach()
+                if final_gradient is not None:
+                    logit_gradient.add_(final_gradient)
+                final_gradient = logit_gradient
         if not training:
             return token_kl.view_as(ids), hidden_totals
+        outputs = student_layers
+        output_gradients = hidden_gradients
+        if final_gradient is not None:
+            outputs = (student, *outputs)
+            output_gradients = (final_gradient, *output_gradients)
         gradients = torch.autograd.grad(
-            (student, *student_layers), params, (gradient, *hidden_gradients), allow_unused=True
+            outputs, params, output_gradients, allow_unused=True
         )
         if world_size > 1:
             # Reduce FP32 gradients before clipping and updating the FP32 master weights.
@@ -343,11 +371,13 @@ def global_kl_polish(
         for master, grad in zip(masters, gradients, strict=True):
             master.grad = None if grad is None else grad.detach().float()
         grad_norm = nn.utils.clip_grad_norm_(masters, grad_clip, error_if_nonfinite=True)
-        mean = token_kl.mean()
-        if world_size > 1:
-            dist.all_reduce(mean)
-            mean.div_(world_size)
-        return mean, hidden_totals, grad_norm
+        mean_kl = None
+        if token_kl is not None:
+            mean_kl = token_kl.mean()
+            if world_size > 1:
+                dist.all_reduce(mean_kl)
+                mean_kl.div_(world_size)
+        return (mean_kl, final_nmse, hidden_totals), grad_norm
 
     def validation_losses():
         total = torch.zeros(len(band_slices), device=device, dtype=torch.float64)
@@ -409,7 +439,13 @@ def global_kl_polish(
         print(f"Global KL initial GQA w0 {json.dumps(decay_before)}", flush=True)
     batches = _training_batches(packs, batch_size, seed, rank=rank, world_size=world_size)
     training_kl = []
+    training_final_hidden_nmse = []
     training_hidden_nmse = []
+    training_metrics = (
+        ("training_kl", training_kl),
+        ("training_final_hidden_nmse", training_final_hidden_nmse),
+        ("training_hidden_nmse", training_hidden_nmse),
+    )
     history = []
     original_requires_grad = [(param, param.requires_grad) for param in target.parameters()]
     candidate, candidate_bands, candidate_hidden = before, before_bands, before_hidden
@@ -423,18 +459,20 @@ def global_kl_polish(
             ids = next(batches)
             optimizer.zero_grad(set_to_none=True)
             with torch.enable_grad():
-                kl, hidden_nmse, grad_norm = batch_losses(ids, training=True)
-            kl = kl.item()
-            hidden_nmse = hidden_nmse.item() if hidden_nmse is not None else 0.0
-            if not math.isfinite(kl + hidden_weight * hidden_nmse):
+                losses, grad_norm = batch_losses(ids, training=True)
+            weighted_loss = 0.0
+            log_metrics = []
+            for loss, weight, (name, values) in zip(losses, weights, training_metrics, strict=True):
+                if loss is not None:
+                    value = loss.item()
+                    values.append(value)
+                    weighted_loss += weight * value
+                    log_metrics.append(f"{name}={value:.8g}")
+            if not math.isfinite(weighted_loss):
                 raise FloatingPointError("non-finite global KL training loss")
-            training_kl.append(kl)
-            if hidden_weight > 0:
-                training_hidden_nmse.append(hidden_nmse)
             if rank == 0 and (step == 1 or step % 10 == 0 and step <= 50):
                 print(
-                    f"Global KL step {step}/{steps} training_kl={kl:.8g}, "
-                    f"training_hidden_nmse={hidden_nmse:.8g}, "
+                    f"Global KL step {step}/{steps} {', '.join(log_metrics)}, "
                     f"grad norm {grad_norm.item():.6g}, lr {scheduler.get_last_lr()[0]:.6g}",
                     flush=True,
                 )
@@ -514,11 +552,14 @@ def global_kl_polish(
         "lr": lr,
         "decay_lr_scale": decay_lr_scale,
         "init_gqa_decay": init_gqa_decay,
+        "logit_weight": logit_weight,
+        "final_hidden_weight": final_hidden_weight,
         "hidden_weight": hidden_weight,
         "warmup_ratio": warmup_ratio,
         "seed": seed,
         "freeze_gqa_recall": freeze_gqa_recall,
         "training_kl": training_kl,
+        "training_final_hidden_nmse": training_final_hidden_nmse,
         "training_hidden_nmse": training_hidden_nmse,
         "accepted": best_step > 0,
         "recall_before": recall_before,
@@ -941,6 +982,14 @@ def main():
         help="Initialize GQA w0 logits from -7.5 to -1.5 within each head",
     )
     parser.add_argument(
+        "--global-kl-logit-weight", type=float, default=1.0,
+        help="Weight of logit KL in training; zero skips both vocabulary projections in training",
+    )
+    parser.add_argument(
+        "--global-kl-final-hidden-weight", type=float, default=0.0,
+        help="Weight of the final normalized hidden-state NMSE in the training objective",
+    )
+    parser.add_argument(
         "--global-kl-hidden-weight", type=float, default=DEFAULT_GLOBAL_KL_HIDDEN_WEIGHT,
         help="Weight of the mean decoder-layer NMSE in the training objective",
     )
@@ -984,6 +1033,8 @@ def main():
         batch_size=args.global_kl_batch_size,
         decay_lr_scale=args.global_kl_decay_lr_scale,
         init_gqa_decay=args.global_kl_init_gqa_decay,
+        logit_weight=args.global_kl_logit_weight,
+        final_hidden_weight=args.global_kl_final_hidden_weight,
         hidden_weight=args.global_kl_hidden_weight,
         warmup_ratio=args.global_kl_warmup_ratio,
         validation_interval=args.global_kl_validation_interval,

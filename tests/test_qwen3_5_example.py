@@ -329,6 +329,39 @@ def test_global_kl_initializes_gqa_spectrum_and_can_train_on_kl_alone():
     assert math.isfinite(result["validation_hidden_nmse_after"])
 
 
+@pytest.mark.parametrize("hidden_weight", [0.0, 1.0])
+def test_global_hidden_alignment_projects_logits_only_at_validation(hidden_weight):
+    torch.manual_seed(42)
+    source = tiny_qwen("2b")
+    ids = torch.randint(3, 31, (4, 6))
+    target, _ = convert_qwen35(source, calibration_ids=ids[:2])
+    batch = next(_training_batches((ids[:2],), 2, 42, rank=0, world_size=1))
+    with torch.no_grad():
+        teacher = source.model(input_ids=batch, use_cache=False).last_hidden_state
+        student = target.model(input_ids=batch, use_cache=False).last_hidden_state
+        expected = (student - teacher).square().sum() / teacher.square().sum()
+
+    projections = 0
+
+    def count_projection(*_):
+        nonlocal projections
+        assert not torch.is_grad_enabled()
+        projections += 1
+
+    assert source.lm_head is target.lm_head
+    with target.lm_head.register_forward_pre_hook(count_projection):
+        result = global_kl_polish(
+            source, target, ids[:2], validation_ids=ids[2:], steps=2, validation_interval=2,
+            logit_weight=0.0, final_hidden_weight=1.0, hidden_weight=hidden_weight,
+        )
+    assert projections == 4
+    assert result["training_kl"] == []
+    assert result["training_final_hidden_nmse"][0] == pytest.approx(expected.item())
+    assert len(result["training_hidden_nmse"]) == (2 if hidden_weight else 0)
+    assert math.isfinite(result["validation_history"][0]["kl"])
+    assert math.isfinite(result["validation_history"][0]["hidden_nmse"])
+
+
 @pytest.mark.parametrize("regression", [False, True])
 def test_global_kl_stops_at_validation_check(regression):
     torch.manual_seed(42)
