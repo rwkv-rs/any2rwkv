@@ -10,7 +10,13 @@ from torch import nn
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
-from ..utils.math_ops import default_calibration, fit_channel_affine, geometric_mean, least_squares
+from ..utils.math_ops import (
+    calibration_fit_split,
+    default_calibration,
+    fit_channel_affine,
+    geometric_mean,
+    least_squares,
+)
 from ..utils.metrics import ErrorReport, nmse
 from ..utils.protocols import ArchitectureSpec, DistillConfig, SurgeryState
 from .base import (
@@ -45,22 +51,26 @@ def _closed_shift(source, segment: slice) -> tuple[torch.Tensor, torch.Tensor]:
     return output_weight, mu
 
 
-def _fit_shift_als(hidden, teacher, weight, mu, *, steps=4):
+def _fit_shift_als(hidden, teacher, weight, mu, *, direction=False, steps=4):
     inputs = hidden.float()
     previous = F.pad(inputs[:, :-1], (0, 0, 1, 0))
     delta = previous - inputs
     width = teacher.shape[-1]
-    teacher = _unit(teacher).flatten(-2)
-    split = max(hidden.shape[0] - max(hidden.shape[0] // 5, 1), 1)
-    validation = slice(split, None) if split < hidden.shape[0] else slice(None)
+    teacher = (_unit(teacher) if direction else teacher).flatten(-2)
+    split = calibration_fit_split(hidden, hidden.shape[-1])
+    validation = slice(split, None)
 
-    def direction_error(w, mix):
+    def validation_error(w, mix):
         shifted = inputs[validation] + delta[validation] * mix
-        prediction = _unit(F.linear(shifted, w).unflatten(-1, (-1, width)))
-        return nmse(prediction.flatten(-2), teacher[validation])
+        prediction = F.linear(shifted, w)
+        if direction:
+            prediction = _unit(prediction.unflatten(-1, (-1, width))).flatten(-2)
+        return nmse(prediction, teacher[validation])
 
-    baseline = best_error = direction_error(weight, mu)
+    baseline = best_error = validation_error(weight, mu)
     best = weight, mu
+    if split is None:
+        return best, baseline, best_error
     x, dx, y = (value[:split].flatten(0, 1) for value in (inputs, delta, teacher))
     delta_gram = dx.T @ dx
     for _ in range(steps):
@@ -71,7 +81,7 @@ def _fit_shift_als(hidden, teacher, weight, mu, *, steps=4):
         mu, info = torch.linalg.solve_ex(gram, (dx * (residual @ w)).sum(0))
         if info.item() or not (torch.isfinite(w).all() & torch.isfinite(mu).all()):
             break
-        error = direction_error(w, mu)
+        error = validation_error(w.to(hidden.dtype).float(), mu.to(hidden.dtype).float())
         if math.isfinite(error) and error < best_error:
             best, best_error = (w, mu), error
     return best, baseline, best_error
@@ -203,6 +213,49 @@ class GDNScaffoldTimeMix(nn.Module):
         return target.o_proj(features.flatten(-2).to(target.o_proj.weight)), first
 
 
+def _fit_gate(source, target, hidden, z):
+    width = target.tmix_hidden_size
+    z = z.flatten(-2)
+    gate = z.to(hidden.dtype).sigmoid().float()
+    rank = 2 * width
+    split = calibration_fit_split(hidden, max(rank, hidden.shape[-1]))
+    if target.g1.shape[1] < rank:
+        split = None
+    training, validation = slice(None, split), slice(split, None)
+    scale = (z[training] * gate[training].square()).sum((0, 1)) / (
+        gate[training].square().sum((0, 1)).clamp_min(1e-12)
+    )
+    target.g1[:, :width].copy_(source.in_proj_z.weight.T)
+    target.g2.zero_()
+    target.g2[:width].diagonal().copy_(scale)
+    expected = F.silu(z[validation])
+    prior = target.g2[:width].diagonal().float()
+    baseline = nmse(gate[validation] * prior, expected)
+    error = baseline
+    if split is not None:
+        design = hidden[training].flatten(0, 1).float()
+        constant = least_squares(design, torch.ones_like(design[:, :1])).T
+        shifted = (target.g1[:, :width].float() - 2 * constant).to(target.g1)
+        sigmoid = torch.cat((gate, (hidden @ shifted).sigmoid().float()), dim=-1)
+        residual = F.silu(z[training]) - gate[training] * prior
+        # Correlated sigmoid columns need ridge regularization around the diagonal fit.
+        correction = least_squares(
+            sigmoid[training].flatten(0, 1), residual.flatten(0, 1), ridge_factor=1e-2
+        ).T
+        correction[:width].diagonal().add_(prior)
+        fitted = correction.to(target.g2)
+        candidate = nmse(sigmoid[validation] @ fitted.float(), expected)
+        if math.isfinite(candidate) and candidate < baseline:
+            target.g1[:, width:rank].copy_(shifted)
+            target.g2[:rank].copy_(fitted)
+            error = candidate
+    return {
+        "D11_diagonal_gate_nmse": baseline,
+        "D11_shifted_gate_nmse": error,
+        "D11_shifted_gate_adopted": error < baseline,
+    }
+
+
 def _fit_gdn(source, target, hidden):
     q, k, v, beta, decay, z = _gdn_parts(source, hidden)
     raw = _gdn_raw(q, k, v, beta, decay)
@@ -216,11 +269,9 @@ def _fit_gdn(source, target, hidden):
     metrics = {}
     for index, (name, teacher) in enumerate(zip(("q", "k"), (q, k), strict=True)):
         teacher = teacher[:, :, ::repeats]
-        if target.layer_idx:
-            front[index], baseline, refined = _fit_shift_als(hidden, teacher, *front[index])
-        else:
-            projected = _apply_shift(hidden.float(), *front[index]).reshape_as(teacher)
-            baseline = refined = nmse(_unit(projected), _unit(teacher))
+        front[index], baseline, refined = _fit_shift_als(
+            hidden, teacher, *front[index], direction=True
+        )
         metrics[f"D4_{name}_direction_closed_nmse"] = baseline
         metrics[f"D4_{name}_direction_als_nmse"] = refined
     front = [
@@ -250,9 +301,18 @@ def _fit_gdn(source, target, hidden):
     design = torch.cat((torch.ones_like(a[..., :1]), b, a), dim=-1)
     erase_fit = least_squares(design.flatten(0, 1), logit_erase.flatten(0, 1)).T
     fitted_erase = (design @ erase_fit).sigmoid()
-    gamma = geometric_mean(head_beta / (key_norm * (1 + (fitted_erase - 1) * ka).clamp_min(1e-6)))
+    write_gain = head_beta / (key_norm * (1 + (fitted_erase - 1) * ka).clamp_min(1e-6))
+    gamma = geometric_mean(write_gain)
+    weight, mu = front[2]
+    front[2], baseline, refined = _fit_shift_als(
+        hidden,
+        v * write_gain.unsqueeze(-1),
+        weight * gamma.repeat_interleave(target.head_size)[:, None],
+        mu,
+    )
+    metrics.update(D4_v_closed_nmse=baseline, D4_v_als_nmse=refined)
 
-    for (weight, mu), name, gain in zip(front, "rkv", (rho, None, gamma), strict=True):
+    for (weight, mu), name, gain in zip(front, "rkv", (rho, None, None), strict=True):
         if gain is not None:
             weight = weight * gain.repeat_interleave(target.head_size)[:, None]
         getattr(target, f"{name}_proj").weight.copy_(weight)
@@ -265,23 +325,22 @@ def _fit_gdn(source, target, hidden):
     target.a2[:rank].copy_(erase_fit[1:].repeat_interleave(target.head_size, dim=1))
 
     decay_ratio = -decay.squeeze(-1) / target.config.decay_scale
-    decay_logits = decay_ratio.clamp(CLAMP_EPS, 1 - CLAMP_EPS).logit()
+    probability = decay_ratio.clamp(CLAMP_EPS, 1 - CLAMP_EPS)
+    decay_logits = probability.logit()
+    row_weight = (decay.squeeze(-1).exp() * probability * (1 - probability)).sqrt()
     alpha = decay.new_tensor(ALPHAS)
     for head in range(target.num_heads):
         basis = (a[..., head, None] * alpha).tanh().flatten(0, 1)
         design = F.pad(basis, (1, 0), value=1)
-        fit = least_squares(design, decay_logits[..., head].reshape(-1, 1))[0]
+        rows = row_weight[..., head].reshape(-1, 1)
+        fit = least_squares(design * rows, decay_logits[..., head].reshape(-1, 1) * rows)[0]
         channels = slice(head * target.head_size, (head + 1) * target.head_size)
         rank_slice = slice(head * len(ALPHAS), (head + 1) * len(ALPHAS))
         target.w0.flatten()[channels].fill_(fit[0])
         target.w1[:, rank_slice].copy_(source.in_proj_a.weight[head, :, None].float() * alpha)
         target.w2[rank_slice, channels].copy_(fit[1:, None].expand(-1, target.head_size))
 
-    gate = z.sigmoid()
-    scale = (z * gate.square()).sum((0, 1)) / gate.square().sum((0, 1)).clamp_min(1e-12)
-    target.g1.copy_(source.in_proj_z.weight.T)
-    target.g2.zero_()
-    target.g2.diagonal().copy_(scale.flatten())
+    metrics.update(_fit_gate(source, target, hidden, z))
     norm = F.group_norm(
         raw.reshape(-1, target.tmix_hidden_size), target.num_heads, eps=target.g_norm.eps
     ).reshape_as(raw)
@@ -327,7 +386,7 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
             decay_scale=decay_scale,
             decay_low_rank_dim=heads * len(ALPHAS),
             a_low_rank_dim=2 * heads,
-            gate_low_rank_dim=source.value_dim,
+            gate_low_rank_dim=2 * source.value_dim,
         )
 
     def step0_load_architecture(self, source):
@@ -375,16 +434,17 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
         )
 
     @torch.no_grad()
-    def step3_absorb_error(self, state, source, calibration=None, **kwargs):
+    def step3_absorb_error(self, state, source, calibration=None, *, v_first=None, batch_size=2):
         target = state.module.canonical
         if calibration is not None:
-            *parts, gate = _gdn_parts(source, calibration)
-            source_raw = _gdn_raw(*parts)
+
+            def teacher(hidden):
+                *parts, gate = _gdn_parts(source, hidden)
+                raw = _gdn_raw(*parts)
+                return _source_output(source, raw, gate), _rms(source, raw).flatten(-2)
+
             absorb_output_residual(
-                target,
-                calibration,
-                _source_output(source, source_raw, gate),
-                norm_target=_rms(source, source_raw).flatten(-2),
+                target, calibration, teacher, v_first=v_first, batch_size=batch_size, fit_norm=True
             )
         return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
 

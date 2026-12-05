@@ -1,5 +1,7 @@
 """Qwen3.5 text decoder with canonical RWKV-7 TimeMix."""
 
+from copy import copy
+
 import torch
 from torch import nn
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedConfig, PreTrainedModel
@@ -24,7 +26,9 @@ from .presets import detect_variant
 class Qwen35RWKVConfig(PreTrainedConfig):
     model_type = "qwen3_5_rwkv"
 
-    def __init__(self, source_config=None, rwkv_config=None, variant=None, **kwargs):
+    def __init__(
+        self, source_config=None, rwkv_config=None, variant=None, rwkv_layer_configs=None, **kwargs
+    ):
         super().__init__(**kwargs)
         if source_config is None:
             source_config = Qwen3_5TextConfig()
@@ -43,6 +47,12 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.use_cache = source_config.get("use_cache", True)
         for name in ("bos_token_id", "eos_token_id", "pad_token_id"):
             setattr(self, name, kwargs.get(name, source_config.get(name)))
+        shared_config = rwkv_config is not None
+        if rwkv_layer_configs is not None:
+            if len(rwkv_layer_configs) != self.num_hidden_layers:
+                raise ValueError("Provide one RWKV config per decoder layer")
+            if rwkv_config is None:
+                rwkv_config = rwkv_layer_configs[0]
         if rwkv_config is None:
             rwkv_config = RwkvConfig(
                 vocab_size=self.vocab_size,
@@ -56,13 +66,65 @@ class Qwen35RWKVConfig(PreTrainedConfig):
                 a_low_rank_dim=geometry.gdn_value_heads * 2,
             )
         self.rwkv_config = rwkv_config if isinstance(rwkv_config, dict) else rwkv_config.to_dict()
+        if rwkv_layer_configs is None and not shared_config:
+            rwkv_layer_configs = [
+                self.rwkv_config
+                | {
+                    "head_size": 128 if kind == "linear_attention" else source_config["head_dim"],
+                    "gate_low_rank_dim": geometry.tmix_hidden_size
+                    * (2 if kind == "linear_attention" else 1),
+                }
+                for kind in source_config["layer_types"]
+            ]
+        if rwkv_layer_configs is not None:
+            rwkv_layer_configs = [
+                (RwkvConfig.from_dict(cfg) if isinstance(cfg, dict) else cfg).to_dict()
+                for cfg in rwkv_layer_configs
+            ]
+            if any(
+                cfg["tmix_hidden_size"] != self.rwkv_config["tmix_hidden_size"]
+                for cfg in rwkv_layer_configs
+            ):
+                raise ValueError("RWKV layers must share a TimeMix width for the value residual")
+        self.rwkv_layer_configs = rwkv_layer_configs
 
     def get_source_config(self):
         cls = Qwen3_5MoeTextConfig if self.variant == "moe" else Qwen3_5TextConfig
         return cls.from_dict(self.source_config)
 
-    def get_rwkv_config(self):
-        return RwkvConfig.from_dict(self.rwkv_config)
+    def get_rwkv_config(self, layer_idx=None):
+        configs = self.rwkv_layer_configs
+        config = (
+            configs[layer_idx]
+            if configs is not None and layer_idx is not None
+            else self.rwkv_config
+        )
+        return RwkvConfig.from_dict(config)
+
+
+class Qwen35RWKVCache(RwkvCache):
+    """Provide the pinned cache operations with each layer's configuration."""
+
+    def __init__(self, config):
+        shared = config.get_rwkv_config()
+        shared.num_hidden_layers = config.num_hidden_layers
+        super().__init__(shared)
+        views = []
+        for index in range(config.num_hidden_layers):
+            # All views share the layer tensors, recurrent handles and kernel metadata.
+            view = copy(self)
+            view.config = config.get_rwkv_config(index)
+            view._layer_views = None
+            views.append(view)
+        self._layer_views = views
+        # The inherited clone and detach methods reconstruct the cache with self.config.
+        self.config = config
+
+    def for_layer(self, layer_idx):
+        return self if self._layer_views is None else self._layer_views[layer_idx]
+
+    def layer_states(self, layer_idx, hidden_states, **kwargs):
+        return RwkvCache.layer_states(self.for_layer(layer_idx), layer_idx, hidden_states, **kwargs)
 
 
 class Qwen35RWKVDecoderLayer(nn.Module):
@@ -131,7 +193,7 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         self.layers = nn.ModuleList(
             [
-                Qwen35RWKVDecoderLayer(source, self.rwkv_config, idx)
+                Qwen35RWKVDecoderLayer(source, config.get_rwkv_config(idx), idx)
                 for idx in range(config.num_hidden_layers)
             ]
         )
@@ -161,7 +223,7 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
         if use_cache is None:
             use_cache = cache is not None or (self.config.use_cache and not self.training)
         if cache is None and use_cache:
-            cache = RwkvCache(self.rwkv_config)
+            cache = Qwen35RWKVCache(self.config)
         if output_hidden_states is None:
             output_hidden_states = self.config.output_hidden_states
         intermediates = [] if output_hidden_states else None
@@ -169,7 +231,12 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
         for layer in self.layers:
             if intermediates is not None:
                 intermediates.append(hidden)
-            hidden, first = layer(hidden, first, cache, mask)
+            layer_cache = (
+                cache.for_layer(layer.tmix.layer_idx)
+                if isinstance(cache, Qwen35RWKVCache)
+                else cache
+            )
+            hidden, first = layer(hidden, first, layer_cache, mask)
         if cache is not None:
             cache.advance(hidden.shape[1], hidden.shape[0], hidden.device)
         hidden = self.norm(hidden)

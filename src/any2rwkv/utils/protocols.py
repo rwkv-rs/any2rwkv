@@ -117,6 +117,9 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
         intra_config=None,
         block_config=None,
         val_iter=None,
+        absorb_calibration=None,
+        absorb_kwargs=None,
+        metric_calibration=None,
         warn=True,
         strict=False,
     ) -> tuple[TTarget, SurgeryResult]:
@@ -137,7 +140,12 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
                 state, source, stages, batch_iter=batches, config=intra_config, val_iter=val_iter
             )
             result.progress["intra_block_distill"] = self.check_progress(state, spec, warn=False)
-        state = self.step3_absorb_error(state, source, calibration)
+        state = self.step3_absorb_error(
+            state,
+            source,
+            calibration if absorb_calibration is None else absorb_calibration,
+            **(absorb_kwargs or {}),
+        )
         result.progress["absorb_error"] = self.check_progress(state, spec, warn=False)
         if mode == "full":
             state = self.step4_blockwise_distill(
@@ -153,7 +161,11 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
         result.progress["final"] = self.check_progress(state, spec, warn=warn, strict=strict)
         result.reports = [
             *state.reports,
-            self.step5_collect_metrics(source, state.module, calibration),
+            self.step5_collect_metrics(
+                source,
+                state.module,
+                calibration if metric_calibration is None else metric_calibration,
+            ),
         ]
         result.assigned_keys = state.assigned_keys.copy()
         return state.module, result

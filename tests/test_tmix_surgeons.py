@@ -7,7 +7,7 @@ from transformers.models.rwkv.configuration_rwkv import RwkvConfig
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
 from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, KDA2RWKVSurgeon, MLA2RWKVSurgeon
-from any2rwkv.tmix.base import initialize_controls, rwkv_reference
+from any2rwkv.tmix.base import initialize_controls, readout, rwkv_reference, wkv_features
 from any2rwkv.tmix.gqa2rwkv import evaluate_gqa_recall, exact_gqa_attention
 from any2rwkv.tmix.kda2rwkv import kda_to_dplr
 from any2rwkv.tmix.qsa2gqa import DenseGQA
@@ -44,6 +44,11 @@ def test_gdn_source_endpoint_and_canonical_contract(groups):
     state = surgeon.step1_math_init(source, spec, hidden)
     scaffold = state.module
     assert spec.target.tmix_hidden_size == 256 * groups
+    assert spec.target.g1.shape[1] == 2 * source.value_dim
+    assert spec.target.g2[source.value_dim :].count_nonzero() == 0
+    metrics = state.reports[0].metrics
+    assert not metrics["D11_shifted_gate_adopted"]
+    assert metrics["D4_v_als_nmse"] == metrics["D4_v_closed_nmse"]
     torch.testing.assert_close(scaffold(hidden)[0], source(hidden), atol=1e-5, rtol=1e-3)
     torch.testing.assert_close(
         spec.target.k_proj.weight.reshape(2, groups, 128, 32),
@@ -55,6 +60,37 @@ def test_gdn_source_endpoint_and_canonical_contract(groups):
     torch.testing.assert_close(scaffold(hidden)[0], rwkv_reference(spec.target, hidden)[0])
     final = surgeon.step3_absorb_error(state, source, hidden)
     assert surgeon.check_progress(final, spec, strict=True).is_complete
+
+
+@torch.no_grad()
+def test_gdn_validated_layer_zero_als_and_shifted_gate():
+    torch.manual_seed(71)
+    source = Qwen3_5GatedDeltaNet(
+        Qwen3_5TextConfig(
+            hidden_size=16,
+            num_hidden_layers=1,
+            layer_types=["linear_attention"],
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_num_key_heads=1,
+            linear_num_value_heads=1,
+        ),
+        0,
+    ).eval()
+    source.A_log.fill_(-1)
+    source.conv1d.weight[..., -1].fill_(1)
+    hidden = torch.randn(8, 64, 16) + 0.4
+    surgeon = GDN2RWKVSurgeon()
+    spec = surgeon.step0_load_architecture(source)
+    state = surgeon.step1_math_init(source, spec, hidden)
+    metrics = state.reports[0].metrics
+    assert metrics["D11_shifted_gate_adopted"]
+    assert metrics["D11_shifted_gate_nmse"] < metrics["D11_diagonal_gate_nmse"]
+    assert metrics["D4_v_als_nmse"] < metrics["D4_v_closed_nmse"]
+    assert metrics["D4_q_direction_als_nmse"] <= metrics["D4_q_direction_closed_nmse"]
+    assert metrics["D4_k_direction_als_nmse"] <= metrics["D4_k_direction_closed_nmse"]
+    assert not torch.equal(spec.target.g1[:, :128], spec.target.g1[:, 128:])
+    assert spec.target.g2[128:].count_nonzero() > 0
 
 
 @torch.no_grad()
@@ -103,18 +139,29 @@ def _gqa():
     ).eval()
 
 
+@pytest.mark.parametrize("head_size", [128, 256])
 @torch.no_grad()
-def test_gqa_value_split_exact_gate_and_recall():
+def test_gqa_value_split_exact_gate_and_recall(head_size):
     source = _gqa()
-    hidden = torch.randn(2, 5, 32)
-    surgeon = GQA2RWKVSurgeon()
+    hidden = torch.randn(2, 8, 32)
+    config = None
+    if head_size == 128:
+        config = RwkvConfig(
+            hidden_size=32, tmix_hidden_size=512, head_size=128, gate_low_rank_dim=512
+        )
+    surgeon = GQA2RWKVSurgeon(target_config=config)
     spec = surgeon.step0_load_architecture(source)
     state = surgeon.step1_math_init(source, spec, hidden)
     target = spec.target
+    assert target.head_size == head_size
+    assert not state.reports[0].metrics["E3_bilinear_svd_adopted"]
+    assert target.r_proj.weight.reshape(2, 256, 32)[:, 128:].count_nonzero() > 0
+    assert (target.w0 == -12).all() and (target.a0 == -4).all()
+    assert target.w2.count_nonzero() == target.a2.count_nonzero() == 0
     torch.testing.assert_close(state.module(hidden)[0], exact_gqa_attention(source, hidden))
     expected_values = source.v_proj(hidden).repeat(1, 1, 2)
     torch.testing.assert_close(target.v_proj(hidden), expected_values)
-    source_gate = source.q_proj(hidden).reshape(2, 5, 2, 512)[..., 256:].flatten(-2).sigmoid()
+    source_gate = source.q_proj(hidden).reshape(2, 8, 2, 512)[..., 256:].flatten(-2).sigmoid()
     torch.testing.assert_close((hidden @ target.g1).sigmoid() @ target.g2, source_gate)
     target.o_proj.weight.mul_(1.1)
     state.module.set_lambdas(0.000001)
@@ -131,6 +178,47 @@ def test_gqa_value_split_exact_gate_and_recall():
     torch.testing.assert_close(state.module(hidden)[0], rwkv_reference(target, hidden)[0])
     assert evaluate_gqa_recall(target, (8,))["teacher_recall_8_hit_at_1"] == 1
     assert "E3_linear_q_nmse" in surgeon.run(source, hidden, mode="audit")[1].reports[0].metrics
+
+
+def test_gqa_decay_and_erase_gradients_are_live():
+    torch.manual_seed(19)
+    source = _gqa()
+    hidden = torch.randn(2, 8, 32)
+    surgeon = GQA2RWKVSurgeon()
+    spec = surgeon.step0_load_architecture(source)
+    surgeon.step1_math_init(source, spec, hidden)
+    target = spec.target
+    loss = rwkv_reference(target, hidden)[0].square().mean()
+    gradients = torch.autograd.grad(loss, (target.w0, target.w2, target.a0, target.a2))
+    assert all(gradient.isfinite().all() and gradient.abs().max() > 0 for gradient in gradients)
+
+
+@torch.no_grad()
+def test_gqa_step3_recovers_pre_projection_shortcut(monkeypatch):
+    torch.manual_seed(48)
+    source = _gqa()
+    hidden = torch.randn(12, 64, 32)
+    surgeon = GQA2RWKVSurgeon()
+    spec = surgeon.step0_load_architecture(source)
+    state = surgeon.step1_math_init(source, spec, hidden[:2])
+    target = spec.target
+    expected_shortcut = torch.randn_like(target.r_k) * 0.2
+
+    def teacher_features(source, hidden, rotary):
+        raw, inputs = wkv_features(target, hidden)
+        current = target.r_k.clone()
+        target.r_k.copy_(expected_shortcut)
+        _, features = readout(target, raw, *inputs)
+        target.r_k.copy_(current)
+        return features
+
+    monkeypatch.setattr("any2rwkv.tmix.gqa2rwkv._exact_features", teacher_features)
+    final = surgeon.step3_absorb_error(state, source, hidden, batch_size=3)
+    metrics = final.reports[-1].metrics
+    assert metrics["r_k_validation_nmse"] < metrics["g_norm_validation_nmse"]
+    assert metrics["pre_projection_after_nmse"] < metrics["pre_projection_before_nmse"]
+    assert target.r_k.count_nonzero() > 0
+    assert target.o_proj.weight.isfinite().all()
 
 
 @torch.no_grad()
