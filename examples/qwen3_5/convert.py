@@ -34,6 +34,8 @@ from any2rwkv.utils.protocols import (
 from .modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM
 from .presets import detect_variant
 
+DEFAULT_GLOBAL_KL_LR = 3e-5
+
 
 def load_source(checkpoint, **kwargs):
     config = AutoConfig.from_pretrained(checkpoint).get_text_config()
@@ -128,7 +130,7 @@ def global_kl_polish(
     *,
     validation_ids=None,
     steps=0,
-    lr=2e-4,
+    lr=DEFAULT_GLOBAL_KL_LR,
     decay_lr_scale=0.075,
     batch_size=2,
     grad_clip=1.0,
@@ -434,7 +436,7 @@ def convert_qwen35(
     resume=False,
     min_gqa_recall=None,
     global_kl_steps=0,
-    global_kl_lr=2e-4,
+    global_kl_lr=DEFAULT_GLOBAL_KL_LR,
     global_kl_options=None,
     tokenizer=None,
 ):
@@ -744,7 +746,7 @@ def main():
     parser.add_argument("--val-fraction", type=float, default=0.1)
     parser.add_argument("--min-gqa-recall", type=float, default=0.9)
     parser.add_argument("--global-kl-steps", type=int, default=0)
-    parser.add_argument("--global-kl-lr", type=float, default=2e-4)
+    parser.add_argument("--global-kl-lr", type=float, default=DEFAULT_GLOBAL_KL_LR)
     parser.add_argument("--global-kl-decay-lr-scale", type=float, default=0.075)
     parser.add_argument("--global-kl-batch-size", type=int, default=2, help="Sequences per GPU")
     parser.add_argument("--global-kl-warmup-ratio", type=float, default=0.1)
