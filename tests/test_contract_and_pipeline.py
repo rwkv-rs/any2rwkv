@@ -160,3 +160,18 @@ def test_distillation_rolls_back_to_best_validation_epoch():
     assert summary.best_epoch == 0
     assert summary.steps == 2
     torch.testing.assert_close(model.weight, torch.ones_like(model.weight))
+
+
+def test_streaming_normal_equations_match_dense_and_batched_solutions():
+    from any2rwkv.utils.math_ops import least_squares, streaming_least_squares
+
+    generator = torch.Generator().manual_seed(9)
+    design = torch.randn(3, 43, 7, generator=generator)
+    target = torch.randn(3, 43, 5, generator=generator)
+    chunks = list(zip(design.split(8, dim=1), target.split(8, dim=1), strict=True))
+    streamed = streaming_least_squares(iter(chunks))
+    expected = torch.stack([least_squares(x, y) for x, y in zip(design, target, strict=True)])
+    torch.testing.assert_close(streamed, expected)
+    torch.testing.assert_close(
+        streaming_least_squares((x[0], y[0]) for x, y in chunks), expected[0]
+    )

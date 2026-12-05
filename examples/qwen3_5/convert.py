@@ -297,6 +297,8 @@ def convert_qwen35(
     allow_incomplete=False,
     decay_scale=8.0,
     wkv_mode="fp32io16",
+    math_calibration_sequences=128,
+    validation_fraction=None,
     intra_steps=1,
     block_steps=1,
     cache=None,
@@ -319,7 +321,10 @@ def convert_qwen35(
     variant = detect_variant(source.config)
     config = Qwen35RWKVConfig(source.config)
     config.rwkv_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
-    rwkv_config = config.get_rwkv_config()
+    for layer_config in config.rwkv_layer_configs:
+        layer_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
+    if math_calibration_sequences < 1:
+        raise ValueError("math_calibration_sequences must be positive")
     target = None
     if mode != "audit":
         # The original Cmix, norms, embedding and head are installed directly.
@@ -340,12 +345,17 @@ def convert_qwen35(
             config.vocab_size, (2, 8), generator=torch.Generator().manual_seed(42)
         )
     batch_size = (intra_config or block_config or DistillConfig()).batch_size
-    count = (
-        _validation_count(len(calibration_ids), (intra_config or block_config).val_fraction)
-        if mode == "full" and (intra_config or block_config)
-        else 0
-    )
-    train = slice(None, -count or None)
+    distill_config = intra_config or block_config
+    if validation_fraction is None:
+        validation_fraction = (
+            distill_config.val_fraction if mode == "full" and distill_config else 0
+        )
+    if not 0 <= validation_fraction < 1:
+        raise ValueError("validation_fraction must be in [0, 1)")
+    count = _validation_count(len(calibration_ids), validation_fraction)
+    train_count = len(calibration_ids) - count
+    train = slice(None, train_count)
+    math_train = slice(None, min(train_count, math_calibration_sequences))
     validation = slice(-count, None) if count else slice(0, 0)
     schedules = {
         gdn: _homotopy_steps(gdn, intra_steps, epoch_training=intra_config is not None)
@@ -359,6 +369,9 @@ def convert_qwen35(
                 "shape": list(calibration_ids.shape),
                 "decay_scale": decay_scale,
                 "wkv_mode": wkv_mode,
+                "rwkv_layer_configs": config.rwkv_layer_configs,
+                "math_calibration_sequences": math_train.stop,
+                "validation_sequences": count,
                 "intra_config": asdict(intra_config) if intra_config else intra_steps,
                 "intra_stages": schedules,
                 "block_config": asdict(block_config) if block_config else block_steps,
@@ -385,7 +398,8 @@ def convert_qwen35(
         "variant": asdict(variant),
         "mode": mode,
         "layers": [],
-        "training_sequences": len(calibration_ids[train]),
+        "training_sequences": train_count,
+        "math_calibration_sequences": math_train.stop,
         "validation_sequences": count,
     }
     if mode == "full":
@@ -397,7 +411,7 @@ def convert_qwen35(
         gdn = source.config.layer_types[index] == "linear_attention"
         mixer = source_layer.linear_attn if gdn else source_layer.self_attn
         surgeon_type = GDN2RWKVSurgeon if gdn else GQA2RWKVSurgeon
-        surgeon = surgeon_type(target_config=rwkv_config)
+        surgeon = surgeon_type(target_config=config.get_rwkv_config(index))
         normalized = source_layer.input_layernorm(teacher_hidden)
         next_teacher = torch.cat(
             [
@@ -407,7 +421,7 @@ def convert_qwen35(
         )
         entry = {"index": index, "source_tmix": source.config.layer_types[index]}
         if mode == "audit":
-            audit = surgeon.step5_collect_metrics(mixer, None, normalized)
+            audit = surgeon.step5_collect_metrics(mixer, None, normalized[math_train])
             entry["errors"] = [audit.to_dict()]
         else:
             layer = target.model.layers[index]
@@ -452,9 +466,8 @@ def convert_qwen35(
                     require_gqa_acceptance(metrics, min_gqa_recall)
             else:
                 restoring = False
-                math_hidden = normalized[train]
-                if intra_config is not None:
-                    math_hidden = math_hidden[:16]
+                math_hidden = normalized[math_train]
+                student_inputs = layer.input_layernorm(student_hidden[math_train])
                 layer.tmix, result = surgeon.run(
                     mixer,
                     math_hidden,
@@ -463,6 +476,12 @@ def convert_qwen35(
                     stages=schedules[gdn],
                     batch_iter=normalized[train].split(batch_size) if intra_config else None,
                     val_iter=normalized[validation].split(batch_size) if count else None,
+                    absorb_calibration=student_inputs,
+                    absorb_kwargs={
+                        "v_first": None if first is None else first[math_train],
+                        "batch_size": batch_size,
+                    },
+                    metric_calibration=normalized[validation] if count else None,
                     intra_config=intra_config,
                     block_config=block_config,
                     cache=cache,
@@ -480,12 +499,13 @@ def convert_qwen35(
                 }
                 entry["cmix"] = _progress(cmix.progress["final"])
                 entry["errors"] = [value.to_dict() for value in result.reports]
-                if mode == "full" and not gdn and min_gqa_recall is not None:
+                if not gdn and min_gqa_recall is not None:
                     entry["gqa_recall"] = _gqa_recall(layer.tmix, verify_reference=True)
-                    try:
-                        require_gqa_acceptance(entry["gqa_recall"], min_gqa_recall)
-                    except ValueError as error:
-                        raise ValueError(f"Layer {index:02d} {error}") from error
+                    if mode == "full":
+                        try:
+                            require_gqa_acceptance(entry["gqa_recall"], min_gqa_recall)
+                        except ValueError as error:
+                            raise ValueError(f"Layer {index:02d} {error}") from error
 
             pairs = [
                 layer(hidden, None if first is None else first[start : start + batch_size])
@@ -505,6 +525,7 @@ def convert_qwen35(
                 entry["errors"].append(block.to_dict())
                 if mode == "full" and checkpoint is not None:
                     _save_layer(checkpoint, layer.tmix, entry, conversion_key)
+                if output is not None:
                     print(
                         f"Layer {index:02d} {entry['source_tmix']} "
                         f"block NMSE {block.metrics['block_nmse']:.8g}",
@@ -584,6 +605,7 @@ def main():
         "--calibration-tokens", type=Path, help="Packed token IDs in a .pt or .safetensors file"
     )
     parser.add_argument("--calibration-count", type=int)
+    parser.add_argument("--math-calibration-sequences", type=int, default=128)
     parser.add_argument("--context-length", type=int)
     parser.add_argument("--intra-steps", type=int)
     parser.add_argument("--block-steps", type=int)
@@ -636,6 +658,8 @@ def main():
         allow_incomplete=args.allow_incomplete,
         decay_scale=args.decay_scale,
         wkv_mode=args.wkv_mode,
+        math_calibration_sequences=args.math_calibration_sequences,
+        validation_fraction=args.val_fraction if args.mode != "audit" else None,
         intra_steps=args.intra_steps if args.intra_steps is not None else 1,
         block_steps=args.block_steps if args.block_steps is not None else 1,
         intra_config=intra_config if args.intra_steps is None else None,

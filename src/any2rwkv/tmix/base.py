@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention, load_flash_rwkv2
 
-from ..utils.math_ops import fit_channel_affine, least_squares
+from ..utils.math_ops import least_squares, streaming_channel_affine, streaming_least_squares
 from ..utils.metrics import ErrorReport
 from ..utils.protocols import BlockSurgeon, DistillConfig, TIntermediate, TSource, fit_outputs
 
@@ -152,7 +152,10 @@ def rwkv_forward(attn: RwkvAttention, hidden, v_first=None, *, cache=None):
     shift = state = None
     if cache is not None:
         shift, state, _ = cache.layer_states(
-            attn.layer_idx, hidden, training=torch.is_grad_enabled()
+            attn.layer_idx,
+            hidden,
+            training=torch.is_grad_enabled(),
+            materialize=not flash or torch.is_grad_enabled(),
         )
     if flash and cache is not None and not torch.is_grad_enabled():
         r, decay, k, v, left, right, gate, first = prepare_wkv(attn, hidden, v_first, shift)
@@ -204,20 +207,65 @@ def initialize_controls(target: RwkvAttention):
     return assigned
 
 
-def absorb_output_residual(target: RwkvAttention, hidden, teacher, *, norm_target=None):
-    """Fit channelwise normalization and the output residual on calibration activations."""
-    raw, inputs = wkv_features(target, hidden)
-    if norm_target is not None:
-        flat = raw.float().reshape(-1, target.tmix_hidden_size)
-        group = F.group_norm(flat, target.num_heads, eps=target.g_norm.eps)
-        weight, bias, _ = fit_channel_affine(group, norm_target)
-        target.g_norm.weight.copy_(weight)
-        target.g_norm.bias.copy_(bias)
-    prediction, features = readout(target, raw, *inputs)
-    design = features.flatten(0, 1).float()
-    residual = (teacher.float() - prediction.float()).flatten(0, 1)
-    correction = least_squares(design, residual)
-    target.o_proj.weight.add_(correction.to(target.o_proj.weight))
+@torch.no_grad()
+def absorb_output_residual(
+    target: RwkvAttention,
+    hidden,
+    teacher,
+    *,
+    v_first=None,
+    batch_size=2,
+    norm_target=None,
+    fit_norm=False,
+):
+    """Fit the output residual using batch-local features and accumulated normal equations."""
+
+    def batches():
+        for start in range(0, len(hidden), batch_size):
+            part = slice(start, start + batch_size)
+            first = None if v_first is None else v_first[part]
+            raw, inputs = wkv_features(target, hidden[part], first)
+            expected = teacher(hidden[part]) if callable(teacher) else teacher[part]
+            if fit_norm:
+                expected, desired_norm = expected
+            else:
+                desired_norm = None if norm_target is None else norm_target[part]
+            yield raw, inputs, expected, desired_norm
+
+    if fit_norm or norm_target is not None:
+
+        def channel_batches():
+            for raw, _, _, desired in batches():
+                flat = raw.float().reshape(-1, target.tmix_hidden_size)
+                group = F.group_norm(flat, target.num_heads, eps=target.g_norm.eps)
+                yield group, desired, None
+
+        weight, bias = streaming_channel_affine(channel_batches())
+        if (
+            torch.isfinite(weight.to(target.g_norm.weight)).all()
+            and torch.isfinite(bias.to(target.g_norm.bias)).all()
+        ):
+            target.g_norm.weight.copy_(weight)
+            target.g_norm.bias.copy_(bias)
+
+    def residual_batches():
+        for raw, inputs, expected, _ in batches():
+            prediction, features = readout(target, raw, *inputs)
+            yield (
+                features.flatten(0, 1).to(target.o_proj.weight.dtype),
+                (expected.float() - prediction.float()).flatten(0, 1),
+            )
+
+    if (
+        hidden.shape[0] <= batch_size
+        and hidden.shape[0] * hidden.shape[1] < target.tmix_hidden_size
+    ):
+        correction = least_squares(*next(residual_batches()))
+    else:
+        correction = streaming_least_squares(residual_batches())
+    weight = target.o_proj.weight.float() + correction
+    if torch.isfinite(weight.to(target.o_proj.weight)).all():
+        target.o_proj.weight.copy_(weight)
 
 
 def distill_block(state, target_block, cache, *, forward=None, steps=0, config=None):

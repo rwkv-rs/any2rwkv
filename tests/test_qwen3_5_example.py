@@ -17,6 +17,8 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
 )
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention, RwkvCache
 
+from any2rwkv.tmix import GQA2RWKVSurgeon
+from any2rwkv.tmix.base import rwkv_reference
 from any2rwkv.utils import DistillConfig
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.eval import compare_eval_reports, run_uncheatable_eval
@@ -99,12 +101,21 @@ def test_conversion_roundtrip(variant, tmp_path):
     reloaded, info = Qwen35RWKVForCausalLM.from_pretrained(tmp_path, output_loading_info=True)
     assert not info["missing_keys"] and not info["unexpected_keys"]
     assert isinstance(AutoModelForCausalLM.from_config(reloaded.config), Qwen35RWKVForCausalLM)
+    assert [layer.tmix.head_size for layer in reloaded.model.layers] == [128, 256]
+    assert reloaded.config.get_rwkv_config(0).gate_low_rank_dim == (
+        2 * reloaded.config.get_rwkv_config(1).gate_low_rank_dim
+    )
     full = model(ids, use_cache=False).logits
     torch.testing.assert_close(reloaded(ids, use_cache=False).logits, full)
     prefix = reloaded(ids[:, :2], use_cache=True)
     assert isinstance(prefix.cache, RwkvCache)
     suffix = reloaded(ids[:, 2:], cache=prefix.cache, use_cache=True)
     assert suffix.cache.get_seq_length() == ids.shape[1]
+    for index, width in enumerate((128, 256)):
+        _, state, _ = suffix.cache.clone().layer_states(
+            index, reloaded.model.embed_tokens(ids), training=False
+        )
+        assert state.shape[-1] == state.shape[-2] == width
     torch.testing.assert_close(suffix.logits, full[:, 2:], atol=1e-5, rtol=1e-4)
     assert reloaded.generate(ids, max_new_tokens=2, do_sample=False).shape[1] >= 5
 
@@ -133,6 +144,30 @@ def test_full_conversion_uses_cache_and_block_steps(tmp_path):
     assert report["layers"][1]["errors"][-1]["stage"] == "block"
 
 
+@torch.no_grad()
+def test_step3_uses_the_student_prefix_and_value_residual(monkeypatch):
+    torch.manual_seed(22)
+    source = tiny_qwen("2b")
+    ids = torch.randint(3, 31, (6, 8))
+    captured = {}
+    original = GQA2RWKVSurgeon.step3_absorb_error
+
+    def absorb(self, state, mixer, calibration, *, v_first, batch_size):
+        captured.update(hidden=calibration, first=v_first)
+        return original(self, state, mixer, calibration, v_first=v_first, batch_size=batch_size)
+
+    monkeypatch.setattr(GQA2RWKVSurgeon, "step3_absorb_error", absorb)
+    model, report = convert_qwen35(
+        source, calibration_ids=ids, validation_fraction=1 / 3, math_calibration_sequences=3
+    )
+    hidden, first = model.model.layers[0](model.model.embed_tokens(ids[:3]))
+    expected = model.model.layers[1].input_layernorm(hidden)
+    torch.testing.assert_close(captured["hidden"], expected)
+    torch.testing.assert_close(captured["first"], first)
+    assert report["validation_sequences"] == 2
+    assert report["math_calibration_sequences"] == 3
+
+
 def test_load_packed_calibration_tokens(tmp_path):
     ids = torch.arange(20).reshape(4, 5)
     pt = tmp_path / "tokens.pt"
@@ -155,10 +190,13 @@ def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path)
         mode="full",
         intra_config=config,
         block_config=config,
+        math_calibration_sequences=2,
     )
     target, initial = convert_qwen35(source, **options)
     assert (tmp_path / "layers" / "layer_00.safetensors").is_file()
     assert initial["validation_sequences"] == 1
+    assert initial["training_sequences"] == 3
+    assert initial["math_calibration_sequences"] == 2
     restored, resumed = convert_qwen35(source, **options, resume=True)
     assert json.dumps(initial, sort_keys=True) == json.dumps(resumed, sort_keys=True)
     torch.testing.assert_close(
@@ -248,6 +286,19 @@ def test_cuda_flashrwkv2_cache(wkv_mode):
     assert shift.shape[-1] == source.config.hidden_size
     assert state.shape[-3:] == (source.config.linear_num_value_heads, 128, 128)
     assert state.dtype == (torch.float16 if wkv_mode == "fp16" else torch.float32)
+    _, gqa_state, _ = suffix.cache.layer_states(1, model.model.embed_tokens(ids), training=False)
+    assert gqa_state.shape[-3:] == (source.config.num_attention_heads, 256, 256)
+    assert gqa_state.dtype == state.dtype
+    hidden = model.model.embed_tokens(ids)
+    first = None
+    for layer in model.model.layers:
+        inputs = layer.input_layernorm(hidden)
+        reference, _, _, _ = rwkv_reference(layer.tmix, inputs, first)
+        flash, value = layer(hidden, first)
+        residual = hidden + reference
+        expected = residual + layer.mlp(layer.post_attention_layernorm(residual))
+        torch.testing.assert_close(flash.float(), expected.float(), atol=0.025, rtol=0.12)
+        hidden, first = flash, value
     torch.testing.assert_close(suffix.logits.float(), full[:, 2:].float(), atol=0.035, rtol=0.15)
     if wkv_mode == "fp32io16":
         with torch.enable_grad():
