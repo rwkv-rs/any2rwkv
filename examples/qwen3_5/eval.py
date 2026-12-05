@@ -90,7 +90,7 @@ def _measure_model(
             batch_size=batch_size,
             num_fewshot=num_fewshot,
             limit=limit,
-            max_length=context_length,
+            max_length=context_length if benchmarks else None,
             prefill=prefill,
             **benchmark_options,
         )

@@ -429,4 +429,5 @@ def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):
         0.75, 0.5, tasks=["hellaswag"], num_fewshot=3, limit=2, output_dir=tmp_path
     )
     assert [call["pretrained"] for call in calls] == [0.75, 0.5]
+    assert all("max_length" not in call for call in calls)
     assert comparison["metrics"]["lm_eval/hellaswag/acc,none"]["delta"] == -0.25
