@@ -7,7 +7,14 @@ from transformers.models.rwkv.configuration_rwkv import RwkvConfig
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
 from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, KDA2RWKVSurgeon, MLA2RWKVSurgeon
-from any2rwkv.tmix.base import initialize_controls, readout, rwkv_reference, wkv_features
+from any2rwkv.tmix.base import (
+    GaugeRwkvAttention,
+    initialize_controls,
+    readout,
+    rebalance_rwkv_gauge,
+    rwkv_reference,
+    wkv_features,
+)
 from any2rwkv.tmix.gqa2rwkv import evaluate_gqa_recall, exact_gqa_attention
 from any2rwkv.tmix.kda2rwkv import kda_to_dplr
 from any2rwkv.tmix.qsa2gqa import DenseGQA
@@ -21,6 +28,41 @@ def cpu_threads():
     torch.set_num_threads(2)
     yield
     torch.set_num_threads(previous)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_rebalance_preserves_epsilon_shortcut_and_value_residual(dtype):
+    torch.manual_seed(17)
+    config = RwkvConfig(hidden_size=128, head_size=64, group_norm_epsilon=0.003)
+    first_layer, next_layer = (GaugeRwkvAttention(config, i).to(dtype) for i in range(2))
+    with torch.no_grad():
+        for layer in (first_layer, next_layer):
+            initialize_controls(layer)
+            layer.r_proj.weight[:64].mul_(0.001)
+            layer.r_proj.weight[64:].mul_(0.008)
+            layer.r_k.uniform_(-0.5, 0.5)
+        next_layer.v0.fill_(2)
+    hidden = torch.randn(2, 8, 128).to(dtype)
+
+    def run():
+        mixed, first, *_ = rwkv_reference(first_layer, hidden)
+        output, *_ = rwkv_reference(next_layer, hidden + mixed, first)
+        grad, = torch.autograd.grad(output.float().square().mean(), next_layer.r_proj.weight)
+        return output, first, grad
+
+    before, first_before, grad_before = run()
+    for layer in (first_layer, next_layer):
+        rebalance_rwkv_gauge(layer)
+    after, first_after, grad_after = run()
+    torch.testing.assert_close(first_after, first_before, atol=0, rtol=0)
+    tolerance = 1e-6 if dtype == torch.float32 else 1e-3
+    torch.testing.assert_close(after, before, atol=tolerance, rtol=0)
+    assert grad_after.norm() * 10 < grad_before.norm()
+    for layer in (first_layer, next_layer):
+        rms = layer.r_proj.weight.float().reshape(2, -1).square().mean(-1).sqrt()
+        torch.testing.assert_close(
+            rms, torch.full_like(rms, 0.02), rtol=1e-6 if dtype == torch.float32 else 0.415, atol=0
+        )
 
 
 @pytest.mark.parametrize("groups", [1, 2, 3])

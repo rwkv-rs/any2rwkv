@@ -12,7 +12,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     apply_rotary_pos_emb,
 )
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
-from transformers.models.rwkv.modeling_rwkv import RwkvAttention, load_flash_rwkv2
+from transformers.models.rwkv.modeling_rwkv import load_flash_rwkv2
 
 from ..utils.math_ops import (
     calibration_fit_split,
@@ -25,6 +25,7 @@ from ..utils.math_ops import (
 from ..utils.metrics import ErrorReport, nmse
 from ..utils.protocols import ArchitectureSpec, DistillConfig, SurgeryState
 from .base import (
+    GaugeRwkvAttention,
     TmixSurgeon,
     absorb_output_residual,
     dplr_forward,
@@ -552,6 +553,9 @@ def evaluate_gqa_recall(
     metrics = {}
     read_weights = attn.r_proj.weight.float().reshape(heads, width, -1)
     key_weights = attn.k_proj.weight.float().reshape_as(read_weights)
+    r_k = attn.r_k.float()
+    if isinstance(attn, GaugeRwkvAttention):
+        r_k = r_k * attn.r_scale
     # Round-trip the requested codes through the fitted projection subspaces.
     q_space = read_weights @ torch.linalg.pinv(read_weights, rtol=1e-4)
     k_space = key_weights @ torch.linalg.pinv(key_weights, rtol=1e-4)
@@ -602,7 +606,7 @@ def evaluate_gqa_recall(
             decay = -attn.config.decay_scale * logits.sigmoid().reshape_as(k)
             raw = dplr_scan(q, k, v, left, right, decay)[0]
         norm = attn.g_norm(raw[:, -1].flatten(-2).to(attn.w0)).reshape(1, heads, width).float()
-        shortcut = (q[:, -1] * k[:, -1] * attn.r_k.float()).sum(-1, keepdim=True) * v[:, -1]
+        shortcut = (q[:, -1] * k[:, -1] * r_k).sum(-1, keepdim=True) * v[:, -1]
         recalled = (norm + shortcut) * gate[:, -1].reshape_as(norm)
         hit = recalled[..., 0] > recalled[..., 1:].amax(-1)
         metrics[f"recall_{distance}_hit_at_1"] = hit.float().mean().item()
@@ -670,7 +674,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         if cfg.tmix_hidden_size != heads * width or cfg.head_size not in (128, width):
             raise ValueError("RWKV must preserve GQA TimeMix width with 128-wide or source heads")
         idx = source.layer_idx if self.layer_idx is None else self.layer_idx
-        target = RwkvAttention(cfg, idx).to(source.q_proj.weight)
+        target = GaugeRwkvAttention(cfg, idx).to(source.q_proj.weight)
         return ArchitectureSpec(type(source), target, source.config, cfg)
 
     @torch.no_grad()

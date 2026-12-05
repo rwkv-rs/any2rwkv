@@ -22,6 +22,7 @@ from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
 from any2rwkv.cmix import IdentityCmixSurgeon
 from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, evaluate_gqa_recall
+from any2rwkv.tmix.base import GaugeRwkvAttention, rebalance_rwkv_gauge
 from any2rwkv.tmix.gqa2rwkv import require_gqa_acceptance
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.datasets import build_packed_sequences
@@ -110,7 +111,10 @@ def _load_layer(path, mixer, conversion_key):
         metadata = checkpoint.metadata()
         if metadata["conversion_key"] != conversion_key:
             raise ValueError(f"Layer checkpoint does not match this conversion: {path}")
-        mixer.load_state_dict({name: checkpoint.get_tensor(name) for name in checkpoint.keys()})
+        tensors = {name: checkpoint.get_tensor(name) for name in checkpoint.keys()}
+        if isinstance(mixer, GaugeRwkvAttention):
+            tensors.setdefault("r_scale", mixer.r_scale)
+        mixer.load_state_dict(tensors)
     return json.loads(metadata["report"])
 
 
@@ -223,6 +227,9 @@ def global_kl_polish(
         for index, mixer in mixers.items()
         if source.config.layer_types[index] == "full_attention"
     }
+    for index, mixer in mixers.items():
+        if not (freeze_gqa_recall and index in gqa):
+            rebalance_rwkv_gauge(mixer)
     spectra = {}
     if init_gqa_decay:
         for index, mixer in gqa.items():
@@ -268,6 +275,8 @@ def global_kl_polish(
         ((name, master) for (name, _), master in zip(named, masters, strict=True)),
         lr,
         decay_lr_scale,
+        full_rate_decay={f"{index}.{name}" for index in gqa for name in ("w0", "w1", "w2")}
+        if init_gqa_decay else (),
     )
     optimizer = torch.optim.AdamW(groups, weight_decay=0.0, fused=device.type == "cuda")
     scheduler = distill_lr_schedule(optimizer, steps, warmup_ratio)

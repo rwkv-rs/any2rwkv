@@ -192,10 +192,11 @@ class DistillSummary:
     steps: int
 
 
-def distill_parameter_groups(named_parameters, lr, decay_lr_scale):
+def distill_parameter_groups(named_parameters, lr, decay_lr_scale, *, full_rate_decay=()):
     groups = ({"params": [], "lr": lr}, {"params": [], "lr": lr * decay_lr_scale})
     for name, parameter in named_parameters:
-        groups[name.rsplit(".", 1)[-1] in {"w0", "w1", "w2"}]["params"].append(parameter)
+        slow_decay = name.rsplit(".", 1)[-1] in {"w0", "w1", "w2"} and name not in full_rate_decay
+        groups[slow_decay]["params"].append(parameter)
     return [group for group in groups if group["params"]]
 
 

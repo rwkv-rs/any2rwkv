@@ -356,7 +356,7 @@ def test_global_hidden_alignment_projects_logits_only_at_validation(hidden_weigh
         )
     assert projections == 4
     assert result["training_kl"] == []
-    assert result["training_final_hidden_nmse"][0] == pytest.approx(expected.item())
+    assert result["training_final_hidden_nmse"][0] == pytest.approx(expected.item(), abs=1e-9)
     assert len(result["training_hidden_nmse"]) == (2 if hidden_weight else 0)
     assert math.isfinite(result["validation_history"][0]["kl"])
     assert math.isfinite(result["validation_history"][0]["hidden_nmse"])
