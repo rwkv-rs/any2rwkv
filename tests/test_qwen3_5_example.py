@@ -217,7 +217,13 @@ def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path)
     )
     target.requires_grad_(False)
     shared_output_weights = target.lm_head.weight.detach().clone()
-    polish = global_kl_polish(source, target, ids, steps=2, lr=1e-5)
+    long_ids = ids.repeat(1, 44)
+    with torch.no_grad():
+        teacher = source(input_ids=long_ids[-1:], use_cache=False).logits.log_softmax(-1)
+        student = target(input_ids=long_ids[-1:], use_cache=False).logits.log_softmax(-1)
+        expected = (teacher.exp() * (teacher - student)).sum(-1).mean().item()
+    polish = global_kl_polish(source, target, long_ids, steps=2, lr=1e-5)
+    assert polish["validation_kl_before"] == pytest.approx(expected, abs=1e-6)
     assert math.isfinite(polish["validation_kl_candidate"])
     assert polish["validation_kl_after"] <= polish["validation_kl_before"]
     assert len(polish["training_kl"]) == 2

@@ -216,12 +216,12 @@ def global_kl_polish(
         for start in range(0, ids.numel(), 256):
             tokens = slice(start, start + 256)
             with torch.no_grad():
-                teacher_log = source.lm_head(teacher[:, tokens]).float().log_softmax(-1)
-            hidden = student[:, tokens].detach().requires_grad_(training)
+                teacher_log = source.lm_head(teacher[tokens]).float().log_softmax(-1)
+            hidden = student[tokens].detach().requires_grad_(training)
             student_log = target.lm_head(hidden).float().log_softmax(-1)
             part = (teacher_log.exp() * (teacher_log - student_log)).sum() / ids.numel()
             if training:
-                gradient[:, tokens] = torch.autograd.grad(part, hidden)[0]
+                gradient[tokens] = torch.autograd.grad(part, hidden)[0]
             total += part.detach()
         if training:
             gradients = torch.autograd.grad(student, params, gradient, allow_unused=True)
