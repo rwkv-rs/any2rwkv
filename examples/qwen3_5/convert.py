@@ -147,12 +147,8 @@ def global_kl_polish(
         if not count:
             raise ValueError("Global KL requires held-out token sequences")
         input_ids, validation_ids = input_ids[:-count], input_ids[-count:]
-    if (
-        not input_ids.numel()
-        or not validation_ids.numel()
-        or input_ids.shape[1] != validation_ids.shape[1]
-    ):
-        raise ValueError("Global KL requires nonempty train and validation packs of equal width")
+    if not input_ids.numel() or not validation_ids.numel():
+        raise ValueError("Global KL requires nonempty train and validation packs")
     if batch_size < 1 or not 0 <= warmup_ratio <= 1:
         raise ValueError("Global KL requires a positive batch size and warmup ratio in [0, 1]")
     world_size = dist.get_world_size() if dist.is_initialized() else 1
@@ -345,6 +341,8 @@ def global_kl_polish(
         "batch_size_per_rank": batch_size,
         "training_sequences": len(input_ids),
         "validation_sequences": len(validation_ids),
+        "training_context_length": input_ids.shape[1],
+        "validation_context_length": validation_ids.shape[1],
         "lr": lr,
         "decay_lr_scale": decay_lr_scale,
         "warmup_ratio": warmup_ratio,
@@ -760,6 +758,10 @@ def main():
         "--global-kl-training-tokens", type=Path, action="append", default=[],
         help="Additional training packs for --global-kl-from (repeatable)",
     )
+    parser.add_argument(
+        "--global-kl-validation-tokens", type=Path,
+        help="Held-out pack for --global-kl-from, with an independent context length",
+    )
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -767,8 +769,9 @@ def main():
         parser.error("Distributed conversion requires a CUDA --global-kl-from run")
     if args.global_kl_from and (not args.global_kl_steps or not args.calibration_tokens):
         parser.error("--global-kl-from requires --global-kl-steps and --calibration-tokens")
-    if args.global_kl_training_tokens and not args.global_kl_from:
-        parser.error("--global-kl-training-tokens requires --global-kl-from")
+    separate_packs = args.global_kl_training_tokens or args.global_kl_validation_tokens
+    if separate_packs and not args.global_kl_from:
+        parser.error("Separate Global KL token packs require --global-kl-from")
     if not 0 <= args.val_fraction < 1:
         parser.error("--val-fraction must be in [0, 1)")
     if world_size > 1:
@@ -800,11 +803,15 @@ def main():
             tokenizer, count=args.calibration_count or 8, context_length=args.context_length or 64
         ).input_ids
     if args.global_kl_from:
-        count = _validation_count(len(ids), args.val_fraction)
-        if not count:
-            parser.error("Global KL requires a held-out validation split")
+        if args.global_kl_validation_tokens:
+            validation_ids = _load_calibration_tokens(args.global_kl_validation_tokens)
+        else:
+            count = _validation_count(len(ids), args.val_fraction)
+            if not count:
+                parser.error("Global KL requires a held-out validation split")
+            ids, validation_ids = ids[:-count], ids[-count:]
         training = torch.cat([
-            ids[:-count],
+            ids,
             *(_load_calibration_tokens(path, length=ids.shape[1])
               for path in args.global_kl_training_tokens),
         ])
@@ -817,7 +824,7 @@ def main():
                 source,
                 target,
                 training,
-                validation_ids=ids[-count:],
+                validation_ids=validation_ids,
                 steps=args.global_kl_steps,
                 lr=args.global_kl_lr,
                 min_gqa_recall=args.min_gqa_recall,
