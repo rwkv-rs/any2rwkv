@@ -21,7 +21,7 @@ STANDARD_BENCHMARKS = {
     "MMLU": ("mmlu", "acc", "none"),
     "C-Eval": ("ceval-valid", "acc", "none"),
     "GSM8K": ("gsm8k_cot", "exact_match", "flexible-extract"),
-    "MATH-500": ("hendrycks_math500", "exact_match", "none"),
+    "MATH-500": ("minerva_math500", "math_verify", "none"),
     "HumanEval": ("humaneval", "pass@1", "create_test"),
     "MBPP": ("mbpp", "pass_at_1", "none"),
 }

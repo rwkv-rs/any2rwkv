@@ -153,7 +153,10 @@ def main():
     parser.add_argument("converted", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--tasks", nargs="+", default=[])
-    parser.add_argument("--benchmarks", nargs="*", choices=STANDARD_BENCHMARKS)
+    parser.add_argument(
+        "--benchmarks", nargs="*", choices=STANDARD_BENCHMARKS,
+        help="Run the standard suites. MATH-500 uses the lm-eval math extra.",
+    )
     parser.add_argument("--samples-per-suite", type=int, default=500)
     parser.add_argument("--sample-seed", type=int, default=42)
     parser.add_argument("--confirm-run-code", action="store_true")
