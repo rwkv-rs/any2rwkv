@@ -9,6 +9,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from safetensors import safe_open
@@ -112,14 +113,30 @@ def _load_layer(path, mixer, conversion_key):
     return json.loads(metadata["report"])
 
 
-def _training_batches(input_ids, size, seed):
+def _training_batches(packs, size, seed, *, rank, world_size):
     generator = torch.Generator().manual_seed(seed)
+    count = sum(map(len, packs))
+    global_batch = size * world_size
     order = torch.empty(0, dtype=torch.long)
     while True:
-        while len(order) < size:
-            order = torch.cat((order, torch.randperm(len(input_ids), generator=generator)))
-        yield input_ids[order[:size]]
-        order = order[size:]
+        while len(order) < global_batch:
+            order = torch.cat((order, torch.randperm(count, generator=generator)))
+        indices = order[rank * size : (rank + 1) * size]
+        batch = torch.empty((size, packs[0].shape[1]), dtype=torch.long)
+        start = 0
+        for pack in packs:
+            stop = start + len(pack)
+            selected = (indices >= start) & (indices < stop)
+            rows = indices[selected] - start
+            # PyTorch advanced indexing does not support uint32 on CPU.
+            if pack.dtype == torch.uint32:
+                values = torch.from_numpy(pack.numpy()[rows.numpy()])
+            else:
+                values = pack[rows]
+            batch[selected] = values.to(device=batch.device, dtype=batch.dtype)
+            start = stop
+        yield batch
+        order = order[global_batch:]
 
 
 @torch.no_grad()
@@ -128,6 +145,7 @@ def global_kl_polish(
     target,
     input_ids,
     *,
+    additional_training_ids=(),
     validation_ids=None,
     steps=0,
     lr=DEFAULT_GLOBAL_KL_LR,
@@ -137,7 +155,7 @@ def global_kl_polish(
     warmup_ratio=0.1,
     validation_interval=None,
     seed=42,
-    min_gqa_recall=0.9,
+    min_gqa_recall=0.0,
     freeze_gqa_recall=False,
     checkpoint=None,
 ):
@@ -149,20 +167,29 @@ def global_kl_polish(
         if not count:
             raise ValueError("Global KL requires held-out token sequences")
         input_ids, validation_ids = input_ids[:-count], input_ids[-count:]
+    packs = (input_ids, *additional_training_ids)
     if not input_ids.numel() or not validation_ids.numel():
         raise ValueError("Global KL requires nonempty train and validation packs")
+    if any(pack.shape[1] != input_ids.shape[1] for pack in additional_training_ids):
+        raise ValueError("Global KL training packs must have the same context length")
+    training_count = sum(map(len, packs))
     if batch_size < 1 or not 0 <= warmup_ratio <= 1:
         raise ValueError("Global KL requires a positive batch size and warmup ratio in [0, 1]")
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     rank = dist.get_rank() if dist.is_initialized() else 0
     global_batch = batch_size * world_size
     if validation_interval is None:
-        validation_interval = max(1, (len(input_ids) + global_batch - 1) // global_batch)
+        validation_interval = max(1, (training_count + global_batch - 1) // global_batch)
     if validation_interval < 1:
         raise ValueError("Global KL validation interval must be positive")
     device = target.device
     source.to(device).eval()
     target.to(device).eval()
+    validation_length = validation_ids.shape[1]
+    band_count = min(4, validation_length)
+    band_edges = [i * validation_length // band_count for i in range(band_count + 1)]
+    band_slices = [slice(start, end) for start, end in zip(band_edges, band_edges[1:])]
+    band_lengths = torch.tensor([band.stop - band.start for band in band_slices], device=device)
     mixers = {
         index: layer.tmix
         for index, layer in enumerate(target.model.layers)
@@ -196,6 +223,8 @@ def global_kl_polish(
     scheduler = distill_lr_schedule(optimizer, steps, warmup_ratio)
 
     def recall_metrics():
+        if min_gqa_recall <= 0:
+            return {}
         local = {index: _gqa_recall(mixer) for index, mixer in gqa.items()} if rank == 0 else None
         metrics = [local]
         if world_size > 1:
@@ -203,13 +232,13 @@ def global_kl_polish(
         return metrics[0]
 
     def batch_kl(ids, *, training):
-        ids = ids.to(device)
+        ids = ids.to(device=device, dtype=torch.long)
         with torch.no_grad():
             teacher = source.model(input_ids=ids, use_cache=False).last_hidden_state
         student = target.model(input_ids=ids, use_cache=False).last_hidden_state.flatten(0, 1)
         teacher = teacher.flatten(0, 1)
         gradient = torch.empty_like(student) if training else None
-        total = torch.zeros((), device=device)
+        token_kl = torch.empty(ids.numel(), device=device, dtype=torch.float32)
         # Bound peak vocabulary-projection memory independently of batch and sequence length.
         for start in range(0, ids.numel(), 256):
             tokens = slice(start, start + 256)
@@ -217,45 +246,55 @@ def global_kl_polish(
                 teacher_log = source.lm_head(teacher[tokens]).float().log_softmax(-1)
             hidden = student[tokens].detach().requires_grad_(training)
             student_log = target.lm_head(hidden).float().log_softmax(-1)
-            part = (teacher_log.exp() * (teacher_log - student_log)).sum() / ids.numel()
+            part = (teacher_log.exp() * (teacher_log - student_log)).sum(-1)
             if training:
-                gradient[tokens] = torch.autograd.grad(part, hidden)[0]
-            total += part.detach()
-        if training:
-            gradients = torch.autograd.grad(student, params, gradient, allow_unused=True)
-            if world_size > 1:
-                # Reduce FP32 gradients before clipping and updating the FP32 master weights.
-                flat = torch.cat([
-                    torch.zeros_like(master).flatten() if grad is None else grad.float().flatten()
-                    for master, grad in zip(masters, gradients, strict=True)
-                ])
-                dist.all_reduce(flat)
-                flat.div_(world_size)
-                gradients = [
-                    None if grad is None else part.view_as(master)
-                    for grad, master, part in zip(
-                        gradients, masters, flat.split([p.numel() for p in masters]), strict=True
-                    )
-                ]
-            for master, grad in zip(masters, gradients, strict=True):
-                master.grad = None if grad is None else grad.detach().float()
-            nn.utils.clip_grad_norm_(masters, grad_clip, error_if_nonfinite=True)
-            if world_size > 1:
-                dist.all_reduce(total)
-                total.div_(world_size)
-        return total
+                gradient[tokens] = torch.autograd.grad(part.sum() / ids.numel(), hidden)[0]
+            token_kl[tokens] = part.detach()
+        if not training:
+            return token_kl.view_as(ids)
+        gradients = torch.autograd.grad(student, params, gradient, allow_unused=True)
+        if world_size > 1:
+            # Reduce FP32 gradients before clipping and updating the FP32 master weights.
+            flat = torch.cat([
+                torch.zeros_like(master).flatten() if grad is None else grad.float().flatten()
+                for master, grad in zip(masters, gradients, strict=True)
+            ])
+            dist.all_reduce(flat)
+            flat.div_(world_size)
+            gradients = [
+                None if grad is None else part.view_as(master)
+                for grad, master, part in zip(
+                    gradients, masters, flat.split([p.numel() for p in masters]), strict=True
+                )
+            ]
+        for master, grad in zip(masters, gradients, strict=True):
+            master.grad = None if grad is None else grad.detach().float()
+        grad_norm = nn.utils.clip_grad_norm_(masters, grad_clip, error_if_nonfinite=True)
+        mean = token_kl.mean()
+        if world_size > 1:
+            dist.all_reduce(mean)
+            mean.div_(world_size)
+        return mean, grad_norm
 
     def validation_kl():
-        total = torch.zeros((), device=device, dtype=torch.float64)
+        total = torch.zeros(len(band_slices), device=device, dtype=torch.float64)
         for ids in validation_ids[rank::world_size].split(batch_size):
             if ids.numel():
-                total += batch_kl(ids, training=False).double() * ids.numel()
+                values = batch_kl(ids, training=False)
+                total += torch.stack([
+                    values[:, band].sum(dtype=torch.float64) for band in band_slices
+                ])
         if world_size > 1:
             dist.all_reduce(total)
-        score = (total / validation_ids.numel()).item()
+        score = (total.sum() / validation_ids.numel()).item()
         if not math.isfinite(score):
             raise FloatingPointError("non-finite global KL validation loss")
-        return score
+        means = (total / (len(validation_ids) * band_lengths)).tolist()
+        bands = [
+            {"start": band.start + 1, "end": band.stop, "kl": mean}
+            for band, mean in zip(band_slices, means, strict=True)
+        ]
+        return score, bands
 
     def save_best():
         if checkpoint is None or rank != 0:
@@ -267,43 +306,57 @@ def global_kl_polish(
                 for index, mixer in mixers.items()
                 for name, value in mixer.state_dict().items()
             },
-            {"step": str(best_step), "validation_kl": str(best_kl)},
+            {
+                "step": str(best_step),
+                "validation_kl": str(best_kl),
+                "validation_kl_by_position": json.dumps(best_bands),
+            },
         )
 
     recall_before = recall_metrics()
-    best_kl = before = validation_kl()
+    before, before_bands = validation_kl()
+    best_kl, best_bands = before, before_bands
     best_recall = recall_candidate = recall_before
     best_step = 0
     if rank == 0:
         print(
-            f"Global KL validation before polish {before:.8g} across {world_size} ranks",
+            f"Global KL validation before polish {before:.8g} across {world_size} ranks, "
+            f"bands {[round(band['kl'], 6) for band in before_bands]}, "
+            f"{len(params)} trainable TimeMix tensors across {len(mixers)} layers",
             flush=True,
         )
-    batches = _training_batches(input_ids, global_batch, seed)
+    batches = _training_batches(packs, batch_size, seed, rank=rank, world_size=world_size)
     training_kl = []
     history = []
     original_requires_grad = [(param, param.requires_grad) for param in target.parameters()]
-    candidate = before
+    candidate, candidate_bands = before, before_bands
     failures = {}
     try:
         target.requires_grad_(False)
         for param in params:
             param.requires_grad_(True)
         for step in range(1, steps + 1):
-            ids = next(batches)[rank * batch_size : (rank + 1) * batch_size]
+            ids = next(batches)
             optimizer.zero_grad(set_to_none=True)
             with torch.enable_grad():
-                loss = batch_kl(ids, training=True).item()
+                loss, grad_norm = batch_kl(ids, training=True)
+            loss = loss.item()
             if not math.isfinite(loss):
                 raise FloatingPointError("non-finite global KL training loss")
             training_kl.append(loss)
+            if rank == 0 and (step == 1 or step % 10 == 0 and step <= 50):
+                print(
+                    f"Global KL step {step}/{steps} training {loss:.8g}, "
+                    f"grad norm {grad_norm.item():.6g}, lr {scheduler.get_last_lr()[0]:.6g}",
+                    flush=True,
+                )
             optimizer.step()
             scheduler.step()
             for param, master in zip(params, masters, strict=True):
                 param.copy_(master)
             if step % validation_interval and step != steps:
                 continue
-            candidate = validation_kl()
+            candidate, candidate_bands = validation_kl()
             recall_candidate = recall_metrics()
             failures = {}
             for index, metrics in recall_candidate.items():
@@ -317,14 +370,21 @@ def global_kl_polish(
                         raise ValueError("recall regressed against the pre-polish model")
                 except ValueError as error:
                     failures[index] = str(error)
-            history.append({"step": step, "kl": candidate, "recall_failures": failures})
+            history.append({
+                "step": step,
+                "kl": candidate,
+                "kl_by_position": candidate_bands,
+                "recall_failures": failures,
+            })
             if candidate < best_kl and not failures:
                 best_step, best_kl, best_recall = step, candidate, recall_candidate
+                best_bands = candidate_bands
                 best = [param.detach().clone() for param in params]
                 save_best()
             if rank == 0:
                 print(
                     f"Global KL step {step}/{steps} validation {candidate:.8g}, "
+                    f"bands {[round(band['kl'], 6) for band in candidate_bands]}, "
                     f"best {best_kl:.8g} at step {best_step}, recall failures {sorted(failures)}",
                     flush=True,
                 )
@@ -335,13 +395,15 @@ def global_kl_polish(
             param.copy_(snapshot)
     return {
         "validation_kl_before": before,
+        "validation_kl_before_by_position": before_bands,
         "validation_kl_candidate": candidate,
         "validation_kl_after": best_kl,
+        "validation_kl_after_by_position": best_bands,
         "best_step": best_step,
         "validation_history": history,
         "world_size": world_size,
         "batch_size_per_rank": batch_size,
-        "training_sequences": len(input_ids),
+        "training_sequences": training_count,
         "validation_sequences": len(validation_ids),
         "training_context_length": input_ids.shape[1],
         "validation_context_length": validation_ids.shape[1],
@@ -473,6 +535,8 @@ def convert_qwen35(
         calibration_ids = torch.randint(
             config.vocab_size, (2, 8), generator=torch.Generator().manual_seed(42)
         )
+    elif calibration_ids.dtype == torch.uint32:
+        calibration_ids = calibration_ids.long()
     batch_size = (block_config or intra_config or DistillConfig()).batch_size
     intra_batch_size = intra_config.batch_size if intra_config else batch_size
     distill_config = intra_config or block_config
@@ -714,6 +778,19 @@ def _load_calibration_tokens(path, *, count=None, length=None):
         ids = torch.load(path, map_location="cpu", weights_only=True)
         if isinstance(ids, dict):
             ids = ids["input_ids"]
+    elif path.suffix == ".bin":
+        metadata = json.loads(path.with_suffix(".json").read_text())
+        rows, context = metadata["rows"], metadata["context"]
+        dtype = np.dtype("<u4")
+        if (
+            metadata.get("dtype", "<u4") != "<u4"
+            or rows < 1
+            or context < 1
+            or path.stat().st_size != rows * context * dtype.itemsize
+        ):
+            raise ValueError(f"Packed token metadata does not match the binary file: {path}")
+        # Copy-on-write provides a writable tensor view without modifying the corpus.
+        ids = torch.from_numpy(np.memmap(path, dtype=dtype, mode="c", shape=(rows, context)))
     else:
         ids = load_file(path)["input_ids"]
     return ids[:count, :length]
@@ -730,7 +807,8 @@ def main():
     parser.add_argument("--decay-scale", type=float, default=8.0)
     parser.add_argument("--wkv-mode", choices=("fp32io16", "fp16"), default="fp32io16")
     parser.add_argument(
-        "--calibration-tokens", type=Path, help="Packed token IDs in a .pt or .safetensors file"
+        "--calibration-tokens", type=Path,
+        help="Packed token IDs in .pt, .safetensors, or <u4 .bin with JSON metadata",
     )
     parser.add_argument("--calibration-count", type=int)
     parser.add_argument("--math-calibration-sequences", type=int, default=128)
@@ -744,7 +822,10 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--decay-lr-scale", type=float, default=0.02)
     parser.add_argument("--val-fraction", type=float, default=0.1)
-    parser.add_argument("--min-gqa-recall", type=float, default=0.9)
+    parser.add_argument(
+        "--min-gqa-recall", type=float,
+        help="Layerwise recall threshold (default 0.9); opt-in for standalone Global KL",
+    )
     parser.add_argument("--global-kl-steps", type=int, default=0)
     parser.add_argument("--global-kl-lr", type=float, default=DEFAULT_GLOBAL_KL_LR)
     parser.add_argument("--global-kl-decay-lr-scale", type=float, default=0.075)
@@ -812,11 +893,10 @@ def main():
             if not count:
                 parser.error("Global KL requires a held-out validation split")
             ids, validation_ids = ids[:-count], ids[-count:]
-        training = torch.cat([
-            ids,
-            *(_load_calibration_tokens(path, length=ids.shape[1])
-              for path in args.global_kl_training_tokens),
-        ])
+        additional_training_ids = tuple(
+            _load_calibration_tokens(path, length=ids.shape[1])
+            for path in args.global_kl_training_tokens
+        )
         target = Qwen35RWKVForCausalLM.from_pretrained(args.global_kl_from, dtype=dtype)
         target.to(args.device)
         if world_size > 1:
@@ -825,11 +905,12 @@ def main():
             result = global_kl_polish(
                 source,
                 target,
-                training,
+                ids,
+                additional_training_ids=additional_training_ids,
                 validation_ids=validation_ids,
                 steps=args.global_kl_steps,
                 lr=args.global_kl_lr,
-                min_gqa_recall=args.min_gqa_recall,
+                min_gqa_recall=args.min_gqa_recall or 0.0,
                 **global_options,
             )
             if world_size == 1 or dist.get_rank() == 0:
@@ -873,7 +954,7 @@ def main():
             if args.block_steps is None else None
         ),
         resume=args.resume,
-        min_gqa_recall=args.min_gqa_recall,
+        min_gqa_recall=0.9 if args.min_gqa_recall is None else args.min_gqa_recall,
         global_kl_steps=args.global_kl_steps,
         global_kl_lr=args.global_kl_lr,
         global_kl_options=global_options,

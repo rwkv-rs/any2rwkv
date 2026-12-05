@@ -3,6 +3,7 @@ import math
 from datetime import timedelta
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -34,6 +35,7 @@ from any2rwkv.utils.eval import (
 )
 from examples.qwen3_5.convert import (
     _load_calibration_tokens,
+    _training_batches,
     convert_qwen35,
     global_kl_polish,
     load_source,
@@ -190,9 +192,33 @@ def test_load_packed_calibration_tokens(tmp_path):
     torch.testing.assert_close(_load_calibration_tokens(safe, count=2, length=3), ids[:2, :3])
 
 
-def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path):
+def test_load_binary_calibration_tokens(tmp_path):
+    path = tmp_path / "tokens.bin"
+    ids = torch.arange(20).reshape(4, 5)
+    ids[0, 0] = 2**32 - 1
+    ids.numpy().astype(np.dtype("<u4")).tofile(path)
+    metadata = path.with_suffix(".json")
+    metadata.write_text(json.dumps({"rows": 4, "context": 5, "dtype": "<u4"}))
+
+    mapped = _load_calibration_tokens(path)
+    assert mapped.dtype == torch.uint32
+    torch.testing.assert_close(mapped.long(), ids)
+    sliced = _load_calibration_tokens(path, count=2, length=3)
+    torch.testing.assert_close(sliced.long(), ids[:2, :3])
+
+    packs = (sliced, ids[2:, :3])
+    batches = [next(_training_batches(packs, 2, 42, rank=rank, world_size=2)) for rank in range(2)]
+    order = torch.randperm(4, generator=torch.Generator().manual_seed(42))
+    torch.testing.assert_close(torch.cat(batches), ids[order, :3])
+
+    metadata.write_text(json.dumps({"rows": 3, "context": 5}))
+    with pytest.raises(ValueError, match="metadata does not match"):
+        _load_calibration_tokens(path)
+
+
+def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path, monkeypatch):
     torch.manual_seed(12)
-    source = tiny_qwen("2b", layers=1)
+    source = tiny_qwen("2b")
     ids = torch.randint(3, 31, (4, 6))
     config = DistillConfig(epochs=1, batch_size=2)
     options = dict(
@@ -217,20 +243,46 @@ def test_epoch_conversion_restores_layer_checkpoint_and_runs_global_kl(tmp_path)
     )
     target.requires_grad_(False)
     shared_output_weights = target.lm_head.weight.detach().clone()
-    long_ids = ids.repeat(1, 44)
+    frozen_mlp = target.model.layers[1].mlp.gate_proj.weight.detach().clone()
+    long_ids = ids.repeat(1, 45)
     with torch.no_grad():
         teacher = source(input_ids=long_ids[-1:], use_cache=False).logits.log_softmax(-1)
         student = target(input_ids=long_ids[-1:], use_cache=False).logits.log_softmax(-1)
-        expected = (teacher.exp() * (teacher - student)).sum(-1).mean().item()
-    polish = global_kl_polish(
-        source, target, long_ids[:-1, :256], validation_ids=long_ids[-1:], steps=2, lr=1e-5
-    )
-    assert polish["validation_kl_before"] == pytest.approx(expected, abs=1e-6)
+        expected = (teacher.exp() * (teacher - student)).sum(-1)
+
+    def reject_synthetic_probe(*args, **kwargs):
+        pytest.fail("Global KL called the GQA recall probe with its threshold disabled")
+
+    gqa_gradients = []
+
+    def capture_gqa_gradient(module, inputs, output):
+        if torch.is_grad_enabled():
+            output.register_hook(gqa_gradients.append)
+
+    monkeypatch.setattr("examples.qwen3_5.convert._gqa_recall", reject_synthetic_probe)
+    with target.model.layers[1].tmix.r_proj.register_forward_hook(capture_gqa_gradient):
+        polish = global_kl_polish(
+            source, target, long_ids[:-1, :256], validation_ids=long_ids[-1:], steps=2, lr=1e-5,
+            min_gqa_recall=0.0,
+        )
+    assert polish["validation_kl_before"] == pytest.approx(expected.mean().item(), abs=1e-6)
+    bands = polish["validation_kl_before_by_position"]
+    assert [(band["start"], band["end"]) for band in bands] == [
+        (1, 67), (68, 135), (136, 202), (203, 270)
+    ]
+    for band in bands:
+        expected_kl = expected[:, band["start"] - 1:band["end"]].mean().item()
+        assert band["kl"] == pytest.approx(expected_kl, abs=1e-6)
     assert math.isfinite(polish["validation_kl_candidate"])
     assert polish["validation_kl_after"] <= polish["validation_kl_before"]
     assert len(polish["training_kl"]) == 2
     assert all(not parameter.requires_grad for parameter in target.parameters())
-    torch.testing.assert_close(target.lm_head.weight, shared_output_weights)
+    assert len(gqa_gradients) == 2
+    assert all(gradient.abs().max() > 0 for gradient in gqa_gradients)
+    torch.testing.assert_close(target.lm_head.weight, shared_output_weights, rtol=0, atol=0)
+    torch.testing.assert_close(
+        target.model.layers[1].mlp.gate_proj.weight, frozen_mlp, rtol=0, atol=0
+    )
 
 
 def _distributed_worker(rank, rendezvous):
