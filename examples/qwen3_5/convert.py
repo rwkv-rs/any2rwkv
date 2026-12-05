@@ -267,10 +267,22 @@ def global_kl_polish(
     ]
     params = [param for _, param in named]
     best = [param.detach().clone() for param in params]
+    # Keep the shortcut's step size in its original gauge. Condition small key and value
+    # projections in the optimizer so the recurrence and the shared v_first keep their scales.
+    master_scales = {f"{index}.r_k": mixer.r_scale.float() for index, mixer in mixers.items()}
+    for index, mixer in mixers.items():
+        for projection in ("k_proj", "v_proj"):
+            rms = getattr(mixer, projection).weight.detach().float().square().mean().sqrt().item()
+            if 0 < rms < 0.005:
+                master_scales[f"{index}.{projection}.weight"] = 0.02 / rms
+    scales = [master_scales.get(name) for name, _ in named]
     masters = [
         nn.Parameter(spectra[name] if name in spectra else param.detach().float().clone())
         for name, param in named
     ]
+    for master, scale in zip(masters, scales, strict=True):
+        if scale is not None:
+            master.mul_(scale)
     groups = distill_parameter_groups(
         ((name, master) for (name, _), master in zip(named, masters, strict=True)),
         lr,
@@ -377,8 +389,10 @@ def global_kl_polish(
                     gradients, masters, flat.split([p.numel() for p in masters]), strict=True
                 )
             ]
-        for master, grad in zip(masters, gradients, strict=True):
+        for master, grad, scale in zip(masters, gradients, scales, strict=True):
             master.grad = None if grad is None else grad.detach().float()
+            if master.grad is not None and scale is not None:
+                master.grad.div_(scale)
         grad_norm = nn.utils.clip_grad_norm_(masters, grad_clip, error_if_nonfinite=True)
         mean_kl = None
         if token_kl is not None:
@@ -487,8 +501,8 @@ def global_kl_polish(
                 )
             optimizer.step()
             scheduler.step()
-            for param, master in zip(params, masters, strict=True):
-                param.copy_(master)
+            for param, master, scale in zip(params, masters, scales, strict=True):
+                param.copy_(master if scale is None else master / scale)
             if step % validation_interval and step != steps:
                 continue
             candidate, candidate_bands, candidate_hidden = validation_losses()
