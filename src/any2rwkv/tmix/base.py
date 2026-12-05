@@ -22,6 +22,7 @@ class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
         config: DistillConfig | None,
         val_iter,
         lambdas,
+        accept=None,
     ):
         scaffold = state.module
         scaffold.set_lambdas(1.0, **lambdas)
@@ -41,6 +42,7 @@ class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
             steps=steps if config is None else None,
             config=config,
             val_pairs=None if val_iter is None else pairs(val_iter),
+            accept=accept,
         )
         state.reports.append(ErrorReport("intra_distill", asdict(summary) | controls))
         return state
@@ -268,7 +270,7 @@ def absorb_output_residual(
         target.o_proj.weight.copy_(weight)
 
 
-def distill_block(state, target_block, cache, *, forward=None, steps=0, config=None):
+def distill_block(state, target_block, cache, *, forward=None, steps=0, config=None, accept=None):
     if forward is not None and (steps or config is not None):
         hidden, first = (cache.load(), cache.load_v_first()) if cache is not None else (None, None)
         pairs, predict, *validation = forward(state.module, hidden, first)
@@ -279,6 +281,7 @@ def distill_block(state, target_block, cache, *, forward=None, steps=0, config=N
             steps=steps if config is None else None,
             config=config,
             val_pairs=validation[0] if validation else None,
+            accept=accept,
         )
         state.reports.append(ErrorReport("block_distill", asdict(summary)))
     return state

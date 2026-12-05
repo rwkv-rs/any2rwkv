@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -253,7 +254,10 @@ def global_kl_polish(
                 total += batch_kl(ids, training=False).double() * ids.numel()
         if world_size > 1:
             dist.all_reduce(total)
-        return (total / validation_ids.numel()).item()
+        score = (total / validation_ids.numel()).item()
+        if not math.isfinite(score):
+            raise FloatingPointError("non-finite global KL validation loss")
+        return score
 
     def save_best():
         if checkpoint is None or rank != 0:
@@ -291,7 +295,10 @@ def global_kl_polish(
             ids = next(batches)[rank * batch_size : (rank + 1) * batch_size]
             optimizer.zero_grad(set_to_none=True)
             with torch.enable_grad():
-                training_kl.append(batch_kl(ids, training=True).item())
+                loss = batch_kl(ids, training=True).item()
+            if not math.isfinite(loss):
+                raise FloatingPointError("non-finite global KL training loss")
+            training_kl.append(loss)
             optimizer.step()
             scheduler.step()
             for param, master in zip(params, masters, strict=True):
@@ -530,8 +537,14 @@ def convert_qwen35(
         source_layer.to(device)
         gdn = source.config.layer_types[index] == "linear_attention"
         mixer = source_layer.linear_attn if gdn else source_layer.self_attn
-        surgeon_type = GDN2RWKVSurgeon if gdn else GQA2RWKVSurgeon
-        surgeon = surgeon_type(target_config=config.get_rwkv_config(index))
+        mixer_config = config.get_rwkv_config(index)
+        surgeon = (
+            GDN2RWKVSurgeon(target_config=mixer_config)
+            if gdn
+            else GQA2RWKVSurgeon(
+                target_config=mixer_config, min_recall=min_gqa_recall if mode == "full" else None
+            )
+        )
         normalized = source_layer.input_layernorm(teacher_hidden)
         next_teacher = torch.cat(
             [

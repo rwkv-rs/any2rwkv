@@ -412,7 +412,7 @@ def _fit_gqa(source, target, hidden, scaffold):
     }
 
 
-def _absorb_gqa_readout(target, hidden, teacher_features, v_first, batch_size):
+def _absorb_gqa_readout(target, hidden, teacher_features, v_first, batch_size, min_recall):
     split = calibration_fit_split(hidden, max(target.g2.shape))
     if split is None:
         return {}
@@ -512,21 +512,29 @@ def _absorb_gqa_readout(target, hidden, teacher_features, v_first, batch_size):
 
     if best < baseline and target.hidden_size >= target.head_size:
         use_flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
-        candidate = evaluate_gqa_recall(target, (1024,), use_flash=use_flash)
+        distances = (1024,) if min_recall is None else (128, 256, 512, 1024)
+        candidate = evaluate_gqa_recall(target, distances, use_flash=use_flash)
         fitted = [parameter.clone() for parameter in parameters]
         for parameter, original in zip(parameters, originals, strict=True):
             parameter.copy_(original)
-        before = evaluate_gqa_recall(target, (1024,), use_flash=use_flash)
-        name = "recall_1024_hit_at_1"
-        if candidate[name] >= before[name]:
+        before = evaluate_gqa_recall(target, distances, use_flash=use_flash)
+
+        def preserves_recall(metrics):
+            return all(
+                metrics[name] >= max(value, min_recall or 0)
+                for name, value in before.items()
+                if name.startswith("recall_")
+            )
+
+        if preserves_recall(candidate):
             for parameter, value in zip(parameters, fitted, strict=True):
                 parameter.copy_(value)
         else:
             # Retain improvements from the normalization and shortcut when the gate lowers recall.
             for parameter, value in zip(parameters[:3], fitted[:3], strict=True):
                 parameter.copy_(value)
-            candidate = evaluate_gqa_recall(target, (1024,), use_flash=use_flash)
-            if candidate[name] < before[name]:
+            candidate = evaluate_gqa_recall(target, distances, use_flash=use_flash)
+            if not preserves_recall(candidate):
                 for parameter, original in zip(parameters[:3], originals[:3], strict=True):
                     parameter.copy_(original)
             best = error()
@@ -626,10 +634,22 @@ def require_gqa_acceptance(recall_metrics, min_recall=0.9):
 
 
 class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
-    def __init__(self, *, decay_scale=math.exp(-0.5), target_config=None, layer_idx=None):
+    def __init__(
+        self, *, decay_scale=math.exp(-0.5), target_config=None, layer_idx=None, min_recall=None
+    ):
         self.decay_scale = decay_scale
         self.target_config = target_config
         self.layer_idx = layer_idx
+        self.min_recall = min_recall
+
+    def _accept_recall(self, target):
+        use_flash = target.w0.is_cuda and target.w0.dtype == torch.bfloat16
+        metrics = evaluate_gqa_recall(target, use_flash=use_flash)
+        try:
+            require_gqa_acceptance(metrics, self.min_recall)
+        except ValueError:
+            return False
+        return True
 
     def step0_load_architecture(self, source):
         heads, kv_heads, width = _geometry(source)
@@ -685,6 +705,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             config=config,
             val_iter=val_iter,
             lambdas=lambdas,
+            accept=self._accept_recall if self.min_recall is not None else None,
         )
 
     @torch.no_grad()
@@ -696,7 +717,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
                 return _exact_features(source, hidden, state.module.rotary)
 
             metrics = _absorb_gqa_readout(
-                target, calibration, teacher_features, v_first, batch_size
+                target, calibration, teacher_features, v_first, batch_size, self.min_recall
             )
             if metrics:
                 state.reports.append(ErrorReport("absorb_readout", metrics))
@@ -708,6 +729,12 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
                 batch_size=batch_size,
             )
         return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
+
+    def step4_blockwise_distill(self, state, source_block, target_block=None, cache=None, **kwargs):
+        accept = self._accept_recall if self.min_recall is not None else None
+        return super().step4_blockwise_distill(
+            state, source_block, target_block, cache, accept=accept, **kwargs
+        )
 
     @torch.no_grad()
     def step5_collect_metrics(self, source, candidate, calibration=None, **kwargs):
