@@ -392,7 +392,7 @@ def absorb_output_residual(
         widths = (full_width,) if active_width is None else (active_width, full_width)
         for width in widths:
             # The restricted solve can retain the narrow model's fitted projection.
-            for ridge in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0):
+            for ridge in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1):
                 correction = solve_normal_equations(
                     gram_tr[:width, :width], cross_tr[:width], ridge_factor=ridge
                 )

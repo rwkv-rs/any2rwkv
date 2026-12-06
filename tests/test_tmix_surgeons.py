@@ -506,7 +506,7 @@ def test_widened_gqa_dynamic_controls_and_readout(gate_rank, monkeypatch):
     monkeypatch.setattr("any2rwkv.tmix.base.solve_normal_equations", unstable_solve)
     rejected = surgeon.step3_absorb_error(state, source, hidden)
     assert not rejected.reports[-1].metrics["projected_output_adopted"]
-    assert tried_ridges == [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]
+    assert tried_ridges == [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1]
     torch.testing.assert_close(target.o_proj.weight, original, atol=0, rtol=0)
 
     rejecting = GQA2RWKVSurgeon(target_config=config, min_recall=0.9)
