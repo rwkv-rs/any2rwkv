@@ -18,7 +18,12 @@ from transformers.models.rwkv.configuration_rwkv import RwkvConfig
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention, RwkvCache
 from transformers.utils.deprecation import deprecate_kwarg
 
-from any2rwkv.tmix.base import initialize_controls, rwkv_forward, rwkv_reference
+from any2rwkv.tmix.base import (
+    GaugeRwkvAttention,
+    initialize_controls,
+    rwkv_forward,
+    rwkv_reference,
+)
 
 from .presets import detect_variant
 
@@ -130,7 +135,7 @@ class Qwen35RWKVCache(RwkvCache):
 class Qwen35RWKVDecoderLayer(nn.Module):
     def __init__(self, config, rwkv_config, layer_idx):
         super().__init__()
-        self.tmix = RwkvAttention(rwkv_config, layer_idx)
+        self.tmix = GaugeRwkvAttention(rwkv_config, layer_idx)
         if isinstance(config, Qwen3_5MoeTextConfig):
             self.mlp = Qwen3_5MoeSparseMoeBlock(config)
             norm = Qwen3_5MoeRMSNorm
@@ -175,6 +180,7 @@ class _Qwen35RWKVPreTrainedModel(PreTrainedModel):
     config_class = Qwen35RWKVConfig
     base_model_prefix = "model"
     _no_split_modules = ["Qwen35RWKVDecoderLayer"]
+    _keys_to_ignore_on_load_missing = [r"\.tmix\.r_scale$"]
 
     @torch.no_grad()
     def _init_weights(self, module):

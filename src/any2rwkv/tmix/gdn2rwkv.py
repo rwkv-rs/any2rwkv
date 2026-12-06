@@ -8,7 +8,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
-from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
 from ..utils.math_ops import (
     calibration_fit_split,
@@ -20,12 +19,14 @@ from ..utils.math_ops import (
 from ..utils.metrics import ErrorReport, nmse
 from ..utils.protocols import ArchitectureSpec, DistillConfig, SurgeryState
 from .base import (
+    GaugeRwkvAttention,
     TmixSurgeon,
     absorb_output_residual,
     dplr_forward,
     dplr_scan,
     initialize_controls,
     prepare_wkv,
+    rebalance_rwkv_gauge,
     rwkv_forward,
 )
 
@@ -183,7 +184,7 @@ class GDNScaffoldTimeMix(nn.Module):
         )
         decay = source_decay.lerp(decay.unflatten(-1, shape), self.lambda_w)
         read = (_unit(raw_q) / math.sqrt(target.head_size)).lerp(
-            r, self.lambda_front * self.lambda_rho
+            r / target.r_scale, self.lambda_front * self.lambda_rho
         )
         direction = (-source_key).lerp(left, self.lambda_front)
         # A shared direction keeps the rank-one update negative semidefinite throughout.
@@ -205,7 +206,7 @@ class GDNScaffoldTimeMix(nn.Module):
             else target.config.decay_scale,
         )
         norm = target.g_norm(raw.flatten(-2).reshape(-1, target.tmix_hidden_size).to(target.w0))
-        shortcut = (read * write_key * target.r_k).sum(-1, keepdim=True) * value
+        shortcut = (read * write_key * (target.r_k * target.r_scale)).sum(-1, keepdim=True) * value
         norm = _rms(self.source, raw).lerp(
             norm.reshape_as(raw).float() + shortcut, self.lambda_norm
         )
@@ -396,7 +397,7 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
             raise ValueError("GDN value heads must be an integer multiple of key heads")
         cfg = self.target_config or self.config_for(source, decay_scale=self.decay_scale)
         idx = source.layer_idx if self.layer_idx is None else self.layer_idx
-        target = RwkvAttention(cfg, idx).to(next(source.parameters()))
+        target = GaugeRwkvAttention(cfg, idx).to(next(source.parameters()))
         return ArchitectureSpec(type(source), target, getattr(source, "config", None), cfg)
 
     @torch.no_grad()
@@ -405,6 +406,7 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
         assigned = initialize_controls(target)
         hidden = default_calibration(source, calibration, target.hidden_size)
         metrics = _fit_gdn(source, target, hidden)
+        rebalance_rwkv_gauge(target)
         assigned.update(f"{name}_proj.weight" for name in "rkvo")
         return SurgeryState(
             GDNScaffoldTimeMix(source, target),

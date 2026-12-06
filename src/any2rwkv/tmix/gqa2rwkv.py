@@ -12,7 +12,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     apply_rotary_pos_emb,
 )
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
-from transformers.models.rwkv.modeling_rwkv import RwkvAttention, load_flash_rwkv2
+from transformers.models.rwkv.modeling_rwkv import load_flash_rwkv2
 
 from ..utils.math_ops import (
     calibration_fit_split,
@@ -25,6 +25,7 @@ from ..utils.math_ops import (
 from ..utils.metrics import ErrorReport, nmse
 from ..utils.protocols import ArchitectureSpec, DistillConfig, SurgeryState
 from .base import (
+    GaugeRwkvAttention,
     TmixSurgeon,
     absorb_output_residual,
     dplr_forward,
@@ -412,7 +413,7 @@ def _fit_gqa(source, target, hidden, scaffold):
     }
 
 
-def _absorb_gqa_readout(target, hidden, teacher_features, v_first, batch_size):
+def _absorb_gqa_readout(target, hidden, teacher_features, v_first, batch_size, min_recall):
     split = calibration_fit_split(hidden, max(target.g2.shape))
     if split is None:
         return {}
@@ -512,21 +513,29 @@ def _absorb_gqa_readout(target, hidden, teacher_features, v_first, batch_size):
 
     if best < baseline and target.hidden_size >= target.head_size:
         use_flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
-        candidate = evaluate_gqa_recall(target, (1024,), use_flash=use_flash)
+        distances = (1024,) if min_recall is None else (128, 256, 512, 1024)
+        candidate = evaluate_gqa_recall(target, distances, use_flash=use_flash)
         fitted = [parameter.clone() for parameter in parameters]
         for parameter, original in zip(parameters, originals, strict=True):
             parameter.copy_(original)
-        before = evaluate_gqa_recall(target, (1024,), use_flash=use_flash)
-        name = "recall_1024_hit_at_1"
-        if candidate[name] >= before[name]:
+        before = evaluate_gqa_recall(target, distances, use_flash=use_flash)
+
+        def preserves_recall(metrics):
+            return all(
+                metrics[name] >= max(value, min_recall or 0)
+                for name, value in before.items()
+                if name.startswith("recall_")
+            )
+
+        if preserves_recall(candidate):
             for parameter, value in zip(parameters, fitted, strict=True):
                 parameter.copy_(value)
         else:
             # Retain improvements from the normalization and shortcut when the gate lowers recall.
             for parameter, value in zip(parameters[:3], fitted[:3], strict=True):
                 parameter.copy_(value)
-            candidate = evaluate_gqa_recall(target, (1024,), use_flash=use_flash)
-            if candidate[name] < before[name]:
+            candidate = evaluate_gqa_recall(target, distances, use_flash=use_flash)
+            if not preserves_recall(candidate):
                 for parameter, original in zip(parameters[:3], originals[:3], strict=True):
                     parameter.copy_(original)
             best = error()
@@ -544,6 +553,9 @@ def evaluate_gqa_recall(
     metrics = {}
     read_weights = attn.r_proj.weight.float().reshape(heads, width, -1)
     key_weights = attn.k_proj.weight.float().reshape_as(read_weights)
+    r_k = attn.r_k.float()
+    if isinstance(attn, GaugeRwkvAttention):
+        r_k = r_k * attn.r_scale
     # Round-trip the requested codes through the fitted projection subspaces.
     q_space = read_weights @ torch.linalg.pinv(read_weights, rtol=1e-4)
     k_space = key_weights @ torch.linalg.pinv(key_weights, rtol=1e-4)
@@ -594,7 +606,7 @@ def evaluate_gqa_recall(
             decay = -attn.config.decay_scale * logits.sigmoid().reshape_as(k)
             raw = dplr_scan(q, k, v, left, right, decay)[0]
         norm = attn.g_norm(raw[:, -1].flatten(-2).to(attn.w0)).reshape(1, heads, width).float()
-        shortcut = (q[:, -1] * k[:, -1] * attn.r_k.float()).sum(-1, keepdim=True) * v[:, -1]
+        shortcut = (q[:, -1] * k[:, -1] * r_k).sum(-1, keepdim=True) * v[:, -1]
         recalled = (norm + shortcut) * gate[:, -1].reshape_as(norm)
         hit = recalled[..., 0] > recalled[..., 1:].amax(-1)
         metrics[f"recall_{distance}_hit_at_1"] = hit.float().mean().item()
@@ -626,10 +638,22 @@ def require_gqa_acceptance(recall_metrics, min_recall=0.9):
 
 
 class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
-    def __init__(self, *, decay_scale=math.exp(-0.5), target_config=None, layer_idx=None):
+    def __init__(
+        self, *, decay_scale=math.exp(-0.5), target_config=None, layer_idx=None, min_recall=None
+    ):
         self.decay_scale = decay_scale
         self.target_config = target_config
         self.layer_idx = layer_idx
+        self.min_recall = min_recall
+
+    def _accept_recall(self, target):
+        use_flash = target.w0.is_cuda and target.w0.dtype == torch.bfloat16
+        metrics = evaluate_gqa_recall(target, use_flash=use_flash)
+        try:
+            require_gqa_acceptance(metrics, self.min_recall)
+        except ValueError:
+            return False
+        return True
 
     def step0_load_architecture(self, source):
         heads, kv_heads, width = _geometry(source)
@@ -650,7 +674,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         if cfg.tmix_hidden_size != heads * width or cfg.head_size not in (128, width):
             raise ValueError("RWKV must preserve GQA TimeMix width with 128-wide or source heads")
         idx = source.layer_idx if self.layer_idx is None else self.layer_idx
-        target = RwkvAttention(cfg, idx).to(source.q_proj.weight)
+        target = GaugeRwkvAttention(cfg, idx).to(source.q_proj.weight)
         return ArchitectureSpec(type(source), target, source.config, cfg)
 
     @torch.no_grad()
@@ -685,6 +709,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             config=config,
             val_iter=val_iter,
             lambdas=lambdas,
+            accept=self._accept_recall if self.min_recall is not None else None,
         )
 
     @torch.no_grad()
@@ -696,7 +721,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
                 return _exact_features(source, hidden, state.module.rotary)
 
             metrics = _absorb_gqa_readout(
-                target, calibration, teacher_features, v_first, batch_size
+                target, calibration, teacher_features, v_first, batch_size, self.min_recall
             )
             if metrics:
                 state.reports.append(ErrorReport("absorb_readout", metrics))
@@ -708,6 +733,12 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
                 batch_size=batch_size,
             )
         return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
+
+    def step4_blockwise_distill(self, state, source_block, target_block=None, cache=None, **kwargs):
+        accept = self._accept_recall if self.min_recall is not None else None
+        return super().step4_blockwise_distill(
+            state, source_block, target_block, cache, accept=accept, **kwargs
+        )
 
     @torch.no_grad()
     def step5_collect_metrics(self, source, candidate, calibration=None, **kwargs):

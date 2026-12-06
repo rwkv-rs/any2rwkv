@@ -192,11 +192,24 @@ class DistillSummary:
     steps: int
 
 
-def distill_parameter_groups(named_parameters, lr, decay_lr_scale):
+def distill_parameter_groups(named_parameters, lr, decay_lr_scale, *, full_rate_decay=()):
     groups = ({"params": [], "lr": lr}, {"params": [], "lr": lr * decay_lr_scale})
     for name, parameter in named_parameters:
-        groups[name.rsplit(".", 1)[-1] in {"w0", "w1", "w2"}]["params"].append(parameter)
+        slow_decay = name.rsplit(".", 1)[-1] in {"w0", "w1", "w2"} and name not in full_rate_decay
+        groups[slow_decay]["params"].append(parameter)
     return [group for group in groups if group["params"]]
+
+
+def distill_lr_schedule(optimizer, total, warmup_ratio):
+    warmup = min(total - 1, math.ceil(warmup_ratio * total))
+
+    def lr_factor(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = (step - warmup) / max(total - warmup, 1)
+        return (1 + math.cos(math.pi * progress)) / 2
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
 
 
 def _slice_pair(inputs, teacher, part):
@@ -225,6 +238,7 @@ def fit_outputs(
     lr=None,
     config: DistillConfig | None = None,
     val_pairs=None,
+    accept=None,
 ) -> DistillSummary:
     """Fit fixed teacher outputs and restore the best held-out NMSE parameters."""
     legacy = config is None and steps is not None
@@ -274,15 +288,7 @@ def fit_outputs(
     )
     optimizer = torch.optim.AdamW(groups, fused=False)
     total = steps if steps is not None else config.epochs * len(pairs)
-    warmup = min(total - 1, math.ceil(config.warmup_ratio * total))
-
-    def lr_factor(step):
-        if step < warmup:
-            return (step + 1) / warmup
-        progress = (step - warmup) / max(total - warmup, 1)
-        return (1 + math.cos(math.pi * progress)) / 2
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
+    scheduler = distill_lr_schedule(optimizer, total, config.warmup_ratio)
 
     def errors(inputs, teacher):
         prediction = forward(inputs).float()
@@ -302,9 +308,12 @@ def fit_outputs(
         return score
 
     best_epoch = stale = completed = 0
-    best = [parameter.detach().clone() for parameter in parameters] if validation else []
-    best_val = evaluate(validation) if validation else None
-    significant_val = best_val
+    held_out = bool(validation)
+    track_best = held_out or accept is not None
+    scoring = validation or pairs
+    best = [parameter.detach().clone() for parameter in parameters] if track_best else []
+    best_score = evaluate(scoring) if track_best else None
+    significant_score = best_score
     try:
         with torch.enable_grad():
             for step in range(total):
@@ -325,14 +334,29 @@ def fit_outputs(
                             parameter.copy_(master)
                 scheduler.step()
                 completed += 1
-                if validation and (completed % len(pairs) == 0 or completed == total):
+                if track_best and (completed % len(pairs) == 0 or completed == total):
                     epoch = math.ceil(completed / len(pairs))
-                    score = evaluate(validation)
-                    if score < best_val:
-                        best_val, best_epoch = score, epoch
-                        best = [parameter.detach().clone() for parameter in parameters]
-                    if score < significant_val - config.min_delta:
-                        significant_val, stale = score, 0
+                    score = evaluate(scoring)
+                    if score < best_score:
+                        with torch.no_grad():
+                            candidate = [parameter.detach().clone() for parameter in parameters]
+                            if accept is None or accept(module):
+                                best_score, best_epoch, best = score, epoch, candidate
+                            else:
+                                # Shorten a candidate update that crosses the acceptance boundary.
+                                for fraction in (0.5, 0.25, 0.125):
+                                    for parameter, base, proposed in zip(
+                                        parameters, best, candidate, strict=True
+                                    ):
+                                        parameter.copy_(base.lerp(proposed, fraction))
+                                    if accept(module) and (trial := evaluate(scoring)) < best_score:
+                                        best_score, best_epoch = trial, epoch
+                                        best = [p.detach().clone() for p in parameters]
+                                        break
+                                for parameter, proposed in zip(parameters, candidate, strict=True):
+                                    parameter.copy_(proposed)
+                    if best_score < significant_score - config.min_delta:
+                        significant_score, stale = best_score, 0
                     else:
                         stale += 1
                     if config.patience is not None and stale > 0 and stale >= config.patience:
@@ -341,4 +365,4 @@ def fit_outputs(
         with torch.no_grad():
             for parameter, snapshot in zip(parameters, best):
                 parameter.copy_(snapshot)
-    return DistillSummary(evaluate(pairs), best_val, best_epoch, completed)
+    return DistillSummary(evaluate(pairs), best_score if held_out else None, best_epoch, completed)

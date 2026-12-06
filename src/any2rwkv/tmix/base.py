@@ -11,6 +11,76 @@ from ..utils.metrics import ErrorReport
 from ..utils.protocols import BlockSurgeon, DistillConfig, TIntermediate, TSource, fit_outputs
 
 
+class GaugeRwkvAttention(RwkvAttention):
+    """RWKV-7 TimeMix with a persistent per-head receptance scale."""
+
+    def __init__(self, config, layer_idx):
+        super().__init__(config, layer_idx)
+        self.register_buffer("r_scale", torch.ones(self.num_heads, 1))
+
+    def _training_forward(
+        self, hidden_states, v_first, attention_shift, wkv_state,
+        use_unfused_projections, cu_seqlens,
+    ):
+        backend = load_flash_rwkv2()
+        dtype = hidden_states.dtype
+        shifts = backend.pretrain_tmix_tokenshift_bf16(
+            hidden_states.contiguous().squeeze(0) if cu_seqlens is not None
+            else hidden_states.contiguous(),
+            *(getattr(self, f"x_{name}").flatten().to(dtype) for name in "rwkvag"),
+            initial_shift=attention_shift.contiguous() if attention_shift is not None else None,
+            cu_seqlens=cu_seqlens,
+            return_final_state=attention_shift is not None,
+        )
+        if cu_seqlens is not None:
+            shifts = tuple(shift.unsqueeze(0) for shift in shifts)
+        r, decay, k, v, left, right, gate, first = self._prepare_wkv(*shifts[:6], v_first)
+        decay_bias = None
+        if self.tmix_hidden_size == self.hidden_size:
+            decay = (decay.float() + self.w0.float()).to(dtype)
+        else:
+            decay_bias = self.w0.flatten()
+        inputs = (r, decay, k, v, left, right)
+        if cu_seqlens is not None:
+            inputs = tuple(t.view(-1, self.num_heads, self.head_size) for t in inputs)
+        raw = backend.pretrain_tmix_wkv7_recurrent_bf16(
+            *inputs, head_size=self.head_size, initial_state=wkv_state, cu_seqlens=cu_seqlens,
+            return_final_state=wkv_state is not None, decay_bias=decay_bias,
+            decay_scale=self.config.decay_scale,
+        )
+        next_state = None
+        if wkv_state is not None:
+            raw, next_state = raw
+        raw = _unscale_raw(self, raw).reshape_as(r)
+        output = backend.pretrain_tmix_readout_bf16(
+            raw.contiguous(), r, k, v, self.r_k.to(dtype), self.g_norm.weight.to(dtype),
+            self.g_norm.bias.to(dtype), gate, head_size=self.head_size,
+        )
+        next_shift = shifts[6] if attention_shift is not None else None
+        return self.o_proj(output.to(self.w0.dtype)).to(dtype), first, next_shift, next_state
+
+
+@torch.no_grad()
+def rebalance_rwkv_gauge(attn: GaugeRwkvAttention, target_rms=0.02):
+    """Condition each receptance head while preserving GroupNorm and the RKV shortcut."""
+    weights = attn.r_proj.weight.unflatten(0, (attn.num_heads, attn.head_size))
+    rms = weights.float().square().mean((1, 2)).sqrt().unsqueeze(-1)
+    scale = torch.where(rms > 0, target_rms / rms, 1.0)
+    if weights.dtype in (torch.bfloat16, torch.float16):
+        # Powers of two preserve the input weights and the fused kernel's rounding.
+        scale = scale.log2().round().exp2()
+    weights.mul_(scale.unsqueeze(-1))
+    attn.r_k.div_(scale)
+    attn.r_scale.mul_(scale)
+
+
+def _unscale_raw(attn, raw):
+    # GN(c*x, eps*c**2) == GN(x, eps). Undo c before the fixed-epsilon kernel.
+    if not isinstance(attn, GaugeRwkvAttention):
+        return raw
+    return (raw.reshape(-1, attn.num_heads, attn.head_size) / attn.r_scale).reshape_as(raw)
+
+
 class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
     def _distill_scaffold(
         self,
@@ -22,6 +92,7 @@ class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
         config: DistillConfig | None,
         val_iter,
         lambdas,
+        accept=None,
     ):
         scaffold = state.module
         scaffold.set_lambdas(1.0, **lambdas)
@@ -41,6 +112,7 @@ class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
             steps=steps if config is None else None,
             config=config,
             val_pairs=None if val_iter is None else pairs(val_iter),
+            accept=accept,
         )
         state.reports.append(ErrorReport("intra_distill", asdict(summary) | controls))
         return state
@@ -100,6 +172,7 @@ def prepare_wkv(attn, hidden, first, shift=None):
 
 def readout(attn, raw, r, k, v, gate):
     shape = (attn.num_heads, attn.head_size)
+    raw = _unscale_raw(attn, raw)
     normalized = attn.g_norm(raw.reshape(-1, attn.tmix_hidden_size).to(attn.g_norm.weight))
     shortcut = (r.float() * k.float()).unflatten(-1, shape) * attn.r_k.float()
     shortcut = shortcut.sum(-1, keepdim=True) * v.float().unflatten(-1, shape)
@@ -190,10 +263,14 @@ def initialize_controls(target: RwkvAttention):
     """Set a neutral recurrence and a constant unit gate before assigning projections."""
     assigned = set()
     with torch.no_grad():
+        if isinstance(target, GaugeRwkvAttention):
+            torch.nn.init.ones_(target.r_scale)
+            assigned.add("r_scale")
         for name, parameter in target.named_parameters():
             if name in {"r_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight"}:
                 continue
-            parameter.fill_(
+            torch.nn.init.constant_(
+                parameter,
                 {
                     "w0": -12,
                     "a0": -12,
@@ -203,7 +280,8 @@ def initialize_controls(target: RwkvAttention):
                 }.get(name, 0)
             )
             assigned.add(name)
-        target.g2[0].fill_(2)
+        if not getattr(target.g2, "_is_hf_initialized", False):
+            target.g2[0].fill_(2)
     return assigned
 
 
@@ -236,7 +314,7 @@ def absorb_output_residual(
 
         def channel_batches():
             for raw, _, _, desired in batches():
-                flat = raw.float().reshape(-1, target.tmix_hidden_size)
+                flat = _unscale_raw(target, raw.float()).reshape(-1, target.tmix_hidden_size)
                 group = F.group_norm(flat, target.num_heads, eps=target.g_norm.eps)
                 yield group, desired, None
 
@@ -268,7 +346,7 @@ def absorb_output_residual(
         target.o_proj.weight.copy_(weight)
 
 
-def distill_block(state, target_block, cache, *, forward=None, steps=0, config=None):
+def distill_block(state, target_block, cache, *, forward=None, steps=0, config=None, accept=None):
     if forward is not None and (steps or config is not None):
         hidden, first = (cache.load(), cache.load_v_first()) if cache is not None else (None, None)
         pairs, predict, *validation = forward(state.module, hidden, first)
@@ -279,6 +357,7 @@ def distill_block(state, target_block, cache, *, forward=None, steps=0, config=N
             steps=steps if config is None else None,
             config=config,
             val_pairs=validation[0] if validation else None,
+            accept=accept,
         )
         state.reports.append(ErrorReport("block_distill", asdict(summary)))
     return state

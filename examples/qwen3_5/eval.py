@@ -1,20 +1,56 @@
 """Compare Qwen3.5 and a converted Qwen3.5-RWKV checkpoint."""
 
 import argparse
+import json
+import os
+from collections import defaultdict
+from datetime import timedelta
+from functools import partial
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 from transformers import AutoTokenizer
 
 from any2rwkv.utils.eval import (
     DEFAULT_UNCHEATABLE_PATH,
+    STANDARD_BENCHMARKS,
     compare_eval_reports,
     run_lm_eval,
     run_uncheatable_eval,
 )
 
 from .convert import load_source
-from .modeling import Qwen35RWKVForCausalLM
+from .modeling import Qwen35RWKVCache, Qwen35RWKVForCausalLM
+
+
+@torch.no_grad()
+def _flash_prefill(model, context, attention_mask):
+    """Prefill unpadded prompts with FlashRWKV2 and batch their cached decode."""
+    batch, width = context.shape
+    offsets = (width - attention_mask.sum(dim=1)).tolist()
+    if not any(offsets):
+        return None
+    buckets = defaultdict(list)
+    for index, start in enumerate(offsets):
+        if start < width - 1:
+            buckets[start].append(index)
+    cache = Qwen35RWKVCache(model.config)
+    template = model.get_input_embeddings().weight.new_empty(batch, 1, model.config.hidden_size)
+    for start, rows in buckets.items():
+        index = torch.tensor(rows, device=context.device)
+        tokens = context.index_select(0, index)[:, start:-1].contiguous()
+        prefix = model.model(input_ids=tokens, use_cache=True).cache
+        for layer in range(model.config.num_hidden_layers):
+            shift, state, _ = cache.layer_states(layer, template, training=False)
+            prefix_shift, prefix_state, _ = prefix.layer_states(
+                layer, template[: len(rows)], training=False
+            )
+            shift.index_copy_(0, index, prefix_shift)
+            state.index_copy_(0, index, prefix_state)
+            cache.mark_layer_updated(layer)
+    cache.advance(width - 1, batch, context.device)
+    return cache
 
 
 def _measure_model(
@@ -28,17 +64,48 @@ def _measure_model(
     batch_size=1,
     context_length=2048,
     stride=None,
+    benchmarks=(),
+    samples_per_suite=500,
+    sample_seed=42,
+    confirm_run_code=False,
 ):
     report = {}
-    if tasks:
-        report["lm_eval"] = run_lm_eval(
+    if tasks or benchmarks:
+        prefill = (
+            partial(_flash_prefill, model)
+            if isinstance(model, Qwen35RWKVForCausalLM) and model.device.type == "cuda"
+            else None
+        )
+        benchmark_options = {}
+        if benchmarks:
+            benchmark_options.update(
+                benchmarks=benchmarks, samples_per_suite=samples_per_suite, sample_seed=sample_seed
+            )
+        if confirm_run_code:
+            benchmark_options["confirm_run_unsafe_code"] = True
+        results = run_lm_eval(
             model,
             tokenizer,
             tasks,
             batch_size=batch_size,
             num_fewshot=num_fewshot,
             limit=limit,
-        )["results"]
+            max_length=context_length if benchmarks else None,
+            prefill=prefill,
+            **benchmark_options,
+        )
+        if results is None:
+            return None
+        report["lm_eval"] = results["results"]
+        if benchmarks:
+            report["benchmarks"] = results["benchmarks"]
+            report["evaluation"] = {
+                "sample_seed": sample_seed,
+                "samples_per_suite": samples_per_suite,
+                "context_length": context_length,
+                "num_fewshot_override": num_fewshot,
+                "workers": results.get("workers", []),
+            }
     if dataset_paths is not None:
         report["uncheatable_eval"] = run_uncheatable_eval(
             model,
@@ -65,6 +132,10 @@ def evaluate_qwen35(
     batch_size=1,
     context_length=2048,
     stride=None,
+    benchmarks=(),
+    samples_per_suite=500,
+    sample_seed=42,
+    confirm_run_code=False,
 ):
     options = dict(
         tasks=tasks,
@@ -74,10 +145,14 @@ def evaluate_qwen35(
         batch_size=batch_size,
         context_length=context_length,
         stride=stride,
+        benchmarks=benchmarks,
+        samples_per_suite=samples_per_suite,
+        sample_seed=sample_seed,
+        confirm_run_code=confirm_run_code,
     )
     before = _measure_model(source, source_tokenizer, **options)
     after = _measure_model(converted, converted_tokenizer or source_tokenizer, **options)
-    return compare_eval_reports(before, after, output_dir)
+    return compare_eval_reports(before, after, output_dir) if before is not None else None
 
 
 def main():
@@ -86,6 +161,15 @@ def main():
     parser.add_argument("converted", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--tasks", nargs="+", default=[])
+    parser.add_argument(
+        "--benchmarks", nargs="*", choices=STANDARD_BENCHMARKS,
+        help="Run the standard suites. MATH-500 uses the lm-eval math extra.",
+    )
+    parser.add_argument("--samples-per-suite", type=int, default=500)
+    parser.add_argument("--sample-seed", type=int, default=42)
+    parser.add_argument("--confirm-run-code", action="store_true")
+    parser.add_argument("--source-only", action="store_true")
+    parser.add_argument("--source-report", type=Path)
     parser.add_argument("--uncheatable", nargs="*", type=Path)
     parser.add_argument("--num-fewshot", type=int)
     parser.add_argument("--limit", type=int)
@@ -96,8 +180,22 @@ def main():
     args = parser.parse_args()
 
     paths = [DEFAULT_UNCHEATABLE_PATH] if args.uncheatable == [] else args.uncheatable
-    if not args.tasks and paths is None:
-        parser.error("Provide --tasks, --uncheatable, or both")
+    benchmarks = tuple(STANDARD_BENCHMARKS) if args.benchmarks == [] else args.benchmarks
+    if not args.tasks and not benchmarks and paths is None:
+        parser.error("Provide --benchmarks, --tasks, or --uncheatable")
+    if benchmarks and (args.tasks or args.limit is not None):
+        parser.error("--benchmarks uses --samples-per-suite instead of --tasks or --limit")
+    if benchmarks and {"HumanEval", "MBPP"}.intersection(benchmarks) and not args.confirm_run_code:
+        parser.error("HumanEval and MBPP require --confirm-run-code and HF_ALLOW_CODE_EVAL=1")
+    if args.source_only and args.source_report:
+        parser.error("--source-only and --source-report are mutually exclusive")
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size > 1:
+        if not args.device.startswith("cuda") or paths is not None:
+            parser.error("Distributed evaluation requires CUDA and lm-eval tasks")
+        args.device = f"cuda:{int(os.environ['LOCAL_RANK'])}"
+        torch.cuda.set_device(args.device)
+        dist.init_process_group("gloo", timeout=timedelta(hours=2))
 
     options = dict(
         tasks=args.tasks,
@@ -107,16 +205,38 @@ def main():
         batch_size=args.batch_size,
         context_length=args.context_length,
         stride=args.stride,
+        benchmarks=benchmarks,
+        samples_per_suite=args.samples_per_suite,
+        sample_seed=args.sample_seed,
+        confirm_run_code=args.confirm_run_code,
     )
-    dtype = torch.bfloat16 if "cuda" in args.device else torch.float32
-    source = load_source(args.source, dtype=dtype).to(args.device)
-    before = _measure_model(source, AutoTokenizer.from_pretrained(args.source), **options)
-    del source
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    converted = Qwen35RWKVForCausalLM.from_pretrained(args.converted, dtype=dtype).to(args.device)
-    after = _measure_model(converted, AutoTokenizer.from_pretrained(args.converted), **options)
-    compare_eval_reports(before, after, args.output)
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    dtype = torch.bfloat16 if args.device.startswith("cuda") else torch.float32
+    try:
+        if args.source_report:
+            before = json.loads(args.source_report.read_text()) if rank == 0 else None
+        else:
+            source = load_source(args.source, dtype=dtype).to(args.device)
+            before = _measure_model(source, AutoTokenizer.from_pretrained(args.source), **options)
+            del source
+            if rank == 0:
+                args.output.mkdir(parents=True, exist_ok=True)
+                (args.output / "source_eval.json").write_text(json.dumps(before, indent=2) + "\n")
+        if args.source_only:
+            return
+        if dtype == torch.bfloat16:
+            torch.cuda.empty_cache()
+        converted = Qwen35RWKVForCausalLM.from_pretrained(args.converted, dtype=dtype)
+        converted.to(args.device)
+        after = _measure_model(converted, AutoTokenizer.from_pretrained(args.converted), **options)
+        if rank == 0:
+            args.output.mkdir(parents=True, exist_ok=True)
+            (args.output / "converted_eval.json").write_text(json.dumps(after, indent=2) + "\n")
+            result = compare_eval_reports(before, after, args.output)
+            print(result["markdown"], flush=True)
+    finally:
+        if world_size > 1:
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
