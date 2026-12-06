@@ -307,6 +307,7 @@ def absorb_output_residual(
     batch_size=2,
     norm_target=None,
     fit_norm=False,
+    ridge_factor=1e-6,
 ):
     """Fit the output residual using batch-local features and accumulated normal equations."""
 
@@ -350,9 +351,9 @@ def absorb_output_residual(
         hidden.shape[0] <= batch_size
         and hidden.shape[0] * hidden.shape[1] < target.tmix_hidden_size
     ):
-        correction = least_squares(*next(residual_batches()))
+        correction = least_squares(*next(residual_batches()), ridge_factor=ridge_factor)
     else:
-        correction = streaming_least_squares(residual_batches())
+        correction = streaming_least_squares(residual_batches(), ridge_factor=ridge_factor)
     weight = target.o_proj.weight.float() + correction
     if torch.isfinite(weight.to(target.o_proj.weight)).all():
         target.o_proj.weight.copy_(weight)

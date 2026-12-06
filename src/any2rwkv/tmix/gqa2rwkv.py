@@ -32,6 +32,7 @@ from .base import (
     dplr_scan,
     initialize_controls,
     prepare_wkv,
+    readout,
     rwkv_forward,
     wkv_features,
 )
@@ -105,6 +106,12 @@ def _exact(query, key, value, *, scaling, retention=1.0, mask=None):
     return (probability * retention ** delta.clamp_min(0)) @ value
 
 
+def _prefix_write_probability(probability):
+    # Average future queries' diagonal prefix probabilities weighted by their prefix mass.
+    mass = probability.cumsum(-1).tril().sum(-2)
+    return probability.sum(-2) / mass.clamp_min(torch.finfo(probability.dtype).tiny)
+
+
 def _gated_features(heads, gate):
     features = heads.transpose(1, 2).flatten(-2)
     return features if gate is None else features * gate
@@ -173,6 +180,7 @@ class GQAScaffoldTimeMix(nn.Module):
         super().__init__()
         self.source = source
         self.canonical = canonical
+        self.banks = canonical.tmix_hidden_size // source.o_proj.in_features
         self.rotary = _rotary_embedding(source)
         if self.rotary is not None:
             self.rotary.to(canonical.w0.device)
@@ -224,7 +232,13 @@ class GQAScaffoldTimeMix(nn.Module):
         width = target.head_size
 
         def layout(features):
-            return _split_heads(features, width).transpose(1, 2)
+            return _split_heads(features, width).transpose(1, 2).repeat(1, 1, self.banks, 1)
+
+        def correction(tensor, mapping):
+            return torch.cat([
+                _split_heads(_linear_features(tensor, bank), width).transpose(1, 2)
+                for bank in mapping.unbind(0)
+            ], dim=2)
 
         def split(features):
             return features.unflatten(-1, (target.num_heads, width)).float()
@@ -232,10 +246,10 @@ class GQAScaffoldTimeMix(nn.Module):
         feature = self.lambda_feature
         q_features, k_features = (_feature(layout(tensor)) for tensor in (q, key))
         read = q_features.lerp(
-            split(r) + layout(_linear_features(q - q_static, self.q_map)), feature
+            split(r) + correction(q - q_static, self.q_map), feature
         )
         write = k_features.lerp(
-            split(k) + layout(_linear_features(key - k_static, self.k_map)), feature
+            split(k) + correction(key - k_static, self.k_map), feature
         )
         value = layout(source_value).lerp(split(v), feature)
         log_decay = (
@@ -274,8 +288,16 @@ class GQAScaffoldTimeMix(nn.Module):
                 denominator = scan(torch.ones_like(value))[..., :1]
         if feature != 1:
             # Fade the portion of the exact kernel outside the positive feature map.
-            unsplit = value.flatten(-2).unflatten(-1, (-1, self.source.head_dim)).transpose(1, 2)
-            exact = layout(_exact(q, key, unsplit, scaling=self.source.scaling))
+            exact = torch.cat([
+                _split_heads(
+                    _exact(
+                        q, key, bank.flatten(-2).unflatten(-1, (-1, self.source.head_dim))
+                        .transpose(1, 2), scaling=self.source.scaling,
+                    ),
+                    width,
+                ).transpose(1, 2)
+                for bank in value.chunk(self.banks, dim=2)
+            ], dim=2)
             if feature == 0:
                 raw = exact * denominator
             else:
@@ -296,29 +318,51 @@ class GQAScaffoldTimeMix(nn.Module):
             divisor = denominator.abs().clamp_min(1e-8).pow(1 - boundary)
             divisor = divisor * self.denominator_gauge[None, None, :, None].pow(boundary)
             normalized = (raw / divisor).lerp(normalized, boundary)
-        if source_gate is None:
-            source_gate = torch.ones_like(gate)
+        source_gate = (
+            torch.ones_like(gate) if source_gate is None else source_gate.repeat(1, 1, self.banks)
+        )
         gate = source_gate.float().lerp(gate.float(), feature)
         features = normalized.flatten(-2) * gate
         if max(values) < 1:
-            weight = self.source.o_proj.weight.lerp(target.o_proj.weight, max(values))
+            weight = (self.source.o_proj.weight.repeat(1, self.banks) / self.banks).lerp(
+                target.o_proj.weight, max(values)
+            )
             return F.linear(features.to(weight), weight), first
         return target.o_proj(features.to(target.o_proj.weight)), first
 
 
-def _fit_gqa(source, target, hidden, scaffold):
+def _control_basis(inputs, rank):
+    # A deterministic randomized PCA on the uncentered projection directions. The
+    # fitted intercept handles the mean after the RWKV tanh/linear activation.
+    columns = min(rank, *inputs.shape)
+    rng = torch.Generator().manual_seed(42)
+    probe = torch.randn(inputs.shape[1], columns + 8, generator=rng).to(inputs)
+    covariance = inputs.T @ inputs
+    basis = torch.linalg.qr(covariance @ probe, mode="reduced").Q
+    _, vectors = torch.linalg.eigh(basis.T @ covariance @ basis)
+    basis = (basis @ vectors[:, -columns:]).flip(1)
+    scale = (inputs @ basis).square().mean(0).sqrt().clamp_min(1e-4)
+    return F.pad(basis / scale * 0.5, (0, rank - columns))
+
+
+def _fit_head_logits(design, probability, weight):
+    design = F.pad(design, (1, 0), value=1)
+    rows = weight.T.unsqueeze(-1)
+    fit = streaming_least_squares([(design[None] * rows, probability.T.logit()[..., None] * rows)])
+    return fit[:, 0, 0], fit[:, 0, 1:].T
+
+
+def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
     q_heads, kv_heads, width = _geometry(source)
     repeats = q_heads // kv_heads
-    q, k, _, _, qr, kr, v, _ = _parts(source, hidden, scaffold.rotary)
-    size = target.head_size
+    banks, size = scaffold.banks, target.head_size
     split = calibration_fit_split(hidden, width)
     train, validation = slice(None, split), slice(split, None)
+    q, k, _, _, qr, kr, v, gate = _parts(source, hidden, scaffold.rotary)
     q_weight = source.q_proj.weight.float().reshape(q_heads, -1, hidden.shape[-1])
-    k_weight = (
-        source.k_proj.weight.float().reshape(kv_heads, width, -1).repeat_interleave(repeats, 0)
-    )
-    v_weight = source.v_proj.weight.reshape(kv_heads, width, -1)
-    v_weight = v_weight.repeat_interleave(repeats, 0)
+    k_weight = source.k_proj.weight.float().reshape(kv_heads, width, -1)
+    k_weight = k_weight.repeat_interleave(repeats, 0)
+    v_weight = source.v_proj.weight.reshape(kv_heads, width, -1).repeat_interleave(repeats, 0)
     weights, inputs = [], []
     for name, raw, weight in (("q", q, q_weight[:, :width]), ("k", k, k_weight)):
         if hasattr(source, f"{name}_norm"):
@@ -331,13 +375,19 @@ def _fit_gqa(source, target, hidden, scaffold):
         weights.append(weight)
         inputs.append(raw)
 
-    target.v_proj.weight.copy_(v_weight.flatten(0, 1))
-    target.o_proj.weight.copy_(source.o_proj.weight)
-    if _gated(source):
-        channels = target.tmix_hidden_size
-        target.g1[:, :channels].copy_(q_weight[:, width:].reshape(channels, -1).T)
+    target.v_proj.weight.copy_(v_weight.flatten(0, 1).repeat(banks, 1))
+    target.o_proj.weight.copy_(source.o_proj.weight.repeat(1, banks) / banks)
+    if gate is not None:
+        channels = q_heads * width
+        if target.g1.shape[1] < channels:
+            raise ValueError("The GQA sigmoid gate requires at least one source bank of gate rank")
+        gate_banks = min(banks, target.g1.shape[1] // channels)
         target.g2.zero_()
-        target.g2[:channels].diagonal().fill_(1)
+        for bank in range(banks):
+            rows = slice((bank % gate_banks) * channels, (bank % gate_banks + 1) * channels)
+            columns = slice(bank * channels, (bank + 1) * channels)
+            target.g1[:, rows].copy_(q_weight[:, width:].reshape(channels, -1).T)
+            target.g2[rows, columns].diagonal().fill_(1)
 
     target.a0.fill_(-4)
     generator = torch.Generator().manual_seed(42)
@@ -357,59 +407,177 @@ def _fit_gqa(source, target, hidden, scaffold):
             scale = singular.sqrt().unsqueeze(-2)
             candidates.append((left * scale, right.transpose(-1, -2) * scale))
 
-    # The positive kernel is used by the homotopy before the canonical Q/K fit is active.
-    mass_logs = []
-    for query, key in zip(qr[train].split(2), kr[train].split(2), strict=True):
-        q_feature, k_feature = (_feature(_split_heads(tensor, size)) for tensor in (query, key))
-        mass = (q_feature * k_feature.cumsum(2)).sum(-1)
-        mass_logs.append(mass.clamp_min(1e-30).log().sum((0, 2)))
-    scaffold.denominator_gauge = (sum(mass_logs) / (len(qr[train]) * hidden.shape[1])).exp()
-
-    def affine_batches(part):
-        for batch, query, key, value in zip(
-            hidden[part].split(2),
-            qr[part].split(2),
-            kr[part].split(2),
-            v[part].split(2),
-            strict=True,
-        ):
-            raw, _ = wkv_features(target, batch)
-            raw = raw.reshape(-1, target.tmix_hidden_size).float()
-            group = F.group_norm(raw, target.num_heads, eps=target.g_norm.eps)
-            teacher = _exact(query, key, value, scaling=source.scaling).transpose(1, 2).flatten(-2)
-            yield group, teacher.reshape_as(group), None
-
-    best = None
-    for index, (q_map, k_map) in enumerate(candidates):
-        for projection, mapping, weight in zip(
-            (target.r_proj, target.k_proj), (q_map, k_map), weights, strict=True
-        ):
-            projection.weight.copy_((mapping.transpose(1, 2) @ weight).flatten(0, 1))
-        weight, bias = streaming_channel_affine(affine_batches(train))
-        weight, bias = weight.to(target.g_norm.weight), bias.to(target.g_norm.bias)
-        errors, energies = [], []
-        for actual, desired, _ in affine_batches(validation):
-            errors.append((actual * weight.float() + bias.float() - desired).square().sum())
-            energies.append(desired.square().sum())
-        error = (sum(errors) / sum(energies).clamp_min(1e-12)).item()
-        if best is None or (math.isfinite(error) and error < best[0]):
-            best = (
-                error,
-                index,
-                weight,
-                bias,
-                target.r_proj.weight.clone(),
-                target.k_proj.weight.clone(),
+    # Cache teacher outputs and fit controls from exact causal probabilities in small batches.
+    length = hidden.shape[1]
+    causal = torch.ones(length, length, device=hidden.device, dtype=torch.bool).tril()
+    features, probabilities = [], []
+    mass_log = torch.zeros(q_heads * (width // size), device=hidden.device)
+    for start in range(0, len(hidden), 2):
+        part = slice(start, start + 2)
+        query, key, value = qr[part], kr[part], v[part]
+        probability = (query @ key.transpose(-1, -2) * source.scaling).masked_fill(
+            ~causal, -torch.inf
+        ).softmax(-1)
+        features.append((probability @ value).transpose(1, 2).flatten(-2))
+        train_rows = min(len(query), len(hidden[train]) - start)
+        if train_rows > 0:
+            q_feature, k_feature = (
+                _feature(_split_heads(tensor[:train_rows], size)) for tensor in (query, key)
             )
-    error, index, weight, bias, read, write = best
-    scaffold.q_map, scaffold.k_map = candidates[index]
-    target.r_proj.weight.copy_(read)
-    target.k_proj.weight.copy_(write)
-    target.g_norm.weight.copy_(weight)
-    target.g_norm.bias.copy_(bias)
+            mass = (q_feature * k_feature.cumsum(2)).sum(-1)
+            mass_log += mass.clamp_min(1e-30).log().sum((0, 2))
+            if dynamic_init and split is not None:
+                probabilities.append(_prefix_write_probability(probability[:train_rows]))
+    scaffold.denominator_gauge = (mass_log / (len(hidden[train]) * length)).exp().repeat(banks)
+    features = torch.cat(features)
+    gated = features if gate is None else features * gate
+    teacher = source.o_proj(gated.to(source.o_proj.weight))
+
+    def assign_maps(indices):
+        maps = tuple(torch.stack(items) for items in zip(
+            *(candidates[index] for index in indices), strict=True
+        ))
+        for projection, mapping, weight in zip(
+            (target.r_proj, target.k_proj), maps, weights, strict=True
+        ):
+            projection.weight.copy_((mapping.transpose(-1, -2) @ weight).flatten(0, 2))
+        scaffold.q_map, scaffold.k_map = maps
+
+    def affine_batches():
+        for start in range(0, len(hidden[train]), 2):
+            part = slice(start, min(start + 2, len(hidden[train])))
+            raw, _ = wkv_features(target, hidden[part])
+            group = F.group_norm(
+                raw.reshape(-1, target.tmix_hidden_size).float(),
+                target.num_heads, eps=target.g_norm.eps,
+            )
+            yield group, features[part].repeat(1, 1, banks), None
+
+    def score():
+        squared_error = hidden.new_zeros((), dtype=torch.float32)
+        for start in range(0 if split is None else split, len(hidden), 2):
+            part = slice(start, start + 2)
+            raw, inputs = wkv_features(target, hidden[part])
+            prediction, _ = readout(target, raw, *inputs)
+            squared_error += (prediction.float() - teacher[part].float()).square().sum()
+        return (squared_error / teacher[validation].float().square().sum().clamp_min(1e-12)).item()
+
+    best, best_error = None, math.inf
+    best_indices, best_beta, best_write = None, None, None
+    best_gain = None
+    centered_adopted = False
+
+    def try_candidate(indices, beta_scale=None, write_mode=None, gain=None):
+        nonlocal best, best_error, best_indices, best_beta, best_write, best_gain
+        assign_maps(indices)
+        affine = streaming_channel_affine(affine_batches())
+        target.g_norm.weight.copy_(affine[0])
+        target.g_norm.bias.copy_(affine[1])
+        error = score()
+        if best is None or (
+            math.isfinite(error) and error < best_error and (accept is None or accept(target))
+        ):
+            best = {name: value.clone() for name, value in target.state_dict().items()}
+            best_error = error
+            best_indices, best_beta, best_write = indices, beta_scale, write_mode
+            best_gain = gain
+            return True
+        return False
+
+    for index in range(len(candidates)):
+        try_candidate((index,) * banks)
+    static_error = best_error
+    static_indices = best_indices
+
+    if probabilities and length > 1:
+        # The first prefix has p=1 by definition and carries no retention information.
+        write_probability = torch.cat(probabilities).transpose(1, 2)
+        alpha = (1 - write_probability[:, 1:].flatten(0, 1)).clamp_min(1e-6)
+        exponents = alpha.new_tensor([1.0] + [0.25 ** bank for bank in range(1, banks)])
+        retention = alpha.unsqueeze(1).pow(exponents[None, :, None]).flatten(1)
+        decay = (-retention.log() / target.config.decay_scale).clamp(1e-4, 0.99)
+        controls = hidden[train, 1:].float().flatten(0, 1)
+        w_basis = _control_basis(controls, target.w1.shape[1]).to(target.w1)
+        a_basis = (
+            w_basis[:, :target.a1.shape[1]] if target.a1.shape[1] <= w_basis.shape[1]
+            else _control_basis(controls, target.a1.shape[1]).to(target.a1)
+        )
+        w0, w2 = _fit_head_logits(
+            (controls @ w_basis.float()).tanh(), decay,
+            (retention * decay * (1 - decay)).sqrt(),
+        )
+        a_design = controls @ a_basis.float()
+        a_decay = (1 - retention)
+        layouts = [static_indices]
+        if len(candidates) > 1 and banks > 1:
+            layouts.append((static_indices[0],) + (1 - static_indices[0],) * (banks - 1))
+        else:
+            layouts.extend((index,) * banks for index in range(len(candidates))
+                           if index != static_indices[0])
+        def copy_controls(bias, output, names):
+            getattr(target, names[0]).copy_(bias.repeat_interleave(width).reshape_as(target.w0))
+            getattr(target, names[1]).copy_(output.repeat_interleave(width, dim=-1))
+
+        for indices in layouts:
+            assign_maps(indices)
+            key_norm = torch.cat([
+                _linear_features(inputs[1][train, :, 1:], mapping)
+                .unflatten(-1, (-1, size)).norm(dim=-1)
+                for mapping in scaffold.k_map.unbind(0)
+            ], dim=1).transpose(1, 2).reshape(-1, target.num_heads)
+            target.w1.copy_(w_basis)
+            target.a1.copy_(a_basis)
+            copy_controls(w0, w2, ("w0", "w2"))
+            for beta_scale in (0.5, 1.0, 2.0):
+                beta = (beta_scale * a_decay).clamp(1e-3, 0.99)
+                erase = (retention * beta).clamp(1e-4, 0.99)
+                a0, a2 = _fit_head_logits(a_design, erase, (erase * (1 - erase)).sqrt())
+                copy_controls(a0, a2, ("a0", "a2"))
+                beta = beta.repeat_interleave(width // size, dim=-1)
+                erase = erase.repeat_interleave(width // size, dim=-1)
+                for write_mode in ("value_scale", "erase_scaled"):
+                    # Align the norm of the RWKV write key with beta times a unit key.
+                    use_erase = write_mode == "erase_scaled"
+                    key = key_norm * erase if use_erase else key_norm
+                    scale = (key * beta).sum(0) / key.square().sum(0).clamp_min(1e-12)
+                    target.k_a.fill_(int(use_erase))
+                    target.v_proj.weight.copy_(
+                        v_weight.flatten(0, 1).repeat(banks, 1)
+                        * scale.repeat_interleave(size)[:, None]
+                    )
+                    try_candidate(indices, beta_scale, write_mode, scale)
+
+        if best_beta is not None:
+            target.load_state_dict(best)
+            # RWKV banks are independent. Regress the previous teacher value EMA
+            # onto the current input for the centered write in the first bank.
+            teacher_values = v[train].transpose(1, 2)
+            mean = torch.zeros_like(teacher_values[:, 0])
+            previous_means = []
+            for probability, value in zip(
+                write_probability.unbind(1), teacher_values.unbind(1), strict=True,
+            ):
+                previous_means.append(mean)
+                mean = mean.lerp(value, probability.unsqueeze(-1))
+            ema = torch.stack(previous_means[1:], dim=1).reshape(len(controls), -1)
+            basis = w_basis.float()
+            mean_projection = least_squares(controls @ basis, ema) @ basis.T
+            centered = v_weight.flatten(0, 1).float() - mean_projection
+            gain = best_gain[:q_heads * (width // size)].repeat_interleave(size)
+            target.v_proj.weight[:q_heads * width].copy_(centered * gain[:, None])
+            centered_adopted = try_candidate(best_indices, best_beta, best_write, best_gain)
+
+    target.load_state_dict(best)
+    assign_maps(best_indices)
     return {
-        "E3_bilinear_svd_adopted": bool(index),
-        "E4_affine_nmse": error,
+        "E3_bilinear_svd_adopted": bool(best_indices[0]),
+        "E3_complementary_basis_adopted": len(set(best_indices)) > 1,
+        "E4_static_affine_nmse": static_error,
+        "E4_affine_nmse": best_error,
+        "E4_11823_adopted": best_beta is not None,
+        "E4_11823_beta_scale": best_beta,
+        "E4_11823_write_mode": best_write,
+        "E4_11823_centered_write_adopted": centered_adopted,
     }
 
 
@@ -432,7 +600,9 @@ def _absorb_gqa_readout(target, hidden, teacher_features, v_first, batch_size, m
                 eps=target.g_norm.eps,
             ).reshape_as(gate)
             rk = (r.float() * k.float()).unflatten(-1, shape)
-            yield batch, group, rk, v.float(), gate.float(), teacher_features(batch)
+            expected = teacher_features(batch)
+            expected = expected.repeat(1, 1, target.tmix_hidden_size // expected.shape[-1])
+            yield batch, group, rk, v.float(), gate.float(), expected
 
     def shortcut(rk, value):
         return (
@@ -639,12 +809,14 @@ def require_gqa_acceptance(recall_metrics, min_recall=0.9):
 
 class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
     def __init__(
-        self, *, decay_scale=math.exp(-0.5), target_config=None, layer_idx=None, min_recall=None
+        self, *, decay_scale=math.exp(-0.5), target_config=None, layer_idx=None, min_recall=None,
+        dynamic_init=True,
     ):
         self.decay_scale = decay_scale
         self.target_config = target_config
         self.layer_idx = layer_idx
         self.min_recall = min_recall
+        self.dynamic_init = dynamic_init
 
     def _accept_recall(self, target):
         use_flash = target.w0.is_cuda and target.w0.dtype == torch.bfloat16
@@ -671,8 +843,12 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             decay_scale=self.decay_scale,
             gate_low_rank_dim=heads * width,
         )
-        if cfg.tmix_hidden_size != heads * width or cfg.head_size not in (128, width):
-            raise ValueError("RWKV must preserve GQA TimeMix width with 128-wide or source heads")
+        if (
+            cfg.tmix_hidden_size < heads * width
+            or cfg.tmix_hidden_size % (heads * width)
+            or cfg.head_size not in (128, width)
+        ):
+            raise ValueError("RWKV requires whole GQA banks with 128-wide or source heads")
         idx = source.layer_idx if self.layer_idx is None else self.layer_idx
         target = GaugeRwkvAttention(cfg, idx).to(source.q_proj.weight)
         return ArchitectureSpec(type(source), target, source.config, cfg)
@@ -683,7 +859,10 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         scaffold = GQAScaffoldTimeMix(source, target)
         assigned = initialize_controls(target)
         hidden = default_calibration(source, calibration, target.hidden_size)
-        metrics = _fit_gqa(source, target, hidden, scaffold)
+        metrics = _fit_gqa(
+            source, target, hidden, scaffold, dynamic_init=self.dynamic_init,
+            accept=self._accept_recall if self.min_recall is not None else None,
+        )
         assigned.update(f"{name}_proj.weight" for name in "rkvo")
         return SurgeryState(scaffold, assigned, reports=[ErrorReport("math_init", metrics)])
 
@@ -720,18 +899,64 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             def teacher_features(hidden):
                 return _exact_features(source, hidden, state.module.rotary)
 
+            def teacher(hidden):
+                return source.o_proj(teacher_features(hidden).to(source.o_proj.weight))
+
+            widened = state.module.banks > 1
+            split = calibration_fit_split(calibration, target.tmix_hidden_size) if widened else None
+
+            def output_nmse():
+                outputs, expected = [], []
+                for start in range(split, len(calibration), batch_size):
+                    part = slice(start, start + batch_size)
+                    first = None if v_first is None else v_first[part]
+                    outputs.append(rwkv_forward(target, calibration[part], first)[0])
+                    expected.append(teacher(calibration[part]))
+                return nmse(torch.cat(outputs), torch.cat(expected))
+
+            if split is not None:
+                readout = (target.g_norm.weight, target.g_norm.bias, target.r_k, target.g2)
+                original = [parameter.clone() for parameter in readout]
+                initial_nmse = output_nmse()
             metrics = _absorb_gqa_readout(
                 target, calibration, teacher_features, v_first, batch_size, self.min_recall
             )
-            if metrics:
-                state.reports.append(ErrorReport("absorb_readout", metrics))
+            if split is not None:
+                fitted_nmse = output_nmse() if metrics else initial_nmse
+                keep_readout = fitted_nmse < initial_nmse
+                if not keep_readout:
+                    for parameter, value in zip(readout, original, strict=True):
+                        parameter.copy_(value)
+                baseline = fitted_nmse if keep_readout else initial_nmse
+                original_projection = target.o_proj.weight.clone()
+                metrics.update(
+                    projected_nmse_before=initial_nmse,
+                    projected_nmse_readout_candidate=fitted_nmse,
+                    projected_readout_adopted=keep_readout,
+                )
+
+            # Several banks can expose almost identical features to the output projection.
+            # Increase the ridge for that geometry and score the actual BF16/FP32 output.
             absorb_output_residual(
                 target,
-                calibration,
-                lambda hidden: source.o_proj(teacher_features(hidden).to(source.o_proj.weight)),
-                v_first=v_first,
+                calibration[:split],
+                teacher,
+                v_first=None if v_first is None else v_first[:split],
                 batch_size=batch_size,
+                ridge_factor=1e-4 if widened else 1e-6,
             )
+            if split is not None:
+                projection_nmse = output_nmse()
+                keep_projection = projection_nmse < baseline
+                if not keep_projection:
+                    target.o_proj.weight.copy_(original_projection)
+                metrics.update(
+                    projected_nmse_output_candidate=projection_nmse,
+                    projected_output_adopted=keep_projection,
+                    projected_nmse_after=projection_nmse if keep_projection else baseline,
+                )
+            if metrics:
+                state.reports.append(ErrorReport("absorb_readout", metrics))
         return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
 
     def step4_blockwise_distill(self, state, source_block, target_block=None, cache=None, **kwargs):
@@ -746,15 +971,20 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         rotary = _rotary_embedding(source)
         if rotary is not None:
             rotary.to(hidden.device)
-        q, k, qn, kn, qr, kr, v, gate = _parts(source, hidden, rotary)
-        teacher = _project_output(source, _exact(qr, kr, v, scaling=source.scaling), gate)
         if candidate is not None:
+            actual, teacher = zip(*(
+                (rwkv_forward(candidate, batch)[0], exact_gqa_attention(
+                    source, batch, rotary=rotary,
+                )) for batch in hidden.split(2)
+            ), strict=True)
             report = ErrorReport.from_tensors(
-                "final", rwkv_forward(candidate, hidden)[0], teacher, prefix="tmix_"
+                "final", torch.cat(actual), torch.cat(teacher), prefix="tmix_"
             )
             if kwargs.get("recall_distances"):
                 report.metrics.update(evaluate_gqa_recall(candidate, kwargs["recall_distances"]))
             return report
+        q, k, qn, kn, qr, kr, v, gate = _parts(source, hidden, rotary)
+        teacher = _project_output(source, _exact(qr, kr, v, scaling=source.scaling), gate)
         state = self.step1_math_init(source, self.step0_load_architecture(source), hidden)
         attn = state.module.canonical
         decay = math.exp(
@@ -763,7 +993,9 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         q_split, k_split, v_split = (_split_heads(part, attn.head_size) for part in (qr, kr, v))
         q_features, k_features = _feature(q_split), _feature(k_split)
         numerator, denominator = _linear_attention(q_features, k_features, v_split)
-        replacement = _normalized_heads(numerator, attn, affine=True)
+        replacement = _normalized_heads(
+            numerator.repeat(1, state.module.banks, 1, 1), attn, affine=True,
+        )
         q_static, k_static = q, k
         if hasattr(source, "q_norm"):
             q_gain = (q.square().mean(-1) + source.q_norm.eps).sqrt()
@@ -802,7 +1034,11 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             "E3_linearize_features": nmse(
                 _project_output(source, linear_num / linear_den, gate), teacher
             ),
-            "E4_remove_denominator": nmse(_project_output(source, replacement, gate), teacher),
+            "E4_remove_denominator": nmse(
+                _project_output(
+                    source, torch.stack(replacement.chunk(state.module.banks, dim=1)).mean(0), gate,
+                ), teacher,
+            ),
             "E5_decay": nmse(
                 _project_output(
                     source, _exact(qr, kr, v, scaling=source.scaling, retention=decay), gate

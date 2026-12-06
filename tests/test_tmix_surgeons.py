@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -24,7 +26,11 @@ from any2rwkv.tmix.base import (
     rwkv_reference,
     wkv_features,
 )
-from any2rwkv.tmix.gqa2rwkv import evaluate_gqa_recall, exact_gqa_attention
+from any2rwkv.tmix.gqa2rwkv import (
+    _prefix_write_probability,
+    evaluate_gqa_recall,
+    exact_gqa_attention,
+)
 from any2rwkv.tmix.kda2rwkv import kda_to_dplr
 from any2rwkv.tmix.qsa2gqa import DenseGQA
 from any2rwkv.tmix.qsa2rwkv import QSA2RWKVSurgeon
@@ -409,6 +415,96 @@ def test_gqa_decay_and_erase_gradients_are_live():
     loss = rwkv_reference(target, hidden)[0].square().mean()
     gradients = torch.autograd.grad(loss, (target.w0, target.w2, target.a0, target.a2))
     assert all(gradient.isfinite().all() and gradient.abs().max() > 0 for gradient in gradients)
+
+
+def test_gqa_prefix_write_probability_matches_exact_prefix_ratios():
+    length = 8
+    positions = torch.arange(length)
+    distance = positions[:, None] - positions[None, :]
+    for retention in (1.0, 0.8):
+        scores = (distance.double() * math.log(retention)).masked_fill(distance < 0, -torch.inf)
+        probability = scores.softmax(-1)
+        expected = retention ** distance.clamp(min=0).double()
+        expected = 1.0 / expected.tril().sum(-1)
+        torch.testing.assert_close(_prefix_write_probability(probability), expected)
+    sink = torch.zeros(length, length, dtype=torch.float64)
+    sink[:, 3] = 4
+    write = _prefix_write_probability(sink.masked_fill(distance < 0, -torch.inf).softmax(-1))
+    assert write[3] > 0.9 and write[4] < 0.02
+
+
+@pytest.mark.parametrize("gate_rank", [128, 256])
+@torch.no_grad()
+def test_widened_gqa_dynamic_controls_and_readout(gate_rank, monkeypatch):
+    torch.manual_seed(31)
+    source = Qwen3_5Attention(
+        Qwen3_5TextConfig(
+            hidden_size=32, num_hidden_layers=1, layer_types=["full_attention"],
+            num_attention_heads=1, num_key_value_heads=1, head_dim=128,
+        ),
+        0,
+    ).eval()
+    # A fixed query and rising key scores make recent values dominate each prefix.
+    hidden = torch.randn(22, 16, 32)
+    hidden[..., 0] = 1
+    hidden[..., 1] = torch.linspace(0.05, 1.0, hidden.shape[1])
+    source.q_proj.weight[:128].zero_()
+    source.q_proj.weight[127, 0] = 1
+    source.k_proj.weight.zero_()
+    source.k_proj.weight[126, 0] = 1
+    source.k_proj.weight[127, 1] = 1
+    source.v_proj.weight[:, :2].zero_()
+    config = RwkvConfig(
+        hidden_size=32, tmix_hidden_size=256, head_size=128, gate_low_rank_dim=gate_rank,
+        decay_low_rank_dim=8, a_low_rank_dim=8, decay_scale=8.0,
+    )
+    calibration = hidden[:11]
+    surgeon = GQA2RWKVSurgeon(target_config=config)
+    state = surgeon.step1_math_init(source, surgeon.step0_load_architecture(source), calibration)
+    target = state.module.canonical
+    init = state.reports[0].metrics
+    assert init["E4_11823_adopted"]
+    assert init["E3_complementary_basis_adopted"]
+    assert init["E4_affine_nmse"] < init["E4_static_affine_nmse"]
+    assert all(getattr(target, name).count_nonzero() for name in ("w1", "w2", "a1", "a2"))
+    assert not torch.equal(target.w0.flatten()[:128], target.w0.flatten()[128:])
+    parts = prepare_wkv(target, hidden, None)
+    logits, erase = parts[1], parts[5]
+    assert (logits[:, 1:] - logits[:, :-1]).abs().max() > 0
+    assert (erase.norm(dim=-1)[:, 1:] - erase.norm(dim=-1)[:, :-1]).abs().max() > 0
+    source_gate = source.q_proj(hidden)[..., 128:].sigmoid()
+    torch.testing.assert_close(parts[-2], source_gate.repeat(1, 1, 2))
+    teacher = exact_gqa_attention(source, hidden)
+    torch.testing.assert_close(state.module(hidden)[0], teacher)
+    state.module.set_lambdas(0.5)
+    assert state.module(hidden)[0].isfinite().all()
+    state.module.set_lambdas(1.0)
+    torch.testing.assert_close(state.module(hidden)[0], rwkv_reference(target, hidden)[0])
+    before = (state.module(hidden)[0] - teacher).square().mean()
+    final = surgeon.step3_absorb_error(state, source, hidden)
+    assert final.module.o_proj.weight.shape == (32, 256)
+    readout_metrics = final.reports[-1].metrics
+    assert readout_metrics["projected_nmse_after"] <= readout_metrics["projected_nmse_before"]
+    assert (rwkv_reference(final.module, hidden)[0] - teacher).square().mean() < before
+    assert surgeon.step5_collect_metrics(source, final.module, hidden).metrics["tmix_nmse"] < 1
+
+    original = target.o_proj.weight.clone()
+
+    def unstable_solve(target, *args, **kwargs):
+        target.o_proj.weight.fill_(10000)
+
+    monkeypatch.setattr("any2rwkv.tmix.gqa2rwkv.absorb_output_residual", unstable_solve)
+    rejected = surgeon.step3_absorb_error(state, source, hidden)
+    assert not rejected.reports[-1].metrics["projected_output_adopted"]
+    torch.testing.assert_close(target.o_proj.weight, original, atol=0, rtol=0)
+
+    rejecting = GQA2RWKVSurgeon(target_config=config, min_recall=1.0)
+    rejecting._accept_recall = lambda _: False
+    fallback = rejecting.step1_math_init(
+        source, rejecting.step0_load_architecture(source), calibration,
+    )
+    assert not fallback.reports[0].metrics["E4_11823_adopted"]
+    assert (fallback.module.canonical.w0 == -12).all()
 
 
 @torch.no_grad()

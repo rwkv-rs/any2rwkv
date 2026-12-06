@@ -20,7 +20,7 @@ def least_squares(design: torch.Tensor, target: torch.Tensor, *, ridge_factor=1e
     return torch.linalg.solve(gram, design.T @ target).T
 
 
-def streaming_least_squares(batches):
+def streaming_least_squares(batches, *, ridge_factor=1e-6):
     """Fit output-by-input weights from an iterator of design and target row batches."""
     gram = cross = None
     for design, target in batches:
@@ -35,7 +35,7 @@ def streaming_least_squares(batches):
             gram.baddbmm_(transposed, design)
             cross.baddbmm_(transposed, target)
     diagonal = gram.diagonal(dim1=-2, dim2=-1)
-    diagonal.add_(diagonal.mean(-1, keepdim=True).clamp_min(1.0) * 1e-6)
+    diagonal.add_(diagonal.mean(-1, keepdim=True).clamp_min(1.0) * ridge_factor)
     return torch.linalg.solve_ex(gram, cross).result.transpose(-1, -2)
 
 

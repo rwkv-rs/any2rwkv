@@ -8,9 +8,14 @@ from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedConfig, Pre
 from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5MLP, Qwen3_5RMSNorm
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5GatedDeltaNet,
+    Qwen3_5MLP,
+    Qwen3_5RMSNorm,
+)
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+    Qwen3_5MoeGatedDeltaNet,
     Qwen3_5MoeRMSNorm,
     Qwen3_5MoeSparseMoeBlock,
 )
@@ -32,7 +37,19 @@ class Qwen35RWKVConfig(PreTrainedConfig):
     model_type = "qwen3_5_rwkv"
 
     def __init__(
-        self, source_config=None, rwkv_config=None, variant=None, rwkv_layer_configs=None, **kwargs
+        self,
+        source_config=None,
+        rwkv_config=None,
+        variant=None,
+        rwkv_layer_configs=None,
+        tmix_types: list[str] | None = None,
+        keep_gdn: bool = False,
+        gqa_tmix_hidden_size: int | None = None,
+        gqa_head_size: int | None = None,
+        gqa_gate_low_rank_dim: int | None = None,
+        gqa_decay_low_rank_dim: int | None = None,
+        gqa_a_low_rank_dim: int | None = None,
+        **kwargs,
     ):
         super().__init__(**kwargs)
         if source_config is None:
@@ -52,14 +69,29 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.use_cache = source_config.get("use_cache", True)
         for name in ("bos_token_id", "eos_token_id", "pad_token_id"):
             setattr(self, name, kwargs.get(name, source_config.get(name)))
+        source_types = source_config["layer_types"]
+        if tmix_types is None:
+            tmix_types = [
+                "linear_attention" if keep_gdn and kind == "linear_attention" else "rwkv"
+                for kind in source_types
+            ]
+        self.tmix_types = list(tmix_types)
+        if len(self.tmix_types) != self.num_hidden_layers or any(
+            kind != "rwkv" and (kind != "linear_attention" or source_kind != kind)
+            for kind, source_kind in zip(self.tmix_types, source_types, strict=True)
+        ):
+            raise ValueError("TimeMix types must be RWKV or match a native linear attention layer")
+        self.keep_gdn = "linear_attention" in self.tmix_types
         shared_config = rwkv_config is not None
-        if rwkv_layer_configs is not None:
-            if len(rwkv_layer_configs) != self.num_hidden_layers:
-                raise ValueError("Provide one RWKV config per decoder layer")
-            if rwkv_config is None:
-                rwkv_config = rwkv_layer_configs[0]
-        if rwkv_config is None:
-            rwkv_config = RwkvConfig(
+        if shared_config:
+            if isinstance(rwkv_config, dict):
+                rwkv_config = RwkvConfig.from_dict(rwkv_config)
+            rwkv_config = rwkv_config.to_dict()
+        if rwkv_layer_configs is not None and len(rwkv_layer_configs) != self.num_hidden_layers:
+            raise ValueError("Provide one TimeMix config entry per decoder layer")
+        defaults = rwkv_config
+        if defaults is None:
+            defaults = RwkvConfig(
                 vocab_size=self.vocab_size,
                 hidden_size=self.hidden_size,
                 num_hidden_layers=self.num_hidden_layers,
@@ -69,28 +101,54 @@ class Qwen35RWKVConfig(PreTrainedConfig):
                 gate_low_rank_dim=geometry.tmix_hidden_size,
                 decay_low_rank_dim=geometry.gdn_value_heads * 8,
                 a_low_rank_dim=geometry.gdn_value_heads * 2,
-            )
-        self.rwkv_config = rwkv_config if isinstance(rwkv_config, dict) else rwkv_config.to_dict()
-        if rwkv_layer_configs is None and not shared_config:
+            ).to_dict()
+        gqa_overrides = {
+            key: value
+            for key, value in {
+                "tmix_hidden_size": gqa_tmix_hidden_size,
+                "head_size": gqa_head_size,
+                "gate_low_rank_dim": gqa_gate_low_rank_dim,
+                "decay_low_rank_dim": gqa_decay_low_rank_dim,
+                "a_low_rank_dim": gqa_a_low_rank_dim,
+            }.items()
+            if value is not None
+        }
+        if rwkv_layer_configs is None and (not shared_config or self.keep_gdn or gqa_overrides):
+            gqa_width = source_config["num_attention_heads"] * source_config["head_dim"]
+            gqa_base = defaults if shared_config else defaults | {
+                "head_size": source_config["head_dim"],
+                "tmix_hidden_size": gqa_width if self.keep_gdn else geometry.tmix_hidden_size,
+                "gate_low_rank_dim": gqa_width if self.keep_gdn else geometry.tmix_hidden_size,
+            }
+            gqa_config = gqa_base | gqa_overrides
+            gdn_config = defaults if shared_config else defaults | {
+                "head_size": 128,
+                "gate_low_rank_dim": 2 * geometry.tmix_hidden_size,
+            }
             rwkv_layer_configs = [
-                self.rwkv_config
-                | {
-                    "head_size": 128 if kind == "linear_attention" else source_config["head_dim"],
-                    "gate_low_rank_dim": geometry.tmix_hidden_size
-                    * (2 if kind == "linear_attention" else 1),
-                }
-                for kind in source_config["layer_types"]
+                None if kind == "linear_attention"
+                else gdn_config if source_kind == "linear_attention" else gqa_config
+                for kind, source_kind in zip(self.tmix_types, source_types, strict=True)
             ]
         if rwkv_layer_configs is not None:
+            if any(
+                (cfg is None) != (kind == "linear_attention")
+                for kind, cfg in zip(self.tmix_types, rwkv_layer_configs, strict=True)
+            ):
+                raise ValueError("Only native linear attention layers use a null RWKV config")
             rwkv_layer_configs = [
-                (RwkvConfig.from_dict(cfg) if isinstance(cfg, dict) else cfg).to_dict()
+                RwkvConfig.from_dict(cfg).to_dict() if isinstance(cfg, dict)
+                else cfg.to_dict() if cfg is not None else None
                 for cfg in rwkv_layer_configs
             ]
+            if rwkv_config is None:
+                rwkv_config = next((cfg for cfg in rwkv_layer_configs if cfg is not None), defaults)
             if any(
-                cfg["tmix_hidden_size"] != self.rwkv_config["tmix_hidden_size"]
+                cfg is not None and cfg["tmix_hidden_size"] != rwkv_config["tmix_hidden_size"]
                 for cfg in rwkv_layer_configs
             ):
                 raise ValueError("RWKV layers must share a TimeMix width for the value residual")
+        self.rwkv_config = defaults if rwkv_config is None else rwkv_config
         self.rwkv_layer_configs = rwkv_layer_configs
 
     def get_source_config(self):
@@ -104,7 +162,10 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             if configs is not None and layer_idx is not None
             else self.rwkv_config
         )
-        return RwkvConfig.from_dict(config)
+        return None if config is None else RwkvConfig.from_dict(config)
+
+    def is_rwkv_layer(self, layer_idx):
+        return self.tmix_types[layer_idx] == "rwkv"
 
 
 class Qwen35RWKVCache(RwkvCache):
@@ -116,6 +177,9 @@ class Qwen35RWKVCache(RwkvCache):
         super().__init__(shared)
         views = []
         for index in range(config.num_hidden_layers):
+            if not config.is_rwkv_layer(index):
+                views.append(None)
+                continue
             # All views share the layer tensors, recurrent handles and kernel metadata.
             view = copy(self)
             view.config = config.get_rwkv_config(index)
@@ -126,7 +190,8 @@ class Qwen35RWKVCache(RwkvCache):
         self.config = config
 
     def for_layer(self, layer_idx):
-        return self if self._layer_views is None else self._layer_views[layer_idx]
+        view = None if self._layer_views is None else self._layer_views[layer_idx]
+        return self if view is None else view
 
     def layer_states(self, layer_idx, hidden_states, **kwargs):
         return RwkvCache.layer_states(self.for_layer(layer_idx), layer_idx, hidden_states, **kwargs)
@@ -135,19 +200,26 @@ class Qwen35RWKVCache(RwkvCache):
 class Qwen35RWKVDecoderLayer(nn.Module):
     def __init__(self, config, rwkv_config, layer_idx):
         super().__init__()
-        self.tmix = GaugeRwkvAttention(rwkv_config, layer_idx)
         if isinstance(config, Qwen3_5MoeTextConfig):
             self.mlp = Qwen3_5MoeSparseMoeBlock(config)
             norm = Qwen3_5MoeRMSNorm
+            gdn = Qwen3_5MoeGatedDeltaNet
         else:
             self.mlp = Qwen3_5MLP(config, config.intermediate_size)
             norm = Qwen3_5RMSNorm
+            gdn = Qwen3_5GatedDeltaNet
+        self.tmix = (
+            gdn(config, layer_idx) if rwkv_config is None
+            else GaugeRwkvAttention(rwkv_config, layer_idx)
+        )
         self.input_layernorm = norm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = norm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, hidden, v_first=None, cache=None, mask=None):
         inputs = self.input_layernorm(hidden)
-        if mask is None:
+        if not isinstance(self.tmix, RwkvAttention):
+            mixed = self.tmix(inputs, cache=cache, attention_mask=mask)
+        elif mask is None:
             mixed, v_first = rwkv_forward(self.tmix, inputs, v_first, cache=cache)
         else:
             shift = state = None
