@@ -921,21 +921,21 @@ def evaluate_gqa_recall(
 
 
 def require_gqa_acceptance(recall_metrics, min_recall=0.9):
-    """Require finite metrics and the configured hit rate at every probed distance."""
+    """Require finite metrics and the configured hit rate for the retrieval bank."""
+    if not 0.0 <= min_recall <= 1.0:
+        raise ValueError("minimum GQA recall must be in [0, 1]")
+    recall_prefix = "bank_0_recall_" if any(
+        name.startswith("bank_0_recall_") for name in recall_metrics
+    ) else "recall_"
+    if not any(name.startswith(recall_prefix) for name in recall_metrics):
+        raise ValueError("GQA acceptance requires student recall metrics")
     failures = {
         name: value
         for name, value in recall_metrics.items()
-        if not math.isfinite(value) or (name.startswith("recall_") and value < min_recall)
+        if not math.isfinite(value)
+        or (name.startswith(recall_prefix) and value < min_recall)
+        or (name.startswith("flash_reference_") and value > 1e-3)
     }
-    if not 0.0 <= min_recall <= 1.0:
-        raise ValueError("minimum GQA recall must be in [0, 1]")
-    if not any(name.startswith("recall_") for name in recall_metrics):
-        raise ValueError("GQA acceptance requires student recall metrics")
-    failures.update(
-        (name, value)
-        for name, value in recall_metrics.items()
-        if name.startswith("flash_reference_") and value > 1e-3
-    )
     if failures:
         raise ValueError(f"GQA acceptance failed (minimum recall {min_recall:g}): {failures}")
 
@@ -953,7 +953,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
 
     def _accept_recall(self, target):
         use_flash = target.w0.is_cuda and target.w0.dtype == torch.bfloat16
-        metrics = evaluate_gqa_recall(target, use_flash=use_flash)
+        metrics = evaluate_gqa_recall(target, use_flash=use_flash, bank_width=target.gqa_bank_width)
         try:
             require_gqa_acceptance(metrics, self.min_recall)
         except ValueError:
@@ -984,6 +984,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             raise ValueError("RWKV requires whole GQA banks with 128-wide or source heads")
         idx = source.layer_idx if self.layer_idx is None else self.layer_idx
         target = GaugeRwkvAttention(cfg, idx).to(source.q_proj.weight)
+        target.gqa_bank_width = source.o_proj.in_features
         return ArchitectureSpec(type(source), target, source.config, cfg)
 
     @torch.no_grad()
@@ -1069,7 +1070,9 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             )
             if metrics:
                 metrics["projected_fit_reference_prefix"] = reference_hidden is not None
-                state.reports.append(ErrorReport("absorb_readout", metrics | output_metrics))
+                state.reports.append(
+                    ErrorReport("absorb_readout", metrics | (output_metrics or {}))
+                )
         return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
 
     def step4_blockwise_distill(self, state, source_block, target_block=None, cache=None, **kwargs):

@@ -355,43 +355,46 @@ def absorb_output_residual(
             target.g_norm.weight.copy_(weight)
             target.g_norm.bias.copy_(bias)
 
-    def residual_batches():
-        for raw, inputs, expected, _, weight in batches(stop=fit_stop):
+    def residual_batches(begin=0, stop=fit_stop, *, validation=None):
+        for raw, inputs, expected, _, weight in batches(begin, stop):
             prediction, features = readout(target, raw, *inputs)
             design = features.flatten(0, 1).to(target.o_proj.weight.dtype)
-            residual = (expected.float() - prediction.float()).flatten(0, 1)
+            expected = expected.flatten(0, 1).float()
+            residual = expected - prediction.flatten(0, 1).float()
+            if validation is not None:
+                validation.append((design, expected, expected.new_full((len(expected), 1), weight)))
             if weight != 1:
                 design, residual = design.float() * weight**0.5, residual * weight**0.5
             yield design, residual
 
     if validation_split is not None:
         projection = target.o_proj.weight
-        gram, cross = streaming_normal_equations(residual_batches())
+        gram_tr, cross_tr = streaming_normal_equations(residual_batches())
         validation = []
-        for raw, inputs, expected, _, weight in batches(begin=validation_split):
-            _, features = readout(target, raw, *inputs)
-            validation.append(
-                (
-                    features.flatten(0, 1).to(projection),
-                    expected.flatten(0, 1).float(),
-                    expected.new_full((expected.shape[0] * expected.shape[1], 1), weight),
-                )
-            )
+        gram_va, cross_va = streaming_normal_equations(
+            residual_batches(fit_stop, len(hidden), validation=validation)
+        )
         design, expected, weights = (torch.cat(parts) for parts in zip(*validation, strict=True))
-        energy = (expected.square() * weights).sum().clamp_min(1e-12)
+        ch_rms = (
+            (expected.square() * weights).sum(0, keepdim=True)
+            .div(weights.sum().clamp_min(1e-12)).sqrt().clamp_min(1e-4)
+        )
+        norm_expected = expected / ch_rms
+        energy = (norm_expected.square() * weights).sum().clamp_min(1e-12)
 
         def score(weight):
-            prediction = F.linear(design, weight).float()
-            return (((prediction - expected).square() * weights).sum() / energy).item()
+            prediction = F.linear(design, weight).float() / ch_rms
+            return (((prediction - norm_expected).square() * weights).sum() / energy).item()
 
         baseline = best_error = score(projection)
         best_weight = best_ridge = best_width = None
-        widths = (gram.shape[-1],) if active_width is None else (active_width, gram.shape[-1])
+        full_width = gram_tr.shape[-1]
+        widths = (full_width,) if active_width is None else (active_width, full_width)
         for width in widths:
             # The restricted solve can retain the narrow model's fitted projection.
             for ridge in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0):
                 correction = solve_normal_equations(
-                    gram[:width, :width], cross[:width], ridge_factor=ridge
+                    gram_tr[:width, :width], cross_tr[:width], ridge_factor=ridge
                 )
                 weight = projection.clone()
                 weight[:, :width].copy_(projection[:, :width].float() + correction)
@@ -400,7 +403,18 @@ def absorb_output_residual(
                     best_weight, best_error, best_ridge = weight, error, ridge
                     best_width = width
         if best_weight is not None:
-            projection.copy_(best_weight)
+            width = best_width
+            correction = solve_normal_equations(
+                gram_tr[:width, :width] + gram_va[:width, :width],
+                cross_tr[:width] + cross_va[:width],
+                ridge_factor=best_ridge,
+            )
+            refit = (projection[:, :width].float() + correction).to(projection)
+            if torch.isfinite(refit).all():
+                projection[:, :width].copy_(refit)
+            else:
+                projection.copy_(best_weight)
+        # Report the validation scores used for selection before the full-calibration refit.
         return {
             "projected_nmse_before_output": baseline,
             "projected_nmse_after": best_error,
