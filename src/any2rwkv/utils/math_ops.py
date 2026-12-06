@@ -20,8 +20,8 @@ def least_squares(design: torch.Tensor, target: torch.Tensor, *, ridge_factor=1e
     return torch.linalg.solve(gram, design.T @ target).T
 
 
-def streaming_least_squares(batches, *, ridge_factor=1e-6):
-    """Fit output-by-input weights from an iterator of design and target row batches."""
+def streaming_normal_equations(batches):
+    """Accumulate the FP32 Gram and cross-product matrices from row batches."""
     gram = cross = None
     for design, target in batches:
         design, target = design.float(), target.float()
@@ -34,9 +34,19 @@ def streaming_least_squares(batches, *, ridge_factor=1e-6):
         else:
             gram.baddbmm_(transposed, design)
             cross.baddbmm_(transposed, target)
-    diagonal = gram.diagonal(dim1=-2, dim2=-1)
+    return gram, cross
+
+
+def solve_normal_equations(gram, cross, *, ridge_factor=1e-6):
+    regularized = gram.clone()
+    diagonal = regularized.diagonal(dim1=-2, dim2=-1)
     diagonal.add_(diagonal.mean(-1, keepdim=True).clamp_min(1.0) * ridge_factor)
-    return torch.linalg.solve_ex(gram, cross).result.transpose(-1, -2)
+    return torch.linalg.solve_ex(regularized, cross).result.transpose(-1, -2)
+
+
+def streaming_least_squares(batches, *, ridge_factor=1e-6):
+    """Fit output-by-input weights from an iterator of design and target row batches."""
+    return solve_normal_equations(*streaming_normal_equations(batches), ridge_factor=ridge_factor)
 
 
 def streaming_channel_affine(batches):

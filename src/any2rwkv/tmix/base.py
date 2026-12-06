@@ -6,7 +6,13 @@ import torch
 import torch.nn.functional as F
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention, load_flash_rwkv2
 
-from ..utils.math_ops import least_squares, streaming_channel_affine, streaming_least_squares
+from ..utils.math_ops import (
+    least_squares,
+    solve_normal_equations,
+    streaming_channel_affine,
+    streaming_least_squares,
+    streaming_normal_equations,
+)
 from ..utils.metrics import ErrorReport
 from ..utils.protocols import BlockSurgeon, DistillConfig, TIntermediate, TSource, fit_outputs
 
@@ -308,25 +314,35 @@ def absorb_output_residual(
     norm_target=None,
     fit_norm=False,
     ridge_factor=1e-6,
+    validation_split=None,
+    active_width=None,
+    reference_hidden=None,
 ):
     """Fit the output residual using batch-local features and accumulated normal equations."""
 
-    def batches():
-        for start in range(0, len(hidden), batch_size):
-            part = slice(start, start + batch_size)
+    fit_stop = len(hidden) if validation_split is None else validation_split
+
+    def batches(begin=0, stop=len(hidden)):
+        for start in range(begin, stop, batch_size):
+            part = slice(start, min(start + batch_size, stop))
             first = None if v_first is None else v_first[part]
-            raw, inputs = wkv_features(target, hidden[part], first)
-            expected = teacher(hidden[part]) if callable(teacher) else teacher[part]
-            if fit_norm:
-                expected, desired_norm = expected
-            else:
-                desired_norm = None if norm_target is None else norm_target[part]
-            yield raw, inputs, expected, desired_norm
+            prefixes = [(hidden[part], first, 1.0)]
+            if reference_hidden is not None:
+                # The teacher prefix is the reference for both local and propagated metrics.
+                prefixes.insert(0, (reference_hidden[part], None, 2.0))
+            for inputs, first, weight in prefixes:
+                raw, features = wkv_features(target, inputs, first)
+                expected = teacher(inputs) if callable(teacher) else teacher[part]
+                if fit_norm:
+                    expected, desired_norm = expected
+                else:
+                    desired_norm = None if norm_target is None else norm_target[part]
+                yield raw, features, expected, desired_norm, weight
 
     if fit_norm or norm_target is not None:
 
         def channel_batches():
-            for raw, _, _, desired in batches():
+            for raw, _, _, desired, _ in batches(stop=fit_stop):
                 flat = _unscale_raw(target, raw.float()).reshape(-1, target.tmix_hidden_size)
                 group = F.group_norm(flat, target.num_heads, eps=target.g_norm.eps)
                 yield group, desired, None
@@ -340,12 +356,58 @@ def absorb_output_residual(
             target.g_norm.bias.copy_(bias)
 
     def residual_batches():
-        for raw, inputs, expected, _ in batches():
+        for raw, inputs, expected, _, weight in batches(stop=fit_stop):
             prediction, features = readout(target, raw, *inputs)
-            yield (
-                features.flatten(0, 1).to(target.o_proj.weight.dtype),
-                (expected.float() - prediction.float()).flatten(0, 1),
+            design = features.flatten(0, 1).to(target.o_proj.weight.dtype)
+            residual = (expected.float() - prediction.float()).flatten(0, 1)
+            if weight != 1:
+                design, residual = design.float() * weight**0.5, residual * weight**0.5
+            yield design, residual
+
+    if validation_split is not None:
+        projection = target.o_proj.weight
+        gram, cross = streaming_normal_equations(residual_batches())
+        validation = []
+        for raw, inputs, expected, _, weight in batches(begin=validation_split):
+            _, features = readout(target, raw, *inputs)
+            validation.append(
+                (
+                    features.flatten(0, 1).to(projection),
+                    expected.flatten(0, 1).float(),
+                    expected.new_full((expected.shape[0] * expected.shape[1], 1), weight),
+                )
             )
+        design, expected, weights = (torch.cat(parts) for parts in zip(*validation, strict=True))
+        energy = (expected.square() * weights).sum().clamp_min(1e-12)
+
+        def score(weight):
+            prediction = F.linear(design, weight).float()
+            return (((prediction - expected).square() * weights).sum() / energy).item()
+
+        baseline = best_error = score(projection)
+        best_weight = best_ridge = best_width = None
+        widths = (gram.shape[-1],) if active_width is None else (active_width, gram.shape[-1])
+        for width in widths:
+            # The restricted solve can retain the narrow model's fitted projection.
+            for ridge in (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0):
+                correction = solve_normal_equations(
+                    gram[:width, :width], cross[:width], ridge_factor=ridge
+                )
+                weight = projection.clone()
+                weight[:, :width].copy_(projection[:, :width].float() + correction)
+                error = score(weight)
+                if error < best_error:
+                    best_weight, best_error, best_ridge = weight, error, ridge
+                    best_width = width
+        if best_weight is not None:
+            projection.copy_(best_weight)
+        return {
+            "projected_nmse_before_output": baseline,
+            "projected_nmse_after": best_error,
+            "projected_output_adopted": best_weight is not None,
+            "projected_output_ridge_factor": best_ridge,
+            "projected_output_input_width": best_width,
+        }
 
     if (
         hidden.shape[0] <= batch_size

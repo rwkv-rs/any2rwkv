@@ -79,11 +79,12 @@ def _validation_count(count, fraction):
     return min(count - 1, max(1, int(count * fraction))) if count > 1 and fraction else 0
 
 
-def _gqa_recall(mixer, *, verify_reference=False):
+def _gqa_recall(mixer, *, verify_reference=False, bank_width=None):
     return evaluate_gqa_recall(
         mixer,
         use_flash=mixer.w0.is_cuda and mixer.w0.dtype == torch.bfloat16,
         verify_reference=verify_reference,
+        bank_width=bank_width,
     )
 
 
@@ -1002,7 +1003,9 @@ def convert_qwen35(
                 if not gdn and min_gqa_recall is not None:
                     metrics = entry.get("gqa_recall")
                     if metrics is None:
-                        metrics = _gqa_recall(layer.tmix, verify_reference=True)
+                        metrics = _gqa_recall(
+                            layer.tmix, verify_reference=True, bank_width=mixer.o_proj.in_features,
+                        )
                         entry["gqa_recall"] = metrics
                     require_gqa_acceptance(metrics, min_gqa_recall)
             else:
@@ -1011,6 +1014,15 @@ def convert_qwen35(
                     print(f"Converting layer {index:02d} {entry['source_tmix']}", flush=True)
                 math_hidden = normalized[math_train]
                 student_inputs = layer.input_layernorm(student_hidden[math_train])
+                absorb_kwargs = {
+                    "v_first": None if first is None else first[math_train],
+                    "batch_size": batch_size,
+                }
+                if (
+                    mode == "init_only" and not gdn
+                    and mixer_config.tmix_hidden_size > mixer.o_proj.in_features
+                ):
+                    absorb_kwargs["reference_calibration"] = math_hidden
                 layer.tmix, result = surgeon.run(
                     mixer,
                     math_hidden,
@@ -1020,10 +1032,7 @@ def convert_qwen35(
                     batch_iter=normalized[train].split(intra_batch_size) if intra_config else None,
                     val_iter=normalized[validation].split(intra_batch_size) if count else None,
                     absorb_calibration=student_inputs,
-                    absorb_kwargs={
-                        "v_first": None if first is None else first[math_train],
-                        "batch_size": batch_size,
-                    },
+                    absorb_kwargs=absorb_kwargs,
                     metric_calibration=normalized[validation] if count else None,
                     intra_config=intra_config,
                     block_config=block_config,
@@ -1043,7 +1052,9 @@ def convert_qwen35(
                 entry["cmix"] = _progress(cmix.progress["final"])
                 entry["errors"] = [value.to_dict() for value in result.reports]
                 if not gdn and (keep_gdn or min_gqa_recall is not None):
-                    entry["gqa_recall"] = _gqa_recall(layer.tmix, verify_reference=True)
+                    entry["gqa_recall"] = _gqa_recall(
+                        layer.tmix, verify_reference=True, bank_width=mixer.o_proj.in_features,
+                    )
                     if min_gqa_recall is not None:
                         try:
                             require_gqa_acceptance(entry["gqa_recall"], min_gqa_recall)

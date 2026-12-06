@@ -155,6 +155,8 @@ def test_hybrid_roundtrip_and_cache(variant, device, tmp_path):
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     source = tiny_qwen(variant, layers=4).to(device, dtype=dtype)
     width = source.config.num_attention_heads * source.config.head_dim
+    widened = Qwen35RWKVConfig(source.config, keep_gdn=True, gqa_tmix_hidden_size=2 * width)
+    assert widened.get_rwkv_config(1).gate_low_rank_dim == width
     ids = torch.tensor([[3, 4, 5, 6], [5, 6, 7, 8]], device=device)
     model, report = convert_qwen35(
         source, calibration_ids=ids, keep_gdn=True, gqa_tmix_hidden_size=2 * width,
@@ -164,6 +166,7 @@ def test_hybrid_roundtrip_and_cache(variant, device, tmp_path):
     assert model.config.rwkv_layer_configs[0::2] == [None, None]
     assert model.config.rwkv_config["tmix_hidden_size"] == 2 * width
     assert [entry["index"] for entry in report["layers"] if entry.get("retained")] == [0, 2]
+    assert report["layers"][1]["errors"][0]["metrics"]["E4_11823_adopted"]
     assert all(
         model.model.layers[i].tmix is source.model.layers[i].linear_attn
         for i in (0, 2)

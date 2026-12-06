@@ -121,6 +121,12 @@ class Qwen35RWKVConfig(PreTrainedConfig):
                 "gate_low_rank_dim": gqa_width if self.keep_gdn else geometry.tmix_hidden_size,
             }
             gqa_config = gqa_base | gqa_overrides
+            if (
+                gqa_tmix_hidden_size is not None
+                and gqa_tmix_hidden_size > gqa_width
+                and gqa_gate_low_rank_dim is None
+            ):
+                gqa_config["gate_low_rank_dim"] = gqa_width
             gdn_config = defaults if shared_config else defaults | {
                 "head_size": 128,
                 "gate_low_rank_dim": 2 * geometry.tmix_hidden_size,

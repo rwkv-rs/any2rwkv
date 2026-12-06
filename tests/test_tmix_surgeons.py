@@ -465,7 +465,10 @@ def test_widened_gqa_dynamic_controls_and_readout(gate_rank, monkeypatch):
     init = state.reports[0].metrics
     assert init["E4_11823_adopted"]
     assert init["E3_complementary_basis_adopted"]
-    assert init["E4_affine_nmse"] < init["E4_static_affine_nmse"]
+    assert init["E4_affine_nmse"] == pytest.approx(init["E4_static_affine_nmse"])
+    torch.testing.assert_close(target.o_proj.weight[:, :128], source.o_proj.weight)
+    assert target.o_proj.weight[:, 128:].count_nonzero() == 0
+    assert target.g1[:, 128:].count_nonzero() == target.g2[128:].count_nonzero() == 0
     assert all(getattr(target, name).count_nonzero() for name in ("w1", "w2", "a1", "a2"))
     assert not torch.equal(target.w0.flatten()[:128], target.w0.flatten()[128:])
     parts = prepare_wkv(target, hidden, None)
@@ -485,17 +488,22 @@ def test_widened_gqa_dynamic_controls_and_readout(gate_rank, monkeypatch):
     assert final.module.o_proj.weight.shape == (32, 256)
     readout_metrics = final.reports[-1].metrics
     assert readout_metrics["projected_nmse_after"] <= readout_metrics["projected_nmse_before"]
+    assert readout_metrics["projected_output_input_width"] == 256
     assert (rwkv_reference(final.module, hidden)[0] - teacher).square().mean() < before
     assert surgeon.step5_collect_metrics(source, final.module, hidden).metrics["tmix_nmse"] < 1
 
     original = target.o_proj.weight.clone()
 
-    def unstable_solve(target, *args, **kwargs):
-        target.o_proj.weight.fill_(10000)
+    tried_ridges = []
 
-    monkeypatch.setattr("any2rwkv.tmix.gqa2rwkv.absorb_output_residual", unstable_solve)
+    def unstable_solve(gram, cross, *, ridge_factor):
+        tried_ridges.append(ridge_factor)
+        return cross.T.new_full((cross.shape[-1], gram.shape[-1]), float("nan"))
+
+    monkeypatch.setattr("any2rwkv.tmix.base.solve_normal_equations", unstable_solve)
     rejected = surgeon.step3_absorb_error(state, source, hidden)
     assert not rejected.reports[-1].metrics["projected_output_adopted"]
+    assert tried_ridges == [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]
     torch.testing.assert_close(target.o_proj.weight, original, atol=0, rtol=0)
 
     rejecting = GQA2RWKVSurgeon(target_config=config, min_recall=1.0)

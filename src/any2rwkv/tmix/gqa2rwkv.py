@@ -352,10 +352,45 @@ def _fit_head_logits(design, probability, weight):
     return fit[:, 0, 0], fit[:, 0, 1:].T
 
 
+def _readout_inputs(target, raw, r, k, v, gate):
+    shape = (target.num_heads, target.head_size)
+    group = F.group_norm(
+        raw.reshape(-1, target.tmix_hidden_size).float(),
+        target.num_heads, eps=target.g_norm.eps,
+    ).reshape_as(gate)
+    return group, (r.float() * k.float()).unflatten(-1, shape), v.float(), gate.float()
+
+
+def _shortcut(target, rk, value):
+    return ((rk * target.r_k.float()).sum(-1, keepdim=True)
+            * value.reshape_as(rk)).flatten(-2)
+
+
+def _boundary(target, group, rk, value):
+    affine = group * target.g_norm.weight.float() + target.g_norm.bias.float()
+    return affine.to(target.g_norm.weight).float() + _shortcut(target, rk, value)
+
+
+def _fit_shortcut(target, batches):
+    def equations():
+        shape = (target.num_heads, target.head_size)
+        for group, rk, value, gate, expected in batches:
+            gated_value = (value * gate).reshape(-1, *shape).transpose(0, 1)
+            rows = gated_value.square().sum(-1, keepdim=True).clamp_min(1e-12).sqrt()
+            residual = expected - _boundary(target, group, rk, value) * gate
+            residual = residual.reshape(-1, *shape).transpose(0, 1)
+            yield rk.reshape(-1, *shape).transpose(0, 1) * rows, (
+                (gated_value * residual).sum(-1, keepdim=True) / rows
+            )
+
+    return target.r_k.float() + streaming_least_squares(equations()).squeeze(1)
+
+
 def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
     q_heads, kv_heads, width = _geometry(source)
     repeats = q_heads // kv_heads
     banks, size = scaffold.banks, target.head_size
+    channels = q_heads * width
     split = calibration_fit_split(hidden, width)
     train, validation = slice(None, split), slice(split, None)
     q, k, _, _, qr, kr, v, gate = _parts(source, hidden, scaffold.rotary)
@@ -375,28 +410,29 @@ def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
         weights.append(weight)
         inputs.append(raw)
 
-    target.v_proj.weight.copy_(v_weight.flatten(0, 1).repeat(banks, 1))
-    target.o_proj.weight.copy_(source.o_proj.weight.repeat(1, banks) / banks)
+    v_weight = v_weight.flatten(0, 1)
+    target.v_proj.weight.copy_(v_weight.repeat(banks, 1))
+    target.o_proj.weight.zero_()
+    target.o_proj.weight[:, :channels].copy_(source.o_proj.weight)
     if gate is not None:
-        channels = q_heads * width
         if target.g1.shape[1] < channels:
             raise ValueError("The GQA sigmoid gate requires at least one source bank of gate rank")
-        gate_banks = min(banks, target.g1.shape[1] // channels)
+        target.g1[:, :channels].copy_(q_weight[:, width:].reshape(channels, -1).T)
         target.g2.zero_()
         for bank in range(banks):
-            rows = slice((bank % gate_banks) * channels, (bank % gate_banks + 1) * channels)
             columns = slice(bank * channels, (bank + 1) * channels)
-            target.g1[:, rows].copy_(q_weight[:, width:].reshape(channels, -1).T)
-            target.g2[rows, columns].diagonal().fill_(1)
+            target.g2[:channels, columns].diagonal().fill_(1)
 
     target.a0.fill_(-4)
     generator = torch.Generator().manual_seed(42)
     for matrix in (target.w1, target.a1):
         matrix.copy_(torch.randn(matrix.shape, generator=generator, dtype=torch.float32) * 0.01)
 
+    length = hidden.shape[1]
+    fit_dynamic = dynamic_init and length > 1 and (split is not None or banks > 1)
     identity = torch.eye(width, device=hidden.device).expand(q_heads, -1, -1)
     candidates = [(identity, identity)]
-    if split is not None:
+    if split is not None or fit_dynamic:
         q_fit, k_fit = (
             _fit_features(static[train], rotated[train])
             for static, rotated in zip(inputs, (qr, kr), strict=True)
@@ -408,7 +444,6 @@ def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
             candidates.append((left * scale, right.transpose(-1, -2) * scale))
 
     # Cache teacher outputs and fit controls from exact causal probabilities in small batches.
-    length = hidden.shape[1]
     causal = torch.ones(length, length, device=hidden.device, dtype=torch.bool).tril()
     features, probabilities = [], []
     mass_log = torch.zeros(q_heads * (width // size), device=hidden.device)
@@ -426,7 +461,7 @@ def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
             )
             mass = (q_feature * k_feature.cumsum(2)).sum(-1)
             mass_log += mass.clamp_min(1e-30).log().sum((0, 2))
-            if dynamic_init and split is not None:
+            if fit_dynamic:
                 probabilities.append(_prefix_write_probability(probability[:train_rows]))
     scaffold.denominator_gauge = (mass_log / (len(hidden[train]) * length)).exp().repeat(banks)
     features = torch.cat(features)
@@ -443,114 +478,177 @@ def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
             projection.weight.copy_((mapping.transpose(-1, -2) @ weight).flatten(0, 2))
         scaffold.q_map, scaffold.k_map = maps
 
+    def batches(part):
+        for start in range(part.start or 0, part.stop or len(hidden), 2):
+            batch = slice(start, min(start + 2, part.stop or len(hidden)))
+            raw, inputs = wkv_features(target, hidden[batch])
+            yield batch, raw, inputs
+
     def affine_batches():
-        for start in range(0, len(hidden[train]), 2):
-            part = slice(start, min(start + 2, len(hidden[train])))
-            raw, _ = wkv_features(target, hidden[part])
+        for part, raw, _ in batches(train):
             group = F.group_norm(
                 raw.reshape(-1, target.tmix_hidden_size).float(),
                 target.num_heads, eps=target.g_norm.eps,
             )
             yield group, features[part].repeat(1, 1, banks), None
 
-    def score():
+    def shortcut_batches():
+        for part, raw, inputs in batches(train):
+            yield *_readout_inputs(target, raw, *inputs), gated[part].repeat(1, 1, banks)
+
+    def score(first_bank=0, stop_bank=1):
         squared_error = hidden.new_zeros((), dtype=torch.float32)
-        for start in range(0 if split is None else split, len(hidden), 2):
-            part = slice(start, start + 2)
-            raw, inputs = wkv_features(target, hidden[part])
-            prediction, _ = readout(target, raw, *inputs)
-            squared_error += (prediction.float() - teacher[part].float()).square().sum()
-        return (squared_error / teacher[validation].float().square().sum().clamp_min(1e-12)).item()
+        for part, raw, inputs in batches(validation):
+            _, actual = readout(target, raw, *inputs)
+            actual = actual.unflatten(-1, (banks, channels))[..., first_bank:stop_bank, :]
+            prediction = source.o_proj(actual.to(source.o_proj.weight))
+            residual = prediction.float() - teacher[part].unsqueeze(-2).float()
+            squared_error += residual.square().sum()
+        return (squared_error / (
+            (stop_bank - first_bank) * teacher[validation].float().square().sum().clamp_min(1e-12)
+        )).item()
 
-    best, best_error = None, math.inf
-    best_indices, best_beta, best_write = None, None, None
-    best_gain = None
+    def recall():
+        if target.hidden_size < size:
+            return 0.0
+        metrics = evaluate_gqa_recall(
+            target, (1024,), use_flash=hidden.is_cuda and hidden.dtype == torch.bfloat16,
+            bank_width=channels,
+        )
+        return metrics.get("bank_0_recall_1024_hit_at_1", metrics["recall_1024_hit_at_1"])
+
+    def fit_affine(first_bank):
+        weight, bias = streaming_channel_affine(affine_batches())
+        active = slice(first_bank * channels, None)
+        target.g_norm.weight[active].copy_(weight[active])
+        target.g_norm.bias[active].copy_(bias[active])
+
+    def fit_shortcut(error, first_bank, stop_bank, *, protect_recall=False):
+        if split is None:
+            return error
+        active = slice(first_bank * channels // size, stop_bank * channels // size)
+        original = target.r_k[active].clone()
+        fitted = _fit_shortcut(target, shortcut_batches())[active].to(target.r_k)
+        if not torch.isfinite(fitted).all():
+            return error
+        target.r_k[active].copy_(fitted)
+        candidate = score(first_bank, stop_bank)
+        if candidate < error:
+            if not protect_recall:
+                return candidate
+            after = recall()
+            target.r_k[active].copy_(original)
+            before = recall()
+            if before < 0.5 or after >= before:
+                target.r_k[active].copy_(fitted)
+                return candidate
+        target.r_k[active].copy_(original)
+        return error
+
+    def checkpoint():
+        return {name: value.clone() for name, value in target.state_dict().items()}
+
+    static, static_error, static_index = None, math.inf, 0
+    for index in range(len(candidates) if split is not None else 1):
+        assign_maps((index,) * banks)
+        target.r_k.zero_()
+        fit_affine(0)
+        error = fit_shortcut(score(), 0, 1, protect_recall=True)
+        if static is None or (error < static_error and (accept is None or accept(target))):
+            static, static_error, static_index = checkpoint(), error, index
+    target.load_state_dict(static)
+
+    # In the widened model the first bank is the complete narrow static initializer.
+    first_fast = int(banks > 1)
+    static_indices = (static_index,) * banks
+    if banks > 1 and len(candidates) > 1:
+        static_indices = (static_index,) + tuple(
+            (static_index + bank) % len(candidates) for bank in range(1, banks)
+        )
+    assign_maps(static_indices)
+    if banks > 1:
+        fit_affine(first_fast)
+        fit_shortcut(score(first_fast, banks), first_fast, banks)
+    static = checkpoint()
+
+    best_beta = best_damping = best_write = dynamic_candidate_error = None
     centered_adopted = False
-
-    def try_candidate(indices, beta_scale=None, write_mode=None, gain=None):
-        nonlocal best, best_error, best_indices, best_beta, best_write, best_gain
-        assign_maps(indices)
-        affine = streaming_channel_affine(affine_batches())
-        target.g_norm.weight.copy_(affine[0])
-        target.g_norm.bias.copy_(affine[1])
-        error = score()
-        if best is None or (
-            math.isfinite(error) and error < best_error and (accept is None or accept(target))
-        ):
-            best = {name: value.clone() for name, value in target.state_dict().items()}
-            best_error = error
-            best_indices, best_beta, best_write = indices, beta_scale, write_mode
-            best_gain = gain
-            return True
-        return False
-
-    for index in range(len(candidates)):
-        try_candidate((index,) * banks)
-    static_error = best_error
-    static_indices = best_indices
-
-    if probabilities and length > 1:
-        # The first prefix has p=1 by definition and carries no retention information.
+    best_indices, best_error = static_indices, static_error
+    if fit_dynamic:
+        # The initial prefixes have high diagonal mass even for uniform attention.
+        start = min(32, length // 4) if length >= 8 else 1
         write_probability = torch.cat(probabilities).transpose(1, 2)
-        alpha = (1 - write_probability[:, 1:].flatten(0, 1)).clamp_min(1e-6)
-        exponents = alpha.new_tensor([1.0] + [0.25 ** bank for bank in range(1, banks)])
-        retention = alpha.unsqueeze(1).pow(exponents[None, :, None]).flatten(1)
-        decay = (-retention.log() / target.config.decay_scale).clamp(1e-4, 0.99)
-        controls = hidden[train, 1:].float().flatten(0, 1)
+        alpha = (1 - write_probability[:, start:].flatten(0, 1)).clamp_min(1e-6)
+        controls = hidden[train, start:].float().flatten(0, 1)
         w_basis = _control_basis(controls, target.w1.shape[1]).to(target.w1)
         a_basis = (
             w_basis[:, :target.a1.shape[1]] if target.a1.shape[1] <= w_basis.shape[1]
             else _control_basis(controls, target.a1.shape[1]).to(target.a1)
         )
-        w0, w2 = _fit_head_logits(
-            (controls @ w_basis.float()).tanh(), decay,
-            (retention * decay * (1 - decay)).sqrt(),
-        )
+        w_design = (controls @ w_basis.float()).tanh()
         a_design = controls @ a_basis.float()
-        a_decay = (1 - retention)
-        layouts = [static_indices]
-        if len(candidates) > 1 and banks > 1:
-            layouts.append((static_indices[0],) + (1 - static_indices[0],) * (banks - 1))
-        else:
-            layouts.extend((index,) * banks for index in range(len(candidates))
-                           if index != static_indices[0])
-        def copy_controls(bias, output, names):
-            getattr(target, names[0]).copy_(bias.repeat_interleave(width).reshape_as(target.w0))
-            getattr(target, names[1]).copy_(output.repeat_interleave(width, dim=-1))
+        active = slice(first_fast * channels, None)
+        target.w1.copy_(w_basis)
+        target.a1.copy_(a_basis)
+        target.r_k[first_fast * channels // size:].zero_()
 
+        def copy_controls(bias, output, bias_parameter, projection):
+            bias_parameter.flatten()[active].copy_(bias.repeat_interleave(width))
+            projection[:, active].copy_(output.repeat_interleave(width, dim=-1))
+
+        dynamic, dynamic_error = None, math.inf
+        dynamic_indices = static_indices
+        dynamic_beta = dynamic_damping = dynamic_write = dynamic_gain = None
+        layouts = (static_indices,) if banks > 1 else tuple(
+            (index,) for index in range(len(candidates))
+        )
+        # A narrow control fit can still seed the unused banks without a validation split.
+        dampings, beta_scales, write_modes = (
+            ((0.5,), (1.0,), (True,)) if split is None
+            else ((0.2, 0.5, 1.0), (0.5, 1.0, 2.0), (False, True))
+        )
         for indices in layouts:
             assign_maps(indices)
             key_norm = torch.cat([
-                _linear_features(inputs[1][train, :, 1:], mapping)
+                _linear_features(inputs[1][train, :, start:], mapping)
                 .unflatten(-1, (-1, size)).norm(dim=-1)
-                for mapping in scaffold.k_map.unbind(0)
-            ], dim=1).transpose(1, 2).reshape(-1, target.num_heads)
-            target.w1.copy_(w_basis)
-            target.a1.copy_(a_basis)
-            copy_controls(w0, w2, ("w0", "w2"))
-            for beta_scale in (0.5, 1.0, 2.0):
-                beta = (beta_scale * a_decay).clamp(1e-3, 0.99)
-                erase = (retention * beta).clamp(1e-4, 0.99)
-                a0, a2 = _fit_head_logits(a_design, erase, (erase * (1 - erase)).sqrt())
-                copy_controls(a0, a2, ("a0", "a2"))
-                beta = beta.repeat_interleave(width // size, dim=-1)
-                erase = erase.repeat_interleave(width // size, dim=-1)
-                for write_mode in ("value_scale", "erase_scaled"):
-                    # Align the norm of the RWKV write key with beta times a unit key.
-                    use_erase = write_mode == "erase_scaled"
-                    key = key_norm * erase if use_erase else key_norm
-                    scale = (key * beta).sum(0) / key.square().sum(0).clamp_min(1e-12)
-                    target.k_a.fill_(int(use_erase))
-                    target.v_proj.weight.copy_(
-                        v_weight.flatten(0, 1).repeat(banks, 1)
-                        * scale.repeat_interleave(size)[:, None]
-                    )
-                    try_candidate(indices, beta_scale, write_mode, scale)
+                for mapping in scaffold.k_map[first_fast:]
+            ], dim=1).transpose(1, 2).reshape(len(controls), -1)
+            for damping in dampings:
+                exponents = alpha.new_tensor(
+                    [damping * 2**bank for bank in range(banks - first_fast)]
+                )
+                retention = alpha.unsqueeze(1).pow(exponents[None, :, None]).flatten(1)
+                decay = (-retention.log() / target.config.decay_scale).clamp(1e-4, 0.99)
+                w0, w2 = _fit_head_logits(w_design, decay, (retention * decay * (1 - decay)).sqrt())
+                copy_controls(w0, w2, target.w0, target.w2)
+                for beta_scale in beta_scales:
+                    beta = (beta_scale * (1 - retention)).clamp(1e-3, 0.99)
+                    erase = (retention * beta).clamp(1e-4, 0.99)
+                    a0, a2 = _fit_head_logits(a_design, erase, (erase * (1 - erase)).sqrt())
+                    copy_controls(a0, a2, target.a0, target.a2)
+                    beta = beta.repeat_interleave(width // size, dim=-1)
+                    erase = erase.repeat_interleave(width // size, dim=-1)
+                    for use_erase in write_modes:
+                        key = key_norm * erase if use_erase else key_norm
+                        scale = (key * beta).sum(0) / key.square().sum(0).clamp_min(1e-12)
+                        target.k_a.flatten()[active].fill_(int(use_erase))
+                        target.v_proj.weight[active].copy_(
+                            v_weight.repeat(banks - first_fast, 1)
+                            * scale.repeat_interleave(size)[:, None]
+                        )
+                        fit_affine(first_fast)
+                        error = score(first_fast, banks)
+                        if error < dynamic_error:
+                            dynamic, dynamic_error = checkpoint(), error
+                            dynamic_indices, dynamic_beta = indices, beta_scale
+                            dynamic_damping, dynamic_gain = damping, scale
+                            dynamic_write = "erase_scaled" if use_erase else "value_scale"
 
-        if best_beta is not None:
-            target.load_state_dict(best)
-            # RWKV banks are independent. Regress the previous teacher value EMA
-            # onto the current input for the centered write in the first bank.
+        if dynamic is not None:
+            target.load_state_dict(dynamic)
+            assign_maps(dynamic_indices)
+            # Center the write in the first adaptive bank using the previous teacher EMA.
             teacher_values = v[train].transpose(1, 2)
             mean = torch.zeros_like(teacher_values[:, 0])
             previous_means = []
@@ -559,15 +657,40 @@ def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
             ):
                 previous_means.append(mean)
                 mean = mean.lerp(value, probability.unsqueeze(-1))
-            ema = torch.stack(previous_means[1:], dim=1).reshape(len(controls), -1)
+            ema = torch.stack(previous_means[start:], dim=1).reshape(len(controls), -1)
             basis = w_basis.float()
-            mean_projection = least_squares(controls @ basis, ema) @ basis.T
-            centered = v_weight.flatten(0, 1).float() - mean_projection
-            gain = best_gain[:q_heads * (width // size)].repeat_interleave(size)
-            target.v_proj.weight[:q_heads * width].copy_(centered * gain[:, None])
-            centered_adopted = try_candidate(best_indices, best_beta, best_write, best_gain)
+            centered = v_weight.float() - least_squares(controls @ basis, ema) @ basis.T
+            gain = dynamic_gain[:channels // size].repeat_interleave(size)
+            target.v_proj.weight[first_fast * channels:(first_fast + 1) * channels].copy_(
+                centered * gain[:, None]
+            )
+            fit_affine(first_fast)
+            centered_error = score(first_fast, banks)
+            centered_adopted = centered_error < dynamic_error
+            if centered_adopted:
+                dynamic_error = centered_error
+            else:
+                target.load_state_dict(dynamic)
 
-    target.load_state_dict(best)
+            dynamic_error = fit_shortcut(dynamic_error, first_fast, banks)
+            dynamic_candidate_error = dynamic_error
+            adopted = (banks > 1 or dynamic_error < static_error) and (
+                accept is None or accept(target)
+            )
+            if adopted and banks == 1:
+                after = recall()
+                dynamic = checkpoint()
+                target.load_state_dict(static)
+                before = recall()
+                target.load_state_dict(dynamic)
+                adopted = before < 0.5 or after >= before
+            if adopted:
+                best_error = score() if banks > 1 else dynamic_error
+                best_indices, best_beta = dynamic_indices, dynamic_beta
+                best_damping, best_write = dynamic_damping, dynamic_write
+            else:
+                target.load_state_dict(static)
+
     assign_maps(best_indices)
     return {
         "E3_bilinear_svd_adopted": bool(best_indices[0]),
@@ -575,17 +698,18 @@ def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
         "E4_static_affine_nmse": static_error,
         "E4_affine_nmse": best_error,
         "E4_11823_adopted": best_beta is not None,
+        "E4_11823_decay_damping": best_damping,
+        "E4_11823_candidate_nmse": dynamic_candidate_error,
         "E4_11823_beta_scale": best_beta,
         "E4_11823_write_mode": best_write,
-        "E4_11823_centered_write_adopted": centered_adopted,
+        "E4_11823_centered_write_adopted": best_beta is not None and centered_adopted,
     }
 
 
-def _absorb_gqa_readout(target, hidden, teacher_features, v_first, batch_size, min_recall):
-    split = calibration_fit_split(hidden, max(target.g2.shape))
-    if split is None:
-        return {}
-    shape = (target.num_heads, target.head_size)
+def _absorb_gqa_readout(
+    target, hidden, teacher_features, projection, v_first, batch_size, min_recall, split, banks,
+):
+    width = target.tmix_hidden_size // banks
     train, validation = slice(0, split), slice(split, len(hidden))
 
     def batches(part):
@@ -593,129 +717,134 @@ def _absorb_gqa_readout(target, hidden, teacher_features, v_first, batch_size, m
             batch_part = slice(start, min(start + batch_size, part.stop))
             batch = hidden[batch_part]
             first = None if v_first is None else v_first[batch_part]
-            raw, (r, k, v, gate) = wkv_features(target, batch, first)
-            group = F.group_norm(
-                raw.reshape(-1, target.tmix_hidden_size).float(),
-                target.num_heads,
-                eps=target.g_norm.eps,
-            ).reshape_as(gate)
-            rk = (r.float() * k.float()).unflatten(-1, shape)
-            expected = teacher_features(batch)
-            expected = expected.repeat(1, 1, target.tmix_hidden_size // expected.shape[-1])
-            yield batch, group, rk, v.float(), gate.float(), expected
+            raw, inputs = wkv_features(target, batch, first)
+            expected = teacher_features(batch).repeat(1, 1, banks)
+            yield batch, *_readout_inputs(target, raw, *inputs), expected
 
-    def shortcut(rk, value):
-        return (
-            (rk * target.r_k.float())
-            .sum(-1, keepdim=True)
-            .mul(value.unflatten(-1, shape))
-            .flatten(-2)
-        )
-
-    def boundary(group, rk, value):
-        affine = group * target.g_norm.weight.float() + target.g_norm.bias.float()
-        return affine + shortcut(rk, value)
+    validation_batches = tuple(batches(validation))
+    expected_outputs = tuple(
+        projection(data[-1][..., :width].to(projection.weight)).float()
+        for data in validation_batches
+    )
+    projected_energy = sum(output.square().sum() for output in expected_outputs).clamp_min(1e-12)
+    feature_energy = sum(data[-1][..., :width].square().sum() for data in validation_batches)
+    feature_energy = feature_energy.clamp_min(1e-12)
 
     def error():
-        squared_errors, energies = [], []
-        for _, group, rk, value, gate, expected in batches(validation):
-            squared_errors.append((boundary(group, rk, value) * gate - expected).square().sum())
-            energies.append(expected.square().sum())
-        return (sum(squared_errors) / sum(energies).clamp_min(1e-12)).item()
+        per_bank = hidden.new_zeros(banks, dtype=torch.float32)
+        projected = hidden.new_zeros((), dtype=torch.float32)
+        for data, teacher in zip(validation_batches, expected_outputs, strict=True):
+            _, group, rk, value, gate, expected = data
+            actual = _boundary(target, group, rk, value) * gate
+            per_bank += (actual - expected).reshape(-1, banks, width).square().sum((0, 2))
+            output = target.o_proj(actual.to(target.o_proj.weight))
+            projected += (output.float() - teacher).square().sum()
+        return per_bank / feature_energy, (projected / projected_energy).item()
 
     def affine_batches():
         for _, group, rk, value, gate, expected in batches(train):
-            yield group, expected - shortcut(rk, value) * gate, gate
+            yield group, expected - _shortcut(target, rk, value) * gate, gate
 
-    def shortcut_batches():
-        for _, group, rk, value, gate, expected in batches(train):
-            gated_value = (value * gate).reshape(-1, *shape).transpose(0, 1)
-            rows = gated_value.square().sum(-1, keepdim=True).clamp_min(1e-12).sqrt()
-            residual = expected - boundary(group, rk, value) * gate
-            residual = residual.reshape(-1, *shape).transpose(0, 1)
-            yield (
-                rk.reshape(-1, *shape).transpose(0, 1) * rows,
-                ((gated_value * residual).sum(-1, keepdim=True) / rows),
-            )
+    gate_rows = target.g1.ne(0).any(0) | target.g2.ne(0).any(1)
+    gate_basis = target.g1[:, gate_rows].contiguous()
 
     def gate_batches():
         for batch, group, rk, value, gate, expected in batches(train):
             shifted = batch + (F.pad(batch[:, :-1], (0, 0, 1, 0)) - batch) * target.x_g
-            design = (shifted @ target.g1).float().sigmoid()
-            readout = boundary(group, rk, value)
+            design = (shifted @ gate_basis).float().sigmoid()
+            readout = _boundary(target, group, rk, value)
             residual = expected - readout * gate
             # Dampen inversion where the channel carries little information about its gate.
             scale = readout.square()
             damping = scale.mean((0, 1), keepdim=True).clamp_min(1e-8) * 0.1
             yield design.flatten(0, 1), (residual * readout / (scale + damping)).flatten(0, 1)
 
-    parameters = (target.g_norm.weight, target.g_norm.bias, target.r_k, target.g2)
-    originals = [parameter.clone() for parameter in parameters]
-    baseline = best = error()
-    metrics = {"pre_projection_before_nmse": baseline}
-    fits = (
-        ("g_norm", parameters[:2], lambda: streaming_channel_affine(affine_batches())),
-        (
-            "r_k",
-            (target.r_k,),
-            lambda: (target.r_k.float() + streaming_least_squares(shortcut_batches()).squeeze(1),),
-        ),
-        (
-            "g2",
-            (target.g2,),
-            lambda: (target.g2.float() + streaming_least_squares(gate_batches()).T,),
-        ),
-    )
-    for name, weights, fit in fits:
-        old = [weight.clone() for weight in weights]
-        values = [value.to(weight) for value, weight in zip(fit(), weights, strict=True)]
-        candidate = math.inf
-        if all(torch.isfinite(value).all() for value in values):
-            for weight, value in zip(weights, values, strict=True):
-                weight.copy_(value)
-            candidate = error()
-        if math.isfinite(candidate) and candidate < best:
-            best = candidate
-        else:
-            for weight, value in zip(weights, old, strict=True):
-                weight.copy_(value)
-        metrics[f"{name}_validation_nmse"] = best
+    def fit_gate():
+        # Keep unused columns of g1 outside the fit, including their constant sigmoid responses.
+        updated = target.g2.float().clone()
+        updated[gate_rows] += streaming_least_squares(gate_batches()).T
+        return (updated.T,)
 
-    if best < baseline and target.hidden_size >= target.head_size:
-        use_flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
-        distances = (1024,) if min_recall is None else (128, 256, 512, 1024)
-        candidate = evaluate_gqa_recall(target, distances, use_flash=use_flash)
-        fitted = [parameter.clone() for parameter in parameters]
-        for parameter, original in zip(parameters, originals, strict=True):
-            parameter.copy_(original)
-        before = evaluate_gqa_recall(target, distances, use_flash=use_flash)
+    def fit_shortcut():
+        return (_fit_shortcut(target, (data[1:] for data in batches(train))).flatten(),)
 
-        def preserves_recall(metrics):
-            return all(
-                metrics[name] >= max(value, min_recall or 0)
-                for name, value in before.items()
-                if name.startswith("recall_")
-            )
+    distances = (1024,) if min_recall is None else (128, 256, 512, 1024)
+    use_flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
 
-        if preserves_recall(candidate):
-            for parameter, value in zip(parameters, fitted, strict=True):
-                parameter.copy_(value)
-        else:
-            # Retain improvements from the normalization and shortcut when the gate lowers recall.
-            for parameter, value in zip(parameters[:3], fitted[:3], strict=True):
-                parameter.copy_(value)
-            candidate = evaluate_gqa_recall(target, distances, use_flash=use_flash)
-            if not preserves_recall(candidate):
-                for parameter, original in zip(parameters[:3], originals[:3], strict=True):
-                    parameter.copy_(original)
-            best = error()
-    metrics["pre_projection_after_nmse"] = best
+    def recall():
+        return evaluate_gqa_recall(target, distances, use_flash=use_flash, bank_width=width)
+
+    before_recall = recall() if target.hidden_size >= target.head_size else {}
+    protected = []
+    for bank in range(banks):
+        keys = [
+            f"bank_{bank}_recall_{distance}_hit_at_1" if banks > 1
+            else f"recall_{distance}_hit_at_1" for distance in distances
+        ]
+        protected.append([
+            key for key in keys if key in before_recall
+            and (min_recall is not None or before_recall[key] >= 0.5)
+        ])
+
+    best, projected = error()
+    active_banks = target.o_proj.weight.reshape(-1, banks, width).ne(0).any(dim=(0, 2)).tolist()
+    metrics = {
+        "pre_projection_before_nmse": best.mean().item(),
+        "projected_nmse_before": projected,
+    }
+    fits = [
+        ("g_norm", (target.g_norm.weight, target.g_norm.bias),
+         lambda: streaming_channel_affine(affine_batches())),
+        ("r_k", (target.r_k.flatten(),), fit_shortcut),
+    ]
+    if gate_basis.shape[1]:
+        fits.append(("g2", (target.g2.T,), fit_gate))
+
+    for name, parameters, fit in fits:
+        old = [parameter.clone() for parameter in parameters]
+        for parameter, value in zip(parameters, fit(), strict=True):
+            parameter.copy_(value)
+        candidate, _ = error()
+        keep = (candidate < best).tolist()
+
+        def restore(bank):
+            channels = slice(bank * width, (bank + 1) * width)
+            for parameter, original in zip(parameters, old, strict=True):
+                parameter[channels].copy_(original[channels])
+            keep[bank] = False
+
+        for bank, improved in enumerate(keep):
+            if not improved:
+                restore(bank)
+        if any(keep[bank] and keys for bank, keys in enumerate(protected)):
+            candidate_recall = recall()
+            for bank, keys in enumerate(protected):
+                if keep[bank] and any(
+                    candidate_recall[key] < max(before_recall[key], min_recall or 0) for key in keys
+                ):
+                    restore(bank)
+
+        candidate, candidate_projected = error()
+        if not candidate_projected <= projected:
+            for bank, active in enumerate(active_banks):
+                if keep[bank] and active:
+                    restore(bank)
+            candidate, candidate_projected = error()
+
+        best, projected = candidate, candidate_projected
+        metrics[f"{name}_validation_nmse"] = best.mean().item()
+        metrics[f"{name}_projected_validation_nmse"] = projected
+        metrics[f"{name}_adopted_banks"] = [bank for bank, adopted in enumerate(keep) if adopted]
+
+    metrics["pre_projection_after_nmse"] = best.mean().item()
+    metrics["projected_nmse_after_readout"] = projected
     return metrics
 
 
 @torch.no_grad()
 def evaluate_gqa_recall(
-    target, distances=(128, 256, 512, 1024), *, use_flash=False, verify_reference=False
+    target, distances=(128, 256, 512, 1024), *, use_flash=False, verify_reference=False,
+    bank_width=None,
 ):
     """Probe deterministic feature-space retrieval with live decay, erase and readout."""
     attn = getattr(target, "canonical", target)
@@ -732,7 +861,8 @@ def evaluate_gqa_recall(
     for distance in distances:
         length = distance + 16
         positions = torch.arange(length, device=device)
-        codes = (torch.arange(heads, device=device) * 7 + 3) % width
+        bank_heads = heads if bank_width is None else bank_width // width
+        codes = ((torch.arange(heads, device=device) % bank_heads) * 7 + 3) % width
         distractors = (codes[None] + 1 + positions[:, None] % (width - 1)) % width
         distractors[15] = codes
         q = F.one_hot(codes, width).float()[None, None].expand(1, length, -1, -1)
@@ -780,6 +910,9 @@ def evaluate_gqa_recall(
         recalled = (norm + shortcut) * gate[:, -1].reshape_as(norm)
         hit = recalled[..., 0] > recalled[..., 1:].amax(-1)
         metrics[f"recall_{distance}_hit_at_1"] = hit.float().mean().item()
+        if bank_width is not None and bank_width < attn.tmix_hidden_size:
+            for bank, bank_hits in enumerate(hit.split(bank_width // width, dim=-1)):
+                metrics[f"bank_{bank}_recall_{distance}_hit_at_1"] = bank_hits.float().mean().item()
         teacher_scores = 100.0 * (distractors == codes).T.float()
         teacher_values = teacher_scores.softmax(-1).unsqueeze(-1) * v[0].transpose(0, 1)
         teacher_hit = teacher_values.sum(1).argmax(-1) == 0
@@ -892,7 +1025,10 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         )
 
     @torch.no_grad()
-    def step3_absorb_error(self, state, source, calibration=None, *, v_first=None, batch_size=2):
+    def step3_absorb_error(
+        self, state, source, calibration=None, *, v_first=None, batch_size=2,
+        reference_calibration=None,
+    ):
         target = state.module.canonical
         if calibration is not None:
 
@@ -902,61 +1038,38 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             def teacher(hidden):
                 return source.o_proj(teacher_features(hidden).to(source.o_proj.weight))
 
-            widened = state.module.banks > 1
-            split = calibration_fit_split(calibration, target.tmix_hidden_size) if widened else None
-
-            def output_nmse():
-                outputs, expected = [], []
-                for start in range(split, len(calibration), batch_size):
-                    part = slice(start, start + batch_size)
-                    first = None if v_first is None else v_first[part]
-                    outputs.append(rwkv_forward(target, calibration[part], first)[0])
-                    expected.append(teacher(calibration[part]))
-                return nmse(torch.cat(outputs), torch.cat(expected))
-
+            width = source.o_proj.in_features
+            split = calibration_fit_split(calibration, width)
+            metrics = {}
             if split is not None:
-                readout = (target.g_norm.weight, target.g_norm.bias, target.r_k, target.g2)
-                original = [parameter.clone() for parameter in readout]
-                initial_nmse = output_nmse()
-            metrics = _absorb_gqa_readout(
-                target, calibration, teacher_features, v_first, batch_size, self.min_recall
-            )
-            if split is not None:
-                fitted_nmse = output_nmse() if metrics else initial_nmse
-                keep_readout = fitted_nmse < initial_nmse
-                if not keep_readout:
-                    for parameter, value in zip(readout, original, strict=True):
-                        parameter.copy_(value)
-                baseline = fitted_nmse if keep_readout else initial_nmse
-                original_projection = target.o_proj.weight.clone()
-                metrics.update(
-                    projected_nmse_before=initial_nmse,
-                    projected_nmse_readout_candidate=fitted_nmse,
-                    projected_readout_adopted=keep_readout,
+                metrics = _absorb_gqa_readout(
+                    target, calibration, teacher_features, source.o_proj, v_first, batch_size,
+                    self.min_recall, split, state.module.banks,
                 )
-
-            # Several banks can expose almost identical features to the output projection.
-            # Increase the ridge for that geometry and score the actual BF16/FP32 output.
-            absorb_output_residual(
+            active_width = (
+                width if state.module.banks > 1 and not target.o_proj.weight[:, width:].any()
+                else None
+            )
+            # Compare both activation distributions without using the outer holdout.
+            reference_hidden = None
+            if (
+                split is not None and reference_calibration is not None
+                and not torch.equal(calibration, reference_calibration)
+            ):
+                reference_hidden = reference_calibration
+            output_metrics = absorb_output_residual(
                 target,
-                calibration[:split],
+                calibration,
                 teacher,
-                v_first=None if v_first is None else v_first[:split],
+                v_first=v_first,
                 batch_size=batch_size,
-                ridge_factor=1e-4 if widened else 1e-6,
+                validation_split=split,
+                active_width=active_width,
+                reference_hidden=reference_hidden,
             )
-            if split is not None:
-                projection_nmse = output_nmse()
-                keep_projection = projection_nmse < baseline
-                if not keep_projection:
-                    target.o_proj.weight.copy_(original_projection)
-                metrics.update(
-                    projected_nmse_output_candidate=projection_nmse,
-                    projected_output_adopted=keep_projection,
-                    projected_nmse_after=projection_nmse if keep_projection else baseline,
-                )
             if metrics:
-                state.reports.append(ErrorReport("absorb_readout", metrics))
+                metrics["projected_fit_reference_prefix"] = reference_hidden is not None
+                state.reports.append(ErrorReport("absorb_readout", metrics | output_metrics))
         return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
 
     def step4_blockwise_distill(self, state, source_block, target_block=None, cache=None, **kwargs):
