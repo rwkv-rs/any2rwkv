@@ -1,17 +1,26 @@
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import nn
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention, Qwen3_5GatedDeltaNet
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
-from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, KDA2RWKVSurgeon, MLA2RWKVSurgeon
+from any2rwkv.tmix import (
+    GDN2RWKVSurgeon,
+    GQA2RWKVSurgeon,
+    KDA2RWKVSurgeon,
+    MLA2RWKVSurgeon,
+    gdn2rwkv,
+)
 from any2rwkv.tmix.base import (
     GaugeRwkvAttention,
     initialize_controls,
+    prepare_wkv,
     readout,
     rebalance_rwkv_gauge,
+    rwkv_forward,
     rwkv_reference,
     wkv_features,
 )
@@ -63,6 +72,27 @@ def test_rebalance_preserves_epsilon_shortcut_and_value_residual(dtype):
         torch.testing.assert_close(
             rms, torch.full_like(rms, 0.02), rtol=1e-6 if dtype == torch.float32 else 0.415, atol=0
         )
+
+
+def test_value_residual_initialization_preserves_forward_and_enables_v2_gradient():
+    torch.manual_seed(29)
+    target = GaugeRwkvAttention(RwkvConfig(hidden_size=64, head_size=64), 1)
+    hidden, v_first = torch.randn(2, 2, 5, 64)
+    rng = torch.random.get_rng_state()
+    initialize_controls(target)
+    first_factor = target.v1.detach().clone()
+    assert torch.equal(rng, torch.random.get_rng_state())
+    assert target.v2.count_nonzero() == 0
+
+    output, _ = rwkv_forward(target, hidden, v_first)
+    grad, = torch.autograd.grad(output.square().mean(), target.v2)
+    assert grad.count_nonzero() > 0
+    with torch.no_grad():
+        target.v1.zero_()
+        zero_factor_output, _ = rwkv_forward(target, hidden, v_first)
+    torch.testing.assert_close(output, zero_factor_output, atol=0, rtol=0)
+    initialize_controls(target)
+    torch.testing.assert_close(target.v1, first_factor, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("groups", [1, 2, 3])
@@ -165,6 +195,152 @@ def test_gdn_partial_transfer_keeps_erase_contracting():
     target.w1.zero_()
     state.module.set_lambdas(0.0, lambda_a=1.0, lambda_w=1.0)
     assert torch.isfinite(state.module(hidden)[0]).all()
+
+
+def _gdn(value_heads=1):
+    return Qwen3_5GatedDeltaNet(
+        Qwen3_5TextConfig(
+            hidden_size=8,
+            num_hidden_layers=1,
+            layer_types=["linear_attention"],
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            linear_num_key_heads=1,
+            linear_num_value_heads=value_heads,
+        ),
+        0,
+    ).eval()
+
+
+@torch.no_grad()
+def test_gdn_write_grid_uses_fitted_erase_and_held_out_outer_products():
+    torch.manual_seed(2)
+    source = _gdn(value_heads=2)
+    source.A_log.fill_(1)
+    source.in_proj_a.weight.mul_(3)
+    hidden = torch.randn(5, 8, 8) + 0.4
+    surgeon = GDN2RWKVSurgeon()
+    spec = surgeon.step0_load_architecture(source)
+    state = surgeon.step1_math_init(source, spec, hidden)
+    target = state.module.canonical
+
+    _, k, v, beta, _, _ = gdn2rwkv._gdn_parts(source, hidden)
+    teacher_key = beta * k * (k.square().sum(-1, keepdim=True) + 1e-6).rsqrt()
+    teacher_write = teacher_key.unsqueeze(-1) * v.unsqueeze(-2)
+    weight, mix = gdn2rwkv._closed_shift(source, slice(2 * source.key_dim, None))
+    closed_value = gdn2rwkv._apply_shift(hidden, weight, mix).reshape_as(v)
+    grid = torch.linspace(0, 1, 5)
+    saved_ka = target.k_a.clone()
+    losses = []
+    for ka in grid:
+        target.k_a.fill_(ka)
+        _, _, key, *_ = prepare_wkv(target, hidden, None)
+        closed_write = key.reshape_as(k).unsqueeze(-1) * closed_value.unsqueeze(-2)
+        axes = (0, 1, 3, 4)
+        gain = (closed_write[:-1] * teacher_write[:-1]).sum(axes) / (
+            closed_write[:-1].square().sum(axes)
+        )
+        error = closed_write[-1:] * gain[None, None, :, None, None] - teacher_write[-1:]
+        losses.append(error.square().sum(axes))
+    target.k_a.copy_(saved_ka)
+    losses = torch.stack(losses)
+    chosen = grid[losses.argmin(0)]
+    torch.testing.assert_close(saved_ka.view(2, 128), chosen[:, None].expand(-1, 128))
+
+    _, _, key, value, *_ = prepare_wkv(target, hidden[-1:], None)
+    student_write = key.reshape_as(k[-1:]).unsqueeze(-1) * value.reshape_as(v[-1:]).unsqueeze(-2)
+    energy = teacher_write[-1:].square().sum()
+    closed_nmse = losses.min(0).values.sum() / energy
+    fitted_nmse = (student_write - teacher_write[-1:]).square().sum() / energy
+    assert fitted_nmse <= closed_nmse + 1e-6
+    metrics = state.reports[0].metrics
+    assert metrics["D4_v_closed_nmse"] == pytest.approx(closed_nmse.item())
+    assert metrics["D4_v_als_nmse"] == pytest.approx(fitted_nmse.item())
+
+
+def test_gdn_value_als_uses_each_heads_write_norm():
+    hidden = torch.ones(4, 1, 1)
+    teacher = torch.tensor([[0.0, 10.0], [0.0, 0.0], [10.0, 0.0], [8.0, 8.0]])[:, None, :, None]
+    rows = torch.tensor([[1.0, 2.0], [1.0, 1.0], [2.0, 1.0], [1.0, 1.0]])[:, None, :]
+    (weight, mu), baseline, refined = gdn2rwkv._fit_shift_als(
+        hidden, teacher, torch.zeros(2, 1), torch.zeros(1), row_weights=rows, steps=1
+    )
+    fitted = gdn2rwkv._apply_shift(hidden[-1:], weight, mu).reshape_as(teacher[-1:])
+    # The weighted training mean is 40 / 6 for both heads.
+    torch.testing.assert_close(fitted, torch.full_like(fitted, 40 / 6))
+    assert refined < baseline
+
+
+def test_gdn_shift_als_scores_baseline_and_candidate_in_bfloat16():
+    hidden = torch.tensor([[[1.0], [2.0], [-3.0]]] * 3, dtype=torch.bfloat16)
+    weight, mu = torch.tensor([[1.003]]), torch.tensor([0.503])
+    inputs = hidden.float()
+    teacher = F.linear(inputs + (F.pad(inputs[:, :-1], (0, 0, 1, 0)) - inputs) * mu, weight)
+    (fitted_weight, fitted_mu), baseline, refined = gdn2rwkv._fit_shift_als(
+        hidden, teacher.unsqueeze(-2), weight, mu
+    )
+
+    def error(w, mix):
+        prediction = gdn2rwkv._apply_shift(hidden[-1:], w.bfloat16(), mix.bfloat16())
+        return (prediction - teacher[-1:]).square().mean() / teacher[-1:].square().mean()
+
+    assert baseline == pytest.approx(error(weight, mu).item())
+    assert refined == pytest.approx(error(fitted_weight, fitted_mu).item())
+    assert refined <= baseline
+
+
+@pytest.mark.parametrize(
+    ("device", "dtype"),
+    [
+        ("cpu", torch.float32),
+        pytest.param(
+            "cuda",
+            torch.bfloat16,
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="FlashRWKV2 requires CUDA"
+            ),
+        ),
+    ],
+)
+@torch.no_grad()
+def test_gdn_homotopy_converges_with_channelwise_erase(device, dtype):
+    torch.manual_seed(11)
+    source = _gdn().to(device=device, dtype=dtype)
+    target = GDN2RWKVSurgeon().step0_load_architecture(source).target
+    initialize_controls(target)
+    target.a0.copy_(torch.linspace(-4, 4, 128).reshape_as(target.a0))
+    target.a1.normal_(std=0.25)
+    target.a2.normal_(std=0.25)
+    target.x_a.fill_(0.3)
+    target.w0.fill_(-4)
+    target.k_a.fill_(0.25)
+    target.r_k.fill_(0.05)
+    rebalance_rwkv_gauge(target)
+    hidden = torch.randn(2, 12, 8, device=device, dtype=dtype)
+    scaffold = gdn2rwkv.GDNScaffoldTimeMix(source, target)
+    expected, first = rwkv_forward(target, hidden)
+    scaffold.set_lambdas(1.0 - (1e-9 if device == "cuda" else 1e-7))
+    output, scaffold_first = scaffold(hidden)
+    if device == "cuda":
+        torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(output, expected, atol=5e-6, rtol=1e-4)
+    torch.testing.assert_close(scaffold_first, first, atol=0, rtol=0)
+
+
+def test_gdn_audit_ablations_share_the_teacher_backend(monkeypatch):
+    original = gdn2rwkv._gdn_raw
+    backends = []
+
+    def record_backend(*args, flash=True):
+        backends.append(flash)
+        return original(*args, flash=flash)
+
+    monkeypatch.setattr(gdn2rwkv, "_gdn_raw", record_backend)
+    report = GDN2RWKVSurgeon().step5_collect_metrics(_gdn(), None, torch.randn(2, 5, 8))
+    assert {"D1_two_taps", "D2_no_silu", "D3_no_bias", "D4_closed_front"} <= report.metrics.keys()
+    assert backends[:4] == [False] * 4
+    assert backends[-1] is False
 
 
 def _gqa():

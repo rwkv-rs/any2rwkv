@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
+from transformers.models.rwkv.modeling_rwkv import load_flash_rwkv2
 
 from ..utils.math_ops import (
     calibration_fit_split,
@@ -21,6 +22,7 @@ from ..utils.protocols import ArchitectureSpec, DistillConfig, SurgeryState
 from .base import (
     GaugeRwkvAttention,
     TmixSurgeon,
+    _unscale_raw,
     absorb_output_residual,
     dplr_forward,
     dplr_scan,
@@ -52,37 +54,69 @@ def _closed_shift(source, segment: slice) -> tuple[torch.Tensor, torch.Tensor]:
     return output_weight, mu
 
 
-def _fit_shift_als(hidden, teacher, weight, mu, *, direction=False, steps=4):
-    inputs = hidden.float()
-    previous = F.pad(inputs[:, :-1], (0, 0, 1, 0))
-    delta = previous - inputs
-    width = teacher.shape[-1]
-    teacher = (_unit(teacher) if direction else teacher).flatten(-2)
+def _fit_shift_als(
+    hidden, teacher, weight, mu, *, direction=False, row_weights=None, score=None, steps=4
+):
+    if direction:
+        teacher = _unit(teacher)
     split = calibration_fit_split(hidden, hidden.shape[-1])
     validation = slice(split, None)
 
     def validation_error(w, mix):
-        shifted = inputs[validation] + delta[validation] * mix
-        prediction = F.linear(shifted, w)
+        expected = teacher[validation]
+        prediction = _apply_shift(
+            hidden[validation], w.to(hidden.dtype), mix.to(hidden.dtype)
+        ).reshape_as(expected)
+        if score is not None:
+            return score(prediction, validation)
         if direction:
-            prediction = _unit(prediction.unflatten(-1, (-1, width))).flatten(-2)
-        return nmse(prediction, teacher[validation])
+            prediction = _unit(prediction)
+        if row_weights is not None:
+            rows = row_weights[validation].unsqueeze(-1)
+            prediction, expected = prediction * rows, expected * rows
+        return nmse(prediction, expected)
 
     baseline = best_error = validation_error(weight, mu)
     best = weight, mu
     if split is None:
         return best, baseline, best_error
-    x, dx, y = (value[:split].flatten(0, 1) for value in (inputs, delta, teacher))
-    delta_gram = dx.T @ dx
+    inputs = hidden[:split].float()
+    x = inputs.flatten(0, 1)
+    dx = (F.pad(inputs[:, :-1], (0, 0, 1, 0)) - inputs).flatten(0, 1)
+    outputs = teacher[:split].flatten(0, 1)
+    if row_weights is None:
+        groups = ((outputs.flatten(1), None),)
+        delta_gram = dx.T @ dx
+    else:
+        rows = row_weights[:split].flatten(0, 1).unsqueeze(-1)
+        groups = tuple(zip(outputs.unbind(1), rows.unbind(1), strict=True))
+
     for _ in range(steps):
-        w = least_squares(x + dx * mu, y)
-        gram = delta_gram * (w.T @ w)
+        shifted = x + dx * mu
+        gram = x.new_zeros((x.shape[1], x.shape[1]))
+        rhs = torch.zeros_like(mu)
+        weights = []
+        # Each head has its own row weights, but all heads share the token shift.
+        for y, rows in groups:
+            if rows is None:
+                w = least_squares(shifted, y)
+                weighted_dx, covariance = dx, delta_gram
+            else:
+                w = least_squares(shifted * rows, y * rows)
+                weighted_dx = dx * rows
+                covariance = weighted_dx.T @ weighted_dx
+            residual = y - F.linear(x, w)
+            if rows is not None:
+                residual.mul_(rows)
+            gram.addcmul_(covariance, w.T @ w)
+            rhs.add_((weighted_dx * (residual @ w)).sum(0))
+            weights.append(w)
         gram.diagonal().add_(gram.diagonal().mean().clamp_min(1.0) * 1e-6)
-        residual = y - F.linear(x, w)
-        mu, info = torch.linalg.solve_ex(gram, (dx * (residual @ w)).sum(0))
+        mu, info = torch.linalg.solve_ex(gram, rhs)
+        w = torch.cat(weights, dim=0)
         if info.item() or not (torch.isfinite(w).all() & torch.isfinite(mu).all()):
             break
-        error = validation_error(w.to(hidden.dtype).float(), mu.to(hidden.dtype).float())
+        error = validation_error(w, mu)
         if math.isfinite(error) and error < best_error:
             best, best_error = (w, mu), error
     return best, baseline, best_error
@@ -147,6 +181,11 @@ def _source_output(source, raw, z):
     return source.out_proj((_rms(source, raw) * F.silu(z)).flatten(-2).to(source.out_proj.weight))
 
 
+def _erase_rate(target, xa):
+    update = xa @ target.a1.to(xa.dtype) @ target.a2.to(xa.dtype)
+    return (target.a0.flatten().float() + update.float()).sigmoid().to(xa.dtype)
+
+
 class GDNScaffoldTimeMix(nn.Module):
     lambda_names = (
         "lambda_front",
@@ -173,44 +212,80 @@ class GDNScaffoldTimeMix(nn.Module):
         if all(getattr(self, name) == 1 for name in self.lambda_names):
             return rwkv_forward(target, hidden, v_first)
         raw_q, raw_k, raw_v, beta, source_decay, z = _gdn_parts(self.source, hidden)
-        r, logits, k, v, left, right, gate, first = prepare_wkv(target, hidden, v_first)
+        flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
+        delta = F.pad(hidden[:, :-1], (0, 0, 1, 0)) - hidden
+        if flash:
+            shifts = target._flash_shifts(hidden)
+            if target.layer_idx and v_first is None:
+                v_first = target.v_proj(hidden + delta * target.x_v)
+            prepared = target._prepare_wkv(*shifts[:6], v_first)
+            xa = shifts[4]
+        else:
+            prepared = prepare_wkv(target, hidden, v_first)
+            xa = hidden + delta * target.x_a
+        r, logits, k, v, left, right, gate, first = prepared
         shape = (target.num_heads, target.head_size)
         r, k, v, left, right, gate = (
             t.float().unflatten(-1, shape) for t in (r, k, v, left, right, gate)
         )
         source_key = _unit(raw_k)
-        decay = (
-            -target.config.decay_scale * (logits.float() + target.w0.flatten().float()).sigmoid()
-        )
-        decay = source_decay.lerp(decay.unflatten(-1, shape), self.lambda_w)
-        read = (_unit(raw_q) / math.sqrt(target.head_size)).lerp(
-            r / target.r_scale, self.lambda_front * self.lambda_rho
-        )
+        decay_bias = target.w0.flatten()
+        decay_logits = logits.float() + decay_bias.float()
+        if flash and target.tmix_hidden_size == target.hidden_size:
+            decay_logits = decay_logits.to(hidden.dtype).float()
+            decay_bias = None
+        decay_scale = target.config.decay_scale
+        decay_probability = decay_logits.sigmoid().unflatten(-1, shape)
+        decay = source_decay.lerp(-decay_scale * decay_probability, self.lambda_w)
+        source_read = _unit(raw_q) * (target.r_scale / math.sqrt(target.head_size))
+        read = source_read.lerp(r, self.lambda_front * self.lambda_rho)
         direction = (-source_key).lerp(left, self.lambda_front)
-        # A shared direction keeps the rank-one update negative semidefinite throughout.
-        rate = (-left * right).sum(-1, keepdim=True).clamp(0, 1)
-        rate = (beta * source_decay.exp()).lerp(rate, self.lambda_a)
-        erase = -direction * rate
+        target_rate = _erase_rate(target, xa).float().unflatten(-1, shape)
+        # The shared direction and nonnegative rates give a nonpositive rank-one eigenvalue.
+        # Use the prepared right factor at the canonical endpoint to preserve its rounding.
+        canonical_erase = (source_key * target_rate).lerp(right, self.lambda_front)
+        erase = (-direction * (beta * source_decay.exp())).lerp(canonical_erase, self.lambda_a)
         write_key = source_key.lerp(k, self.lambda_front)
         value = (raw_v * beta).lerp(v, self.lambda_gamma)
-        raw = dplr_forward(
-            read,
-            write_key,
-            value,
-            direction,
-            erase,
-            decay,
-            flash=hidden.is_cuda and hidden.dtype == torch.bfloat16,
-            decay_scale=max(target.config.decay_scale, -decay.detach().min().item() + 1e-3)
-            if hidden.is_cuda
-            else target.config.decay_scale,
-        )
-        norm = target.g_norm(raw.flatten(-2).reshape(-1, target.tmix_hidden_size).to(target.w0))
-        shortcut = (read * write_key * (target.r_k * target.r_scale)).sum(-1, keepdim=True) * value
-        norm = _rms(self.source, raw).lerp(
-            norm.reshape_as(raw).float() + shortcut, self.lambda_norm
-        )
-        features = norm * F.silu(z).lerp(gate, self.lambda_g)
+        gate = F.silu(z).lerp(gate, self.lambda_g)
+        if flash:
+            backend = load_flash_rwkv2()
+            max_decay = -decay.detach().min().item()
+            if max_decay > decay_scale:
+                decay_scale = max_decay + 1e-3
+            # Encode the change relative to the prepared logits to keep the endpoint rounding.
+            mixed_logit = (-decay / decay_scale).clamp(1e-8, 1 - CLAMP_EPS).logit()
+            canonical_logit = decay_probability.clamp(1e-8, 1 - CLAMP_EPS).logit()
+            correction = decay_logits - canonical_logit.flatten(-2)
+            mixed_logits = mixed_logit.flatten(-2) + self.lambda_w * correction
+            if decay_bias is not None:
+                decay_bias = (self.lambda_w * decay_bias.float()).to(hidden.dtype)
+                mixed_logits = mixed_logits - decay_bias.float()
+            read, write_key, value, direction, erase = (
+                t.flatten(-2).to(hidden.dtype).contiguous()
+                for t in (read, write_key, value, direction, erase)
+            )
+            raw = backend.pretrain_tmix_wkv7_recurrent_bf16(
+                read, mixed_logits.to(hidden.dtype).contiguous(), write_key, value, direction,
+                erase, head_size=target.head_size, decay_bias=decay_bias, decay_scale=decay_scale,
+            )
+            raw = _unscale_raw(target, raw).reshape_as(read)
+            student_features = backend.pretrain_tmix_readout_bf16(
+                raw.contiguous(), read, write_key, value, target.r_k.to(hidden.dtype),
+                target.g_norm.weight.to(hidden.dtype), target.g_norm.bias.to(hidden.dtype),
+                gate.flatten(-2).to(hidden.dtype).contiguous(), head_size=target.head_size,
+            ).reshape_as(gate)
+            source_features = _rms(self.source, raw.float().reshape_as(gate)) * gate
+            features = source_features.lerp(student_features.float(), self.lambda_norm)
+        else:
+            raw = dplr_scan(read, write_key, value, direction, erase, decay)[0]
+            raw = _unscale_raw(target, raw)
+            norm = target.g_norm(raw.reshape(-1, target.tmix_hidden_size).to(target.w0))
+            shortcut = ((read * write_key) * target.r_k.float()).sum(-1, keepdim=True) * value
+            norm = _rms(self.source, raw).lerp(
+                norm.reshape_as(raw).float() + shortcut, self.lambda_norm
+            )
+            features = norm * gate
         return target.o_proj(features.flatten(-2).to(target.o_proj.weight)), first
 
 
@@ -285,45 +360,100 @@ def _fit_gdn(source, target, hidden):
         for index, (weight, mu) in enumerate(front)
     ]
     closed_q, closed_k = (
-        _apply_shift(hidden.float(), weight, mu).unflatten(-1, (-1, target.head_size))
+        _apply_shift(hidden, weight.to(hidden.dtype), mu.to(hidden.dtype)).unflatten(
+            -1, (-1, target.head_size)
+        )
         for weight, mu in front[:2]
     )
     rho = geometric_mean((closed_q.square().sum(-1) + 1e-6).rsqrt()) / math.sqrt(target.head_size)
-    key_norm = (closed_k.square().sum(-1) + 1e-6).sqrt()
-    head_beta = beta.squeeze(-1)
-    erase = head_beta * decay.squeeze(-1).exp()
-    grid = hidden.new_tensor([0, 0.25, 0.5, 0.75, 1], dtype=torch.float32)
-    gamma_grid = head_beta[..., None] / (
-        key_norm[..., None] * (1 + (erase[..., None] - 1) * grid).clamp_min(1e-6)
-    )
-    ka = grid[gamma_grid.clamp_min(1e-30).log().var((0, 1), unbiased=False).argmin(-1)]
+    erase = (beta * decay.exp()).squeeze(-1)
     logit_erase = erase.clamp(CLAMP_EPS, 1 - CLAMP_EPS).logit()
     a, b = source.in_proj_a(hidden).float(), source.in_proj_b(hidden).float()
     design = torch.cat((torch.ones_like(a[..., :1]), b, a), dim=-1)
     erase_fit = least_squares(design.flatten(0, 1), logit_erase.flatten(0, 1)).T
-    fitted_erase = (design @ erase_fit).sigmoid()
-    write_gain = head_beta / (key_norm * (1 + (fitted_erase - 1) * ka).clamp_min(1e-6))
-    gamma = geometric_mean(write_gain)
-    weight, mu = front[2]
-    front[2], baseline, refined = _fit_shift_als(
-        hidden,
-        v * write_gain.unsqueeze(-1),
-        weight * gamma.repeat_interleave(target.head_size)[:, None],
-        mu,
-    )
-    metrics.update(D4_v_closed_nmse=baseline, D4_v_als_nmse=refined)
-
-    for (weight, mu), name, gain in zip(front, "rkv", (rho, None, None), strict=True):
-        if gain is not None:
-            weight = weight * gain.repeat_interleave(target.head_size)[:, None]
-        getattr(target, f"{name}_proj").weight.copy_(weight)
-        mix = getattr(target, f"x_{name}")
-        mix.copy_(mu.reshape_as(mix))
-    target.k_a.copy_(ka.repeat_interleave(target.head_size).reshape_as(target.k_a))
     target.a0.copy_(erase_fit[0].repeat_interleave(target.head_size).reshape_as(target.a0))
     rank = 2 * source.num_v_heads
     target.a1[:, :rank].copy_(torch.cat((source.in_proj_b.weight, source.in_proj_a.weight)).T)
     target.a2[:rank].copy_(erase_fit[1:].repeat_interleave(target.head_size, dim=1))
+    fitted_erase = _erase_rate(target, hidden).float().reshape_as(closed_k)
+
+    def write_key(ka):
+        return (closed_k * (1 + (fitted_erase - 1) * ka)).to(hidden.dtype).float()
+
+    split = calibration_fit_split(hidden, hidden.shape[-1])
+    training, validation = slice(None, split), slice(split, None)
+    weight, mu = front[2]
+    grid = closed_k.new_tensor([0, 0.25, 0.5, 0.75, 1])
+
+    # Candidate 1: uniform-erase geometric-mean write scaling.
+    head_beta = beta.squeeze(-1)
+    key_norm = (closed_k.square().sum(-1) + 1e-6).sqrt()
+    head_erase = fitted_erase.mean(-1)
+    gamma_grid = head_beta[..., None] / (
+        key_norm[..., None] * (1 + (head_erase[..., None] - 1) * grid).clamp_min(1e-6)
+    )
+    geo_ka = grid[gamma_grid.clamp_min(1e-30).log().var((0, 1), unbiased=False).argmin(-1)]
+    write_gain = head_beta / (key_norm * (1 + (head_erase - 1) * geo_ka).clamp_min(1e-6))
+    geo_gamma = geometric_mean(write_gain)
+    geo_v, geo_base, geo_ref = _fit_shift_als(
+        hidden,
+        v * write_gain.unsqueeze(-1),
+        weight * geo_gamma.repeat_interleave(target.head_size)[:, None],
+        mu,
+    )
+
+    # Candidate 2: outer-product projection weighted by student write-key norm.
+    closed_v = _apply_shift(hidden, weight.to(hidden.dtype), mu.to(hidden.dtype)).reshape_as(v)
+    teacher_key = beta * _unit(k)
+    teacher_energy = teacher_key.square().sum(-1) * v.square().sum(-1)
+    closed_value_energy = closed_v.square().sum(-1)
+    value_cross = (closed_v * v).sum(-1)
+    validation_energy = teacher_energy[validation].sum((0, 1))
+    gains, errors = [], []
+    for ka in grid:
+        u = write_key(ka)
+        energy = u.square().sum(-1) * closed_value_energy
+        cross = (u * teacher_key).sum(-1) * value_cross
+        gain = cross[training].sum((0, 1)) / energy[training].sum((0, 1)).clamp_min(1e-12)
+        errors.append(
+            energy[validation].sum((0, 1)) * gain.square()
+            - 2 * cross[validation].sum((0, 1)) * gain
+            + validation_energy
+        )
+        gains.append(gain)
+    selected = torch.stack(errors).argmin(0, keepdim=True)
+    outer_ka = grid[selected.squeeze(0)]
+    outer_gain = torch.stack(gains).gather(0, selected).squeeze(0)
+    u = write_key(outer_ka.unsqueeze(-1))
+    key_energy = u.square().sum(-1, keepdim=True)
+    key_cross = (u * teacher_key).sum(-1, keepdim=True)
+    row_norm = key_energy.sqrt()
+    projected_v = (key_cross / (key_energy + 1e-6)) * v
+    aligned_v = (key_cross / torch.where(row_norm > 0, row_norm, 1)) * v
+    orthogonal_energy = (
+        teacher_energy[validation] - aligned_v[validation].square().sum(-1)
+    ).clamp_min(0).sum()
+    normalization = validation_energy.sum().clamp_min(1e-12)
+
+    def write_error(prediction, part):
+        parallel_error = (row_norm[part] * prediction - aligned_v[part]).square().sum()
+        return ((parallel_error + orthogonal_energy) / normalization).item()
+
+    outer_v, outer_base, outer_ref = _fit_shift_als(
+        hidden,
+        projected_v,
+        weight * outer_gain.repeat_interleave(target.head_size)[:, None],
+        mu,
+        row_weights=row_norm.squeeze(-1),
+        score=write_error,
+    )
+
+    for (w, m), name, gain in zip(front[:2], "rk", (rho, None), strict=True):
+        if gain is not None:
+            w = w * gain.repeat_interleave(target.head_size)[:, None]
+        getattr(target, f"{name}_proj").weight.copy_(w)
+        mix = getattr(target, f"x_{name}")
+        mix.copy_(m.reshape_as(mix))
 
     decay_ratio = -decay.squeeze(-1) / target.config.decay_scale
     probability = decay_ratio.clamp(CLAMP_EPS, 1 - CLAMP_EPS)
@@ -349,6 +479,27 @@ def _fit_gdn(source, target, hidden):
     target.g_norm.weight.copy_(weight)
     target.g_norm.bias.copy_(bias)
     target.o_proj.weight.copy_(source.out_proj.weight)
+
+    def apply_write(ka_candidate, v_candidate):
+        target.k_a.copy_(ka_candidate.repeat_interleave(target.head_size).reshape_as(target.k_a))
+        target.v_proj.weight.copy_(v_candidate[0])
+        target.x_v.copy_(v_candidate[1].reshape_as(target.x_v))
+
+    teacher_val = _source_output(source, raw[validation], z[validation])
+    apply_write(geo_ka, geo_v)
+    geo_tmix_nmse = nmse(rwkv_forward(target, hidden[validation])[0], teacher_val)
+    apply_write(outer_ka, outer_v)
+    outer_tmix_nmse = nmse(rwkv_forward(target, hidden[validation])[0], teacher_val)
+    adopt_outer = math.isfinite(outer_tmix_nmse) and outer_tmix_nmse < geo_tmix_nmse
+    if not adopt_outer:
+        apply_write(geo_ka, geo_v)
+    metrics.update(
+        D4_v_closed_nmse=outer_base if adopt_outer else geo_base,
+        D4_v_als_nmse=outer_ref if adopt_outer else geo_ref,
+        D4_v_outer_adopted=adopt_outer,
+        D4_v_geo_tmix_nmse=geo_tmix_nmse,
+        D4_v_outer_tmix_nmse=outer_tmix_nmse,
+    )
     return {
         **metrics,
         "D9_legacy_decay_outside_fraction": (
@@ -467,7 +618,8 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
             ("D3_no_bias", {"omit_bias": True}),
         ):
             ablated = _gdn_parts(source, hidden, **kwargs)
-            report.metrics[label] = nmse(_source_output(source, _gdn_raw(*ablated[:5]), z), teacher)
+            raw_ablated = _gdn_raw(*ablated[:5], flash=False)
+            report.metrics[label] = nmse(_source_output(source, raw_ablated, z), teacher)
         initialized = self.step1_math_init(source, self.step0_load_architecture(source), hidden)
         target = initialized.module.canonical
         closed = tuple(
@@ -483,7 +635,7 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
             projected.unflatten(-1, (-1, target.head_size)).repeat_interleave(repeats, 2)
             for projected in closed[:2]
         )
-        closed_raw = _gdn_raw(closed_q, closed_k, closed[2].reshape_as(v), beta, decay)
+        closed_raw = _gdn_raw(closed_q, closed_k, closed[2].reshape_as(v), beta, decay, flash=False)
         report.metrics["D4_closed_front"] = nmse(_source_output(source, closed_raw, z), teacher)
 
         key = _unit(k)
