@@ -40,31 +40,34 @@ def streaming_least_squares(batches):
 
 
 def streaming_channel_affine(batches):
-    """Fit (weight * actual + bias) * scale by accumulating channel moments."""
+    """Fit (weight * actual + bias) * scale using weighted centered moments."""
+    precision = torch.finfo(torch.float64)
     moments = None
     for actual, expected, scale in batches:
         shape = (-1, actual.shape[-1])
-        actual, expected = actual.float().reshape(shape), expected.float().reshape(shape)
-        scale = torch.ones_like(actual) if scale is None else scale.float().reshape(shape)
-        design = actual * scale
-        batch_moments = torch.stack(
-            [
-                value.sum(0)
-                for value in (
-                    design.square(),
-                    design * scale,
-                    scale.square(),
-                    design * expected,
-                    scale * expected,
-                )
-            ]
-        )
-        moments = batch_moments if moments is None else moments.add_(batch_moments)
-    xx, xs, ss, xy, sy = moments
-    ss = ss.clamp_min(1e-12)
-    weight = (xy - xs * sy / ss) / (xx - xs.square() / ss).clamp_min(1e-12)
-    bias = (sy - xs * weight) / ss
-    return weight, bias
+        actual, expected = actual.double().reshape(shape), expected.double().reshape(shape)
+        scale = torch.ones_like(actual) if scale is None else scale.double().reshape(shape)
+        squared_scale = scale.square()
+        mass = squared_scale.sum(0)
+        mean_x = (squared_scale * actual).sum(0) / mass.clamp_min(precision.tiny)
+        mean_y = (scale * expected).sum(0) / mass.clamp_min(precision.tiny)
+        design = (actual - mean_x) * scale
+        xx = design.square().sum(0)
+        xy = (design * (expected - mean_y * scale)).sum(0)
+        if moments is not None:
+            prior_mass, prior_x, prior_y, prior_xx, prior_xy = moments
+            total = prior_mass + mass
+            fraction = mass / total.clamp_min(precision.tiny)
+            dx, dy = mean_x - prior_x, mean_y - prior_y
+            cross_mass = prior_mass * fraction
+            xx = prior_xx + xx + cross_mass * dx.square()
+            xy = prior_xy + xy + cross_mass * dx * dy
+            mean_x, mean_y = prior_x.lerp(mean_x, fraction), prior_y.lerp(mean_y, fraction)
+            mass = total
+        moments = mass, mean_x, mean_y, xx, xy
+    variable = xx > mass * (mean_x * precision.eps).square()
+    weight = torch.where(variable, xy / xx.clamp_min(precision.tiny), 0)
+    return weight.float(), (mean_y - mean_x * weight).float()
 
 
 def fit_channel_affine(actual: torch.Tensor, target: torch.Tensor):

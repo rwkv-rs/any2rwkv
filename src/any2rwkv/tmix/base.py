@@ -18,13 +18,9 @@ class GaugeRwkvAttention(RwkvAttention):
         super().__init__(config, layer_idx)
         self.register_buffer("r_scale", torch.ones(self.num_heads, 1))
 
-    def _training_forward(
-        self, hidden_states, v_first, attention_shift, wkv_state,
-        use_unfused_projections, cu_seqlens,
-    ):
-        backend = load_flash_rwkv2()
+    def _flash_shifts(self, hidden_states, attention_shift=None, cu_seqlens=None):
         dtype = hidden_states.dtype
-        shifts = backend.pretrain_tmix_tokenshift_bf16(
+        shifts = load_flash_rwkv2().pretrain_tmix_tokenshift_bf16(
             hidden_states.contiguous().squeeze(0) if cu_seqlens is not None
             else hidden_states.contiguous(),
             *(getattr(self, f"x_{name}").flatten().to(dtype) for name in "rwkvag"),
@@ -34,6 +30,15 @@ class GaugeRwkvAttention(RwkvAttention):
         )
         if cu_seqlens is not None:
             shifts = tuple(shift.unsqueeze(0) for shift in shifts)
+        return shifts
+
+    def _training_forward(
+        self, hidden_states, v_first, attention_shift, wkv_state,
+        use_unfused_projections, cu_seqlens,
+    ):
+        backend = load_flash_rwkv2()
+        dtype = hidden_states.dtype
+        shifts = self._flash_shifts(hidden_states, attention_shift, cu_seqlens)
         r, decay, k, v, left, right, gate, first = self._prepare_wkv(*shifts[:6], v_first)
         decay_bias = None
         if self.tmix_hidden_size == self.hidden_size:
@@ -280,6 +285,13 @@ def initialize_controls(target: RwkvAttention):
                 }.get(name, 0)
             )
             assigned.add(name)
+        if target.layer_idx > 0 and hasattr(target, "v1") and hasattr(target, "v2"):
+            # Keep v2 zero so the value residual starts unchanged and can learn on step one.
+            generator = torch.Generator(device="cpu").manual_seed(0)
+            target.v1.copy_(
+                torch.randn(target.v1.shape, generator=generator, device="cpu", dtype=torch.float32)
+                * 0.01
+            )
         if not getattr(target.g2, "_is_hf_initialized", False):
             target.g2[0].fill_(2)
     return assigned

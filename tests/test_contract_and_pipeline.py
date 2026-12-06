@@ -175,3 +175,23 @@ def test_streaming_normal_equations_match_dense_and_batched_solutions():
     torch.testing.assert_close(
         streaming_least_squares((x[0], y[0]) for x, y in chunks), expected[0]
     )
+
+
+def test_streaming_channel_affine_recovers_near_constant_channels():
+    from any2rwkv.utils.math_ops import streaming_channel_affine
+
+    offset = (torch.arange(18, dtype=torch.float32) - 9) * 2**-23
+    actual = torch.stack((1 + offset, -4 + 8 * offset, torch.ones_like(offset)), dim=1)
+    expected_weight = torch.tensor([3.0, -2.0, 0.0])
+    expected_bias = torch.tensor([-3.0, -8.0, 1.5])
+    expected = (actual.double() * expected_weight + expected_bias).float()
+    scale = torch.tensor([0.0] * 4 + [0.5, -2.0] * 7)[:, None].expand_as(actual)
+    for scales in (None, scale):
+        target = expected if scales is None else expected * scales
+        chunks = (slice(0, 4), slice(4, 11), slice(11, None))
+        weight, bias = streaming_channel_affine(
+            (actual[part], target[part], None if scales is None else scales[part])
+            for part in chunks
+        )
+        torch.testing.assert_close(weight, expected_weight)
+        torch.testing.assert_close(bias, expected_bias)
