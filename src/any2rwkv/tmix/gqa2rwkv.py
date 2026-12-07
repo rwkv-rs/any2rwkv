@@ -568,14 +568,27 @@ def _fit_frontend(source, target, hidden, scaffold, *, dynamic_init, min_recall)
 
 
 def _frontend_recall_guard(target, min_recall):
+    distances = (1024,) if min_recall is None else (128, 256, 512, 1024)
+
     def recall():
         return evaluate_gqa_recall(
-            target, (1024,), use_flash=target.r_proj.weight.is_cuda
+            target, distances, use_flash=target.r_proj.weight.is_cuda
             and target.r_proj.weight.dtype == torch.bfloat16,
-        )["recall_1024_hit_at_1"]
+        )
 
-    threshold = max(recall(), min_recall or 0.9)
-    return lambda: recall() >= threshold
+    baseline = recall()
+    thresholds = {
+        f"recall_{distance}_hit_at_1": max(
+            baseline[f"recall_{distance}_hit_at_1"], min_recall or 0.9,
+        )
+        for distance in distances
+    }
+
+    def accepted():
+        metrics = recall()
+        return all(metrics[name] >= threshold for name, threshold in thresholds.items())
+
+    return accepted
 
 
 def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
