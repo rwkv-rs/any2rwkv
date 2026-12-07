@@ -523,6 +523,8 @@ def _fit_gdn(source, target, hidden):
 
 
 class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
+    scaffold_type = GDNScaffoldTimeMix
+
     def __init__(self, *, decay_scale=8.0, target_config=None, layer_idx=None):
         self.decay_scale = decay_scale
         self.target_config = target_config
@@ -560,7 +562,7 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
         rebalance_rwkv_gauge(target)
         assigned.update(f"{name}_proj.weight" for name in "rkvo")
         return SurgeryState(
-            GDNScaffoldTimeMix(source, target),
+            self.scaffold_type(source, target),
             assigned,
             reports=[ErrorReport("math_init", metrics)],
         )
@@ -574,6 +576,7 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
         steps=None,
         config: DistillConfig | None = None,
         val_iter=None,
+        sharded=False,
         **lambdas,
     ):
         return self._distill_scaffold(
@@ -584,6 +587,7 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
             config=config,
             val_iter=val_iter,
             lambdas=lambdas,
+            sharded=sharded,
         )
 
     @torch.no_grad()
@@ -602,14 +606,21 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
         return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
 
     @torch.no_grad()
-    def step5_collect_metrics(self, source, candidate, calibration=None, **kwargs):
+    def step5_collect_metrics(
+        self, source, candidate, calibration=None, *, sharded=False, **kwargs,
+    ):
         hidden = default_calibration(source, calibration, source.in_proj_qkv.in_features)
+        if sharded and not len(hidden):
+            return ErrorReport.from_tensors(
+                "final", hidden, hidden, prefix="tmix_", distributed=True,
+            )
         q, k, v, beta, decay, z = _gdn_parts(source, hidden)
         raw = _gdn_raw(q, k, v, beta, decay, flash=candidate is not None)
         teacher = _source_output(source, raw, z)
         if candidate is not None:
             return ErrorReport.from_tensors(
-                "final", rwkv_forward(candidate, hidden)[0], teacher, prefix="tmix_"
+                "final", rwkv_forward(candidate, hidden)[0], teacher, prefix="tmix_",
+                distributed=sharded,
             )
         report = ErrorReport("audit")
         for label, kwargs in (

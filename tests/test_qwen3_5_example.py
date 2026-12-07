@@ -638,6 +638,82 @@ def test_distributed_kl_and_eval_dispatch(tmp_path):
     )
 
 
+def _distributed_conversion_worker(rank, rendezvous, output):
+    torch.set_num_threads(1)
+    torch.manual_seed(42)
+    source = tiny_qwen("2b", layers=4)
+    # The first two rows give each rank the same objective as the first serial step.
+    ids = torch.randint(3, 31, (3, 6)).repeat_interleave(torch.tensor([2, 2, 1]), dim=0)
+    options = dict(
+        calibration_ids=ids, mode="full", keep_gdn=True, intra_steps=0,
+        math_calibration_sequences=3, validation_fraction=0.2, block_steps=1,
+        block_config=DistillConfig(batch_size=1, lr=1e-4),
+    )
+    serial, serial_report = convert_qwen35(source, **options)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=60),
+    )
+    try:
+        def assert_primary(function):
+            def checked(*args, **kwargs):
+                assert rank == 0
+                return function(*args, **kwargs)
+            return checked
+
+        with pytest.MonkeyPatch.context() as patch:
+            import examples.qwen3_5.convert as conversion
+
+            patch.setattr(
+                conversion, "_save_conversion", assert_primary(conversion._save_conversion),
+            )
+            patch.setattr(conversion, "_save_layer", assert_primary(conversion._save_layer))
+            for name in ("step1_math_init", "step3_absorb_error"):
+                patch.setattr(GQA2RWKVSurgeon, name, assert_primary(getattr(GQA2RWKVSurgeon, name)))
+            model, report = convert_qwen35(source, **options, output_dir=output)
+        replicas = [None, None]
+        dist.all_gather_object(replicas, report)
+        assert replicas[0] == replicas[1]
+        assert report["validation_kl"] == pytest.approx(serial_report["validation_kl"], abs=1e-7), (
+            report["validation_kl"], serial_report["validation_kl"],
+        )
+        for index in (1, 3):
+            assert report["layers"][index]["errors"][-3]["stage"] == "block_distill"
+            assert report["layers"][index]["errors"][-3]["metrics"]["steps"] == 1
+            for distributed_error, serial_error in zip(
+                report["layers"][index]["errors"][-2:],
+                serial_report["layers"][index]["errors"][-2:],
+                strict=True,
+            ):
+                assert distributed_error["metrics"] == pytest.approx(
+                    serial_error["metrics"], abs=2e-5,
+                ), (distributed_error, serial_error)
+
+        for name, value in model.state_dict().items():
+            weights = [torch.empty_like(value) for _ in range(2)]
+            dist.all_gather(weights, value.contiguous())
+            torch.testing.assert_close(weights[0], weights[1], rtol=0, atol=0, msg=name)
+            torch.testing.assert_close(value, serial.state_dict()[name], atol=2e-5, rtol=2e-4)
+
+        if rank == 0:
+            restored = Qwen35RWKVForCausalLM.from_pretrained(output).eval()
+            for name, value in restored.state_dict().items():
+                torch.testing.assert_close(value, model.state_dict()[name], rtol=0, atol=0)
+            with torch.no_grad():
+                torch.testing.assert_close(
+                    restored(ids, use_cache=False).logits, serial(ids, use_cache=False).logits,
+                    atol=2e-5, rtol=2e-4,
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_distributed_hybrid_conversion(tmp_path):
+    torch.multiprocessing.spawn(
+        _distributed_conversion_worker,
+        args=((tmp_path / "convert-rendezvous").as_uri(), tmp_path / "checkpoint"), nprocs=2,
+    )
+
+
 def test_sampled_benchmarks_pair_questions_and_compute_macro_average():
     tasks = {"task_b": SimpleNamespace(eval_docs=range(6)),
              "task_a": SimpleNamespace(eval_docs=range(6))}

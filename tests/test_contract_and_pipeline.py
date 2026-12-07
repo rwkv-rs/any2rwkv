@@ -1,9 +1,12 @@
 import ast
+from dataclasses import asdict
+from datetime import timedelta
 from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from any2rwkv.utils import (
@@ -160,6 +163,68 @@ def test_distillation_rolls_back_to_best_validation_epoch():
     assert summary.best_epoch == 0
     assert summary.steps == 2
     torch.testing.assert_close(model.weight, torch.ones_like(model.weight))
+
+
+def _fit_outputs_distributed_worker(rank, rendezvous):
+    torch.set_num_threads(1)
+    inputs = torch.tensor([[[1.0, 0.0]], [[0.0, 1.0]], [[-1.0, 0.0]], [[0.0, -1.0]]])
+    targets = inputs.roll(1, dims=-1)
+    train = list(zip(inputs.split(1), targets.split(1), strict=True))
+    validation = train[-1:]
+
+    def fit(pairs, val_pairs, batch_size, *, distributed=False, sharded=False, custom=False):
+        model = nn.Linear(2, 2, bias=False)
+        model.register_parameter("unused", nn.Parameter(torch.ones(1)))
+        with torch.no_grad():
+            model.weight.copy_(torch.eye(2))
+
+        def accept(candidate):
+            assert not distributed or rank == 0
+            return candidate.weight[0, 1] <= 0.06
+
+        def loss_fn(prediction, expected):
+            return (prediction - expected).square().mean()
+
+        summary = fit_outputs(
+            model, pairs, model, val_pairs=val_pairs, sharded=sharded, accept=accept,
+            loss_fn=loss_fn if custom else None,
+            config=DistillConfig(batch_size=batch_size, epochs=3, lr=0.04, patience=1),
+        )
+        torch.testing.assert_close(model.unused, torch.ones(1), rtol=0, atol=0)
+        return model.weight.detach(), asdict(summary)
+
+    serial = [(fit([(inputs, targets)], validation, 2, custom=custom), custom)
+              for custom in (False, True)]
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=30),
+    )
+    try:
+        for (expected_weight, expected_summary), custom in serial:
+            for sharded in (False, True):
+                pairs = train[rank::2] if sharded else train
+                val_pairs = validation[rank::2] if sharded else validation
+                weight, summary = fit(
+                    pairs, val_pairs, 1, distributed=True, sharded=sharded, custom=custom,
+                )
+                torch.testing.assert_close(weight, expected_weight)
+                assert summary == pytest.approx(expected_summary)
+
+        for pairs in (train[:1], train[:3]):
+            weight, summary = fit(
+                pairs[rank::2], validation[rank::2], 1, distributed=True, sharded=True,
+            )
+            replicas = [None, None]
+            dist.all_gather_object(replicas, (weight.tolist(), summary))
+            assert replicas[0] == replicas[1]
+            assert summary["steps"] >= (len(pairs) + 1) // 2
+    finally:
+        dist.destroy_process_group()
+
+
+def test_distributed_fit_outputs(tmp_path):
+    torch.multiprocessing.spawn(
+        _fit_outputs_distributed_worker, args=((tmp_path / "fit-rendezvous").as_uri(),), nprocs=2,
+    )
 
 
 def test_streaming_normal_equations_match_dense_and_batched_solutions():

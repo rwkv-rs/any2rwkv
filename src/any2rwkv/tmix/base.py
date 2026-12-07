@@ -130,6 +130,7 @@ class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
         val_iter,
         lambdas,
         accept=None,
+        sharded=False,
     ):
         scaffold = state.module
         scaffold.set_lambdas(1.0, **lambdas)
@@ -140,7 +141,7 @@ class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
         @torch.no_grad()
         def pairs(batches):
             batches = (batches,) if isinstance(batches, torch.Tensor) else batches
-            return [(hidden, teacher(hidden)) for hidden in batches]
+            return [(hidden, teacher(hidden)) for hidden in batches if len(hidden)]
 
         summary = fit_outputs(
             scaffold.canonical,
@@ -150,6 +151,7 @@ class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
             config=config,
             val_pairs=None if val_iter is None else pairs(val_iter),
             accept=accept,
+            sharded=sharded,
         )
         state.reports.append(ErrorReport("intra_distill", asdict(summary) | controls))
         return state
@@ -478,6 +480,7 @@ def absorb_output_residual(
 
 def distill_block(
     state, target_block, cache, *, forward=None, steps=None, config=None, accept=None, loss_fn=None,
+    sharded=False,
 ):
     if forward is not None and (steps or config is not None):
         hidden, first = (cache.load(), cache.load_v_first()) if cache is not None else (None, None)
@@ -491,6 +494,7 @@ def distill_block(
             val_pairs=validation[0] if validation else None,
             accept=accept,
             loss_fn=loss_fn,
+            sharded=sharded,
         )
         metrics = asdict(summary)
         if loss_fn is not None:

@@ -949,6 +949,8 @@ def require_gqa_acceptance(recall_metrics, min_recall=0.9):
 
 
 class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
+    scaffold_type = GQAScaffoldTimeMix
+
     def __init__(
         self, *, decay_scale=math.exp(-0.5), target_config=None, layer_idx=None, min_recall=None,
         dynamic_init=True,
@@ -998,7 +1000,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
     @torch.no_grad()
     def step1_math_init(self, source, spec, calibration=None):
         target = spec.target
-        scaffold = GQAScaffoldTimeMix(source, target)
+        scaffold = self.scaffold_type(source, target)
         assigned = initialize_controls(target)
         hidden = default_calibration(source, calibration, target.hidden_size)
         metrics = _fit_gqa(
@@ -1017,6 +1019,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         steps=None,
         config: DistillConfig | None = None,
         val_iter=None,
+        sharded=False,
         **lambdas,
     ):
         def teacher(hidden):
@@ -1031,6 +1034,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             val_iter=val_iter,
             lambdas=lambdas,
             accept=self._accept_recall if self.min_recall is not None else None,
+            sharded=sharded,
         )
 
     @torch.no_grad()
@@ -1090,8 +1094,14 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         )
 
     @torch.no_grad()
-    def step5_collect_metrics(self, source, candidate, calibration=None, **kwargs):
+    def step5_collect_metrics(
+        self, source, candidate, calibration=None, *, sharded=False, **kwargs,
+    ):
         hidden = default_calibration(source, calibration, source.q_proj.in_features)
+        if sharded and not len(hidden):
+            return ErrorReport.from_tensors(
+                "final", hidden, hidden, prefix="tmix_", distributed=True,
+            )
         rotary = _rotary_embedding(source)
         if rotary is not None:
             rotary.to(hidden.device)
@@ -1102,7 +1112,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
                 )) for batch in hidden.split(2)
             ), strict=True)
             report = ErrorReport.from_tensors(
-                "final", torch.cat(actual), torch.cat(teacher), prefix="tmix_"
+                "final", torch.cat(actual), torch.cat(teacher), prefix="tmix_", distributed=sharded,
             )
             if kwargs.get("recall_distances"):
                 report.metrics.update(evaluate_gqa_recall(candidate, kwargs["recall_distances"]))
