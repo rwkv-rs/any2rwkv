@@ -28,6 +28,7 @@ from ..utils.metrics import ErrorReport, nmse
 from ..utils.protocols import ArchitectureSpec, DistillConfig, SurgeryState
 from .base import (
     GaugeRwkvAttention,
+    HybridFrontendRwkvAttention,
     TmixSurgeon,
     absorb_output_residual,
     dplr_forward,
@@ -209,7 +210,13 @@ class GQAScaffoldTimeMix(nn.Module):
         target = self.canonical
         values = tuple(getattr(self, name) for name in self.lambda_names)
         if all(value == 1 for value in values):
-            return rwkv_forward(target, hidden, v_first)
+            return rwkv_forward(target, hidden, v_first, position_ids=position_ids)
+        if isinstance(target, HybridFrontendRwkvAttention):
+            output, first = rwkv_forward(target, hidden, v_first, position_ids=position_ids)
+            exact = exact_gqa_attention(
+                self.source, hidden, rotary=self.rotary, position_ids=position_ids,
+            )
+            return exact.lerp(output, sum(values) / len(values)), first
         r, logits, k, v, left, right, gate, first = prepare_wkv(target, hidden, v_first)
         if not any(values):
             return exact_gqa_attention(
@@ -395,6 +402,180 @@ def _fit_shortcut(target, batches):
     else:
         fit = solve_normal_equations(gram, cross)
     return target.r_k.float() + fit.squeeze(1)
+
+
+def _frontend_targets(source, hidden, rotary, window, sink):
+    """Measure exact far mass, conditional value means and 11823 prefix writes."""
+    positions = torch.arange(hidden.shape[1], device=hidden.device)
+    for batch in hidden.split(2):
+        *_, query, key, value, _ = _parts(source, batch, rotary)
+        numerator = query.new_zeros(query.shape[:-1])
+        denominator = torch.zeros_like(numerator)
+        masses, summaries = [], []
+        for pos in positions.split(256):
+            delta = pos[:, None] - positions
+            rows = query.index_select(2, pos)
+            score = (rows @ key.transpose(-1, -2)) * source.scaling
+            probability = score.masked_fill(delta < 0, -torch.inf).softmax(-1)
+            numerator += probability.sum(-2)
+            denominator += probability.cumsum(-1).masked_fill(delta < 0, 0).sum(-2)
+            if window:
+                probability = probability.masked_fill((delta < window) | (positions < sink), 0)
+            mass = probability.sum(-1)
+            masses.append(mass)
+            summaries.append((probability @ value) / mass.clamp_min(1e-20).unsqueeze(-1))
+        yield (
+            torch.cat(masses, 2).transpose(1, 2),
+            torch.cat(summaries, 2).transpose(1, 2),
+            (numerator / denominator.clamp_min(1e-20)).transpose(1, 2),
+        )
+
+
+def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
+    parameters = (target.g_norm.weight, target.g_norm.bias, target.r_k)
+    original = tuple(parameter.clone() for parameter in parameters)
+    positions = torch.arange(hidden.shape[1], device=hidden.device)[None]
+    use = slice(target.local_window, None)
+
+    def batches(begin, end):
+        for start in range(begin, end, 2):
+            indices = slice(start, min(start + 2, end))
+            batch = hidden[indices]
+            first = None if v_first is None else v_first[indices]
+            mass, summary, _ = teacher[start // 2]
+            inputs, gate, _, _, _, _ = target._frontend_inputs(batch, positions, first)
+            raw, _ = target._scan(inputs, batch)
+            r, _, k, v, _, _ = inputs
+            group, rk, value, _ = _readout_inputs(target, raw, r, k, v, gate)
+            scale = mass[:, use].repeat_interleave(target.head_size, dim=-1)
+            yield group[:, use], rk[:, use], value[:, use], scale, (
+                summary[:, use].flatten(-2) * scale
+            )
+
+    valid = tuple(batches(split or 0, len(hidden)))
+    energy = sum(expected.square().sum() for *_, expected in valid).clamp_min(1e-12)
+
+    def score():
+        return (sum(
+            (_boundary(target, group, rk, value) * scale - expected).square().sum()
+            for group, rk, value, scale, expected in valid
+        ) / energy).item()
+
+    before = score()
+    train = tuple(batches(0, split)) if split else valid
+    weight, bias = streaming_channel_affine(
+        (group, expected - _shortcut(target, rk, value) * scale, scale)
+        for group, rk, value, scale, expected in train
+    )
+    target.g_norm.weight.copy_(weight)
+    target.g_norm.bias.copy_(bias)
+    shortcut = _fit_shortcut(target, train).to(target.r_k)
+    for fraction in (1.0, 0.5, 0.25, 0.125):
+        for parameter, previous, fitted in zip(
+            parameters, original, (weight, bias, shortcut), strict=True,
+        ):
+            parameter.copy_(previous.lerp(fitted.to(previous), fraction))
+        after = score()
+        if after < before and recall_ok():
+            return before, after
+    for parameter, value in zip(parameters, original, strict=True):
+        parameter.copy_(value)
+    return before, before
+
+
+def _fit_frontend(source, target, hidden, scaffold, *, dynamic_init, min_recall):
+    heads, kv_heads, width = _geometry(source)
+    repeats = heads // kv_heads
+    weight = source.q_proj.weight.unflatten(0, (heads, -1))
+    target.r_proj.weight.copy_(weight[:, :width].flatten(0, 1))
+    for name in ("k_proj", "v_proj"):
+        original = getattr(source, name).weight.unflatten(0, (kv_heads, width))
+        getattr(target, name).weight.copy_(original.repeat_interleave(repeats, 0).flatten(0, 1))
+    target.o_proj.weight.copy_(source.o_proj.weight)
+    if _gated(source):
+        channels = heads * width
+        if target.g1.shape[1] < channels:
+            raise ValueError("The GQA sigmoid gate requires one source bank of gate rank")
+        target.g1[:, :channels].copy_(weight[:, width:].flatten(0, 1).T)
+        target.g2.zero_()
+        target.g2[:channels].diagonal().fill_(1)
+    if target.q_norm is not None and getattr(source, "q_norm", None) is not None:
+        target.q_norm.weight.copy_(source.q_norm.weight)
+        target.k_norm.weight.copy_(source.k_norm.weight)
+    if target.far_router is not None:
+        target.far_router.bias.fill_(math.log(1e-4 / (1 - 1e-4)))
+    window, sink = target.local_window, target.sink_tokens
+    if window and hidden.shape[1] <= window + sink:
+        return {"frontend_far_fit_tokens": 0}
+
+    teacher = tuple(_frontend_targets(source, hidden, scaffold.rotary, window, sink))
+    split = calibration_fit_split(hidden, target.hidden_size)
+    if split:
+        split -= split % 2
+    train = slice(None, split)
+    controls = hidden[train, window:].float().flatten(0, 1)
+    metrics = {"frontend_far_fit_tokens": len(controls)}
+    if target.far_router is not None:
+        logits = torch.cat([mass for mass, _, _ in teacher])[train, window:].flatten(0, 1)
+        design = F.pad(controls, (1, 0), value=1)
+        coefficients = streaming_least_squares(
+            [(design, logits.clamp(1e-4, 1 - 1e-4).logit())], ridge_factor=1e-3,
+        )
+        target.far_router.weight.copy_(coefficients[:, 1:])
+        target.far_router.bias.copy_(coefficients[:, 0])
+        metrics["frontend_router_mass_nmse"] = nmse(
+            target.far_router(controls.to(target.far_router.weight)).float().sigmoid(), logits,
+        )
+
+    recall_ok = _frontend_recall_guard(target, min_recall)
+    before, best = _fit_frontend_readout(target, hidden, teacher, split, None, recall_ok)
+    adopted = False
+    if dynamic_init:
+        parameters = (
+            target.w0, target.w1, target.w2, target.a0, target.a1, target.a2,
+            target.g_norm.weight, target.g_norm.bias, target.r_k,
+        )
+        static = tuple(parameter.clone() for parameter in parameters)
+        write = torch.cat([write for _, _, write in teacher])[train, window:].flatten(0, 1)
+        retention = (1 - write).clamp_min(1e-6).pow(0.5 / max(window, 1))
+        decay = (-retention.log() / target.config.decay_scale).clamp(1e-6, 0.99)
+        erase = (retention * (1 - retention)).clamp(1e-6, 0.99)
+        for prefix, probability in (("w", decay), ("a", erase)):
+            bias, down, up = (getattr(target, f"{prefix}{index}") for index in range(3))
+            basis = _control_basis(controls, down.shape[1]).to(down)
+            design = controls @ basis.float()
+            intercept, output = _fit_head_logits(
+                design.tanh() if prefix == "w" else design, probability,
+                (probability * (1 - probability)).sqrt(),
+            )
+            bias.flatten().copy_(intercept.repeat_interleave(width))
+            down.copy_(basis)
+            up.copy_(output.repeat_interleave(width, dim=-1))
+        if recall_ok():
+            _, candidate = _fit_frontend_readout(target, hidden, teacher, split, None, recall_ok)
+            if candidate < best:
+                best, adopted = candidate, True
+        if not adopted:
+            for parameter, value in zip(parameters, static, strict=True):
+                parameter.copy_(value)
+        else:
+            metrics["frontend_11823_far_nmse"] = best
+    return metrics | {
+        "frontend_11823_adopted": adopted,
+        "frontend_far_nmse_before": before,
+        "frontend_far_nmse_after": best,
+    }
+
+
+def _frontend_recall_guard(target, min_recall):
+    def recall():
+        return evaluate_gqa_recall(
+            target, (1024,), use_flash=target.r_proj.weight.is_cuda
+            and target.r_proj.weight.dtype == torch.bfloat16,
+        )["recall_1024_hit_at_1"]
+
+    threshold = max(recall(), min_recall or 0.9)
+    return lambda: recall() >= threshold
 
 
 def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
@@ -974,13 +1155,14 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
 
     def __init__(
         self, *, decay_scale=math.exp(-0.5), target_config=None, layer_idx=None, min_recall=None,
-        dynamic_init=True,
+        dynamic_init=True, frontend_kwargs=None,
     ):
         self.decay_scale = decay_scale
         self.target_config = target_config
         self.layer_idx = layer_idx
         self.min_recall = min_recall
         self.dynamic_init = dynamic_init
+        self.frontend_kwargs = frontend_kwargs or {}
 
     def _accept_recall(self, target):
         use_flash = target.r_proj.weight.is_cuda and target.r_proj.weight.dtype == torch.bfloat16
@@ -1014,7 +1196,16 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         ):
             raise ValueError("RWKV requires whole GQA banks with 128-wide or source heads")
         idx = source.layer_idx if self.layer_idx is None else self.layer_idx
-        target = GaugeRwkvAttention(cfg, idx).to(source.q_proj.weight)
+        if self.frontend_kwargs:
+            if cfg.tmix_hidden_size != heads * width or cfg.head_size != width:
+                raise ValueError("The GQA frontend requires one bank with the source head geometry")
+            frontend = self.frontend_kwargs | {"attn_scaling": source.scaling}
+            target = HybridFrontendRwkvAttention(cfg, idx, **frontend).to(source.q_proj.weight)
+            for name, parameter in target.named_parameters():
+                if name not in {"g1", "g2"} and not name.endswith("_proj.weight"):
+                    parameter.data = parameter.data.float()
+        else:
+            target = GaugeRwkvAttention(cfg, idx).to(source.q_proj.weight)
         target.gqa_bank_width = source.o_proj.in_features
         return ArchitectureSpec(type(source), target, source.config, cfg)
 
@@ -1024,10 +1215,16 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         scaffold = self.scaffold_type(source, target)
         assigned = initialize_controls(target)
         hidden = default_calibration(source, calibration, target.hidden_size)
-        metrics = _fit_gqa(
-            source, target, hidden, scaffold, dynamic_init=self.dynamic_init,
-            accept=self._accept_recall if self.min_recall is not None else None,
-        )
+        if isinstance(target, HybridFrontendRwkvAttention):
+            metrics = _fit_frontend(
+                source, target, hidden, scaffold, dynamic_init=self.dynamic_init,
+                min_recall=self.min_recall,
+            )
+        else:
+            metrics = _fit_gqa(
+                source, target, hidden, scaffold, dynamic_init=self.dynamic_init,
+                accept=self._accept_recall if self.min_recall is not None else None,
+            )
         assigned.update(f"{name}_proj.weight" for name in "rkvo")
         return SurgeryState(scaffold, assigned, reports=[ErrorReport("math_init", metrics)])
 
@@ -1064,6 +1261,25 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         reference_calibration=None,
     ):
         target = state.module.canonical
+        if isinstance(target, HybridFrontendRwkvAttention):
+            if calibration is not None and (
+                not target.local_window or calibration.shape[1] > target.local_window
+                + target.sink_tokens
+            ):
+                split = calibration_fit_split(calibration, target.hidden_size)
+                if split is not None:
+                    teacher = tuple(_frontend_targets(
+                        source, calibration, state.module.rotary,
+                        target.local_window, target.sink_tokens,
+                    ))
+                    before, after = _fit_frontend_readout(
+                        target, calibration, teacher, split - split % 2, v_first,
+                        _frontend_recall_guard(target, self.min_recall),
+                    )
+                    state.reports.append(ErrorReport("absorb_readout", {
+                        "frontend_far_nmse_before": before, "frontend_far_nmse_after": after,
+                    }))
+            return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
         if calibration is not None:
 
             def teacher_features(hidden):
@@ -1126,6 +1342,11 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         rotary = _rotary_embedding(source)
         if rotary is not None:
             rotary.to(hidden.device)
+        if candidate is None and self.frontend_kwargs:
+            state = self.step1_math_init(source, self.step0_load_architecture(source), hidden)
+            report = self.step5_collect_metrics(source, state.module.canonical, hidden, **kwargs)
+            report.metrics.update(state.reports[0].metrics)
+            return report
         if candidate is not None:
             actual, teacher = zip(*(
                 (rwkv_forward(candidate, batch)[0], exact_gqa_attention(

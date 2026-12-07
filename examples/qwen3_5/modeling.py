@@ -28,6 +28,8 @@ from transformers.utils.deprecation import deprecate_kwarg
 
 from any2rwkv.tmix.base import (
     GaugeRwkvAttention,
+    HybridFrontendRwkvAttention,
+    HybridFrontendState,
     initialize_controls,
     rwkv_forward,
     rwkv_reference,
@@ -38,9 +40,9 @@ from .presets import detect_variant
 
 def _mixed_precision_dtype(name, compute_dtype):
     *_, parent, leaf = name.split(".") if "." in name else ("", name)
-    if parent in ("input_layernorm", "post_attention_layernorm", "g_norm") or name in (
-        "model.norm.weight", "norm.weight",
-    ):
+    if parent in (
+        "input_layernorm", "post_attention_layernorm", "g_norm", "q_norm", "k_norm", "far_router",
+    ) or name in ("model.norm.weight", "norm.weight"):
         return torch.float32
     if leaf.startswith("x_") or leaf in {
         "w0", "w1", "w2", "a0", "a1", "a2", "v0", "v1", "v2", "k_k", "k_a", "r_k", "r_scale",
@@ -78,6 +80,10 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         gqa_gate_low_rank_dim: int | None = None,
         gqa_decay_low_rank_dim: int | None = None,
         gqa_a_low_rank_dim: int | None = None,
+        gqa_qk_norm: bool = False,
+        gqa_rope: bool = False,
+        gqa_local_window: int = 0,
+        gqa_sink_tokens: int = 0,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -87,6 +93,12 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             source_config = source_config.to_dict()
         source_config = source_config.get("text_config", source_config)
         self.source_config = source_config
+        self.gqa_qk_norm = gqa_qk_norm
+        self.gqa_rope = gqa_rope
+        self.gqa_local_window = gqa_local_window
+        self.gqa_sink_tokens = gqa_sink_tokens
+        if min(gqa_local_window, gqa_sink_tokens) < 0:
+            raise ValueError("GQA window and sink sizes must be nonnegative")
         geometry = detect_variant(source_config)
         self.variant = geometry.kind if variant is None else variant
         self.vocab_size = source_config["vocab_size"]
@@ -142,12 +154,17 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             }.items()
             if value is not None
         }
-        if rwkv_layer_configs is None and (not shared_config or self.keep_gdn or gqa_overrides):
+        frontend = self.gqa_frontend_kwargs()
+        if rwkv_layer_configs is None and (
+            not shared_config or self.keep_gdn or gqa_overrides or frontend
+        ):
             gqa_width = source_config["num_attention_heads"] * source_config["head_dim"]
             gqa_base = defaults if shared_config else defaults | {
                 "head_size": source_config["head_dim"],
-                "tmix_hidden_size": gqa_width if self.keep_gdn else geometry.tmix_hidden_size,
-                "gate_low_rank_dim": gqa_width if self.keep_gdn else geometry.tmix_hidden_size,
+                "tmix_hidden_size": gqa_width if self.keep_gdn or frontend
+                else geometry.tmix_hidden_size,
+                "gate_low_rank_dim": gqa_width if self.keep_gdn or frontend
+                else geometry.tmix_hidden_size,
             }
             gqa_config = gqa_base | gqa_overrides
             if (
@@ -185,6 +202,23 @@ class Qwen35RWKVConfig(PreTrainedConfig):
                 raise ValueError("RWKV layers must share a TimeMix width for the value residual")
         self.rwkv_config = defaults if rwkv_config is None else rwkv_config
         self.rwkv_layer_configs = rwkv_layer_configs
+        if frontend and any(
+            (cfg := self.get_rwkv_config(index)).head_size != source_config["head_dim"]
+            or cfg.num_attention_heads != source_config["num_attention_heads"]
+            for index, kind in enumerate(source_types) if kind == "full_attention"
+        ):
+            raise ValueError("The GQA frontend requires one bank with the source head geometry")
+
+    def gqa_frontend_kwargs(self):
+        if not (self.gqa_qk_norm or self.gqa_rope or self.gqa_local_window or self.gqa_sink_tokens):
+            return {}
+        return {
+            "qk_norm": self.gqa_qk_norm,
+            "rope_config": self.source_config if self.gqa_rope else None,
+            "local_window": self.gqa_local_window,
+            "sink_tokens": self.gqa_sink_tokens,
+            "norm_eps": self.source_config.get("rms_norm_eps", 1e-6),
+        }
 
     def get_source_config(self):
         cls = Qwen3_5MoeTextConfig if self.variant == "moe" else Qwen3_5TextConfig
@@ -210,6 +244,7 @@ class Qwen35RWKVCache(RwkvCache):
         shared = config.get_rwkv_config()
         shared.num_hidden_layers = config.num_hidden_layers
         super().__init__(shared)
+        self.frontend_states = {}
         views = []
         for index in range(config.num_hidden_layers):
             if not config.is_rwkv_layer(index):
@@ -231,9 +266,55 @@ class Qwen35RWKVCache(RwkvCache):
     def layer_states(self, layer_idx, hidden_states, **kwargs):
         return RwkvCache.layer_states(self.for_layer(layer_idx), layer_idx, hidden_states, **kwargs)
 
+    def copy_frontend_rows(self, prefix, indices, batch):
+        for layer, state in prefix.frontend_states.items():
+            if layer not in self.frontend_states:
+                self.frontend_states[layer] = HybridFrontendState(*(
+                    tensor.new_full(
+                        (batch, *tensor.shape[1:]), -1 if name in ("sink_pos", "win_pos") else 0,
+                    )
+                    for name, tensor in zip(state._fields, state, strict=True)
+                ))
+            for target, source in zip(self.frontend_states[layer], state, strict=True):
+                target.index_copy_(0, indices, source)
+
+    def _copy(self, *, detach):
+        copied = super()._copy(detach=detach)
+        for layer, state in self.frontend_states.items():
+            copied.frontend_states[layer] = HybridFrontendState(*(
+                (tensor.detach() if detach else tensor).clone() for tensor in state
+            ))
+        return copied
+
+    def reset(self, batch_indices=None):
+        super().reset(batch_indices)
+        if batch_indices is None:
+            self.frontend_states.clear()
+        else:
+            for layer, state in self.frontend_states.items():
+                self.frontend_states[layer] = HybridFrontendState(*(
+                    tensor.index_fill(0, batch_indices.to(tensor.device),
+                                      -1 if name in ("sink_pos", "win_pos") else 0)
+                    for name, tensor in zip(state._fields, state, strict=True)
+                ))
+
+    def batch_repeat_interleave(self, repeats):
+        super().batch_repeat_interleave(repeats)
+        for layer, state in self.frontend_states.items():
+            self.frontend_states[layer] = HybridFrontendState(*(
+                tensor.repeat_interleave(repeats, dim=0) for tensor in state
+            ))
+
+    def batch_select_indices(self, indices):
+        super().batch_select_indices(indices)
+        for layer, state in self.frontend_states.items():
+            self.frontend_states[layer] = HybridFrontendState(*(
+                tensor.index_select(0, indices.to(tensor.device)) for tensor in state
+            ))
+
 
 class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
-    def __init__(self, config, rwkv_config, layer_idx):
+    def __init__(self, config, rwkv_config, layer_idx, *, gqa_frontend=None):
         super().__init__()
         if isinstance(config, Qwen3_5MoeTextConfig):
             self.mlp = Qwen3_5MoeSparseMoeBlock(config)
@@ -243,14 +324,16 @@ class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
             self.mlp = Qwen3_5MLP(config, config.intermediate_size)
             norm = Qwen3_5RMSNorm
             gdn = Qwen3_5GatedDeltaNet
-        self.tmix = (
-            gdn(config, layer_idx) if rwkv_config is None
-            else GaugeRwkvAttention(rwkv_config, layer_idx)
-        )
+        if rwkv_config is None:
+            self.tmix = gdn(config, layer_idx)
+        elif gqa_frontend and config.layer_types[layer_idx] == "full_attention":
+            self.tmix = HybridFrontendRwkvAttention(rwkv_config, layer_idx, **gqa_frontend)
+        else:
+            self.tmix = GaugeRwkvAttention(rwkv_config, layer_idx)
         self.input_layernorm = norm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = norm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def _mix_contiguous_spans(self, inputs, v_first, mask):
+    def _mix_contiguous_spans(self, inputs, v_first, mask, position_ids=None):
         width = inputs.shape[1]
         positions = torch.arange(width, device=mask.device)
         starts = torch.where(mask, positions, width).amin(dim=1)
@@ -268,22 +351,30 @@ class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
                 continue
             active = (slice(row, row + 1), slice(start, end))
             first = None if v_first is None else v_first[active]
-            output, first = rwkv_forward(self.tmix, inputs[active], first, cache=None)
+            pos = None if position_ids is None else position_ids.expand_as(mask)[active]
+            output, first = rwkv_forward(self.tmix, inputs[active], first, position_ids=pos)
             padding = (0, 0, start, width - end)
             outputs.append(F.pad(output, padding))
             values.append(F.pad(first, padding))
         return torch.cat(outputs, dim=0), torch.cat(values, dim=0)
 
-    def forward(self, hidden, v_first=None, cache=None, mask=None):
+    def forward(self, hidden, v_first=None, cache=None, mask=None, position_ids=None):
         inputs = self.input_layernorm(hidden)
         if not isinstance(self.tmix, RwkvAttention):
             mixed = self.tmix(inputs, cache=cache, attention_mask=mask)
         elif mask is None:
-            mixed, v_first = rwkv_forward(self.tmix, inputs, v_first, cache=cache)
+            mixed, v_first = rwkv_forward(
+                self.tmix, inputs, v_first, cache=cache, position_ids=position_ids,
+            )
         elif cache is None and (
-            contiguous := self._mix_contiguous_spans(inputs, v_first, mask)
+            contiguous := self._mix_contiguous_spans(inputs, v_first, mask, position_ids)
         ) is not None:
             mixed, v_first = contiguous
+        elif isinstance(self.tmix, HybridFrontendRwkvAttention):
+            mixed, v_first = rwkv_forward(
+                self.tmix, inputs, v_first, cache=cache, attention_mask=mask,
+                position_ids=position_ids,
+            )
         else:
             shift = state = None
             if cache is not None:
@@ -326,7 +417,7 @@ class _Qwen35RWKVPreTrainedModel(PreTrainedModel):
         return super()._check_and_adjust_attn_implementation(attn_implementation, **kwargs)
 
     def _get_dtype_plan(self, dtype):
-        buffers = {r"\.tmix\.r_scale$": torch.float32}
+        buffers = {r"\.tmix\.(?:r_scale|rotary\.(?:original_)?inv_freq)$": torch.float32}
         compute_dtype = getattr(self.config, "mixed_precision_dtype", None)
         if compute_dtype is None:
             return super()._get_dtype_plan(dtype) | buffers
@@ -353,11 +444,14 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
     def __init__(self, config):
         super().__init__(config)
         source = config.get_source_config()
+        frontend = config.gqa_frontend_kwargs()
         self.rwkv_config = config.get_rwkv_config()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         self.layers = nn.ModuleList(
             [
-                Qwen35RWKVDecoderLayer(source, config.get_rwkv_config(idx), idx)
+                Qwen35RWKVDecoderLayer(
+                    source, config.get_rwkv_config(idx), idx, gqa_frontend=frontend,
+                )
                 for idx in range(config.num_hidden_layers)
             ]
         )
@@ -371,6 +465,7 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
         input_ids=None,
         attention_mask=None,
         inputs_embeds=None,
+        position_ids=None,
         cache=None,
         use_cache=None,
         output_hidden_states=None,
@@ -394,6 +489,8 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
         if output_hidden_states is None:
             output_hidden_states = self.config.output_hidden_states
         intermediates = [] if output_hidden_states else None
+        if position_ids is not None:
+            position_ids = position_ids[..., -hidden.shape[1] :]
         first = None
         for layer in self.layers:
             if intermediates is not None:
@@ -403,7 +500,9 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
                 if isinstance(cache, Qwen35RWKVCache)
                 else cache
             )
-            hidden, first = layer(hidden, first, cache=layer_cache, mask=mask)
+            hidden, first = layer(
+                hidden, first, cache=layer_cache, mask=mask, position_ids=position_ids,
+            )
         if cache is not None:
             cache.advance(hidden.shape[1], hidden.shape[0], hidden.device)
         hidden = self.norm(hidden)
@@ -453,6 +552,7 @@ class Qwen35RWKVForCausalLM(_Qwen35RWKVPreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             inputs_embeds=inputs_embeds,
+            position_ids=position_ids,
             cache=cache,
             use_cache=use_cache,
             **kwargs,

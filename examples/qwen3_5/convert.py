@@ -958,6 +958,10 @@ def convert_qwen35(
     gqa_gate_low_rank_dim: int | None = None,
     gqa_decay_low_rank_dim: int | None = None,
     gqa_a_low_rank_dim: int | None = None,
+    gqa_qk_norm: bool = False,
+    gqa_rope: bool = False,
+    gqa_local_window: int = 0,
+    gqa_sink_tokens: int = 0,
     gqa_static_init=False,
     global_kl_steps=0,
     global_kl_lr=DEFAULT_GLOBAL_KL_LR,
@@ -990,7 +994,12 @@ def convert_qwen35(
         gqa_gate_low_rank_dim=gqa_gate_low_rank_dim,
         gqa_decay_low_rank_dim=gqa_decay_low_rank_dim,
         gqa_a_low_rank_dim=gqa_a_low_rank_dim,
+        gqa_qk_norm=gqa_qk_norm,
+        gqa_rope=gqa_rope,
+        gqa_local_window=gqa_local_window,
+        gqa_sink_tokens=gqa_sink_tokens,
     )
+    frontend = config.gqa_frontend_kwargs()
     config.rwkv_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
     for layer_config in config.rwkv_layer_configs:
         if layer_config is not None:
@@ -1065,7 +1074,7 @@ def convert_qwen35(
                 "block_config": asdict(block_config) if block_config else block_steps,
                 "block_loss": "downstream_norm",
                 "mixed_precision": mixed_precision,
-            },
+            } | ({"gqa_frontend": frontend} if frontend else {}),
             sort_keys=True,
             default=str,
         ).encode()
@@ -1126,7 +1135,7 @@ def convert_qwen35(
                 if gdn
                 else GQA2RWKVSurgeon(
                     target_config=mixer_config, min_recall=min_gqa_recall,
-                    dynamic_init=not gqa_static_init,
+                    dynamic_init=not gqa_static_init, frontend_kwargs=frontend,
                 )
             )
             normalized = source_layer.input_layernorm(teacher_hidden)
@@ -1451,6 +1460,10 @@ def main():
     parser.add_argument("--gqa-gate-low-rank-dim", type=int)
     parser.add_argument("--gqa-decay-low-rank-dim", type=int)
     parser.add_argument("--gqa-a-low-rank-dim", type=int)
+    parser.add_argument("--gqa-qk-norm", action="store_true")
+    parser.add_argument("--gqa-rope", action="store_true")
+    parser.add_argument("--gqa-local-window", type=int, default=0)
+    parser.add_argument("--gqa-sink-tokens", type=int, default=0)
     parser.add_argument("--gqa-static-init", action="store_true",
                         help="Use static GQA decay and erase for the Stage 1 baseline")
     parser.add_argument("--decay-scale", type=float, default=8.0)
@@ -1694,6 +1707,10 @@ def _run_conversion(args, parser, rank):
         gqa_gate_low_rank_dim=args.gqa_gate_low_rank_dim,
         gqa_decay_low_rank_dim=args.gqa_decay_low_rank_dim,
         gqa_a_low_rank_dim=args.gqa_a_low_rank_dim,
+        gqa_qk_norm=args.gqa_qk_norm,
+        gqa_rope=args.gqa_rope,
+        gqa_local_window=args.gqa_local_window,
+        gqa_sink_tokens=args.gqa_sink_tokens,
         gqa_static_init=args.gqa_static_init,
         global_kl_steps=args.global_kl_steps,
         global_kl_lr=args.global_kl_lr,

@@ -268,6 +268,103 @@ def test_hybrid_roundtrip_and_cache(variant, device, tmp_path):
     check(multi, expected)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@torch.no_grad()
+def test_gqa_frontend_cache_wrap_and_padded_prefill(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("FlashRWKV2 requires CUDA")
+    torch.manual_seed(42)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    source = tiny_qwen("2b", layers=4).to(device, dtype=dtype)
+    ids = torch.randint(3, 32, (4, 36), device=device)
+    model, report = convert_qwen35(
+        source, calibration_ids=ids, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
+        gqa_local_window=16, gqa_sink_tokens=4,
+    )
+    for layer in (1, 3):
+        assert report["layers"][layer]["gqa_recall"]["recall_1024_hit_at_1"] >= 0.90
+    ids = torch.randint(3, 32, (3, 35), device=device)
+    atol = 0.035 if device == "cuda" else 1e-4
+
+    def check(actual, expected):
+        torch.testing.assert_close(actual.float(), expected.float(), atol=atol, rtol=0)
+
+    full = model(ids, use_cache=False).logits
+    for prefix_length in (2, 6, 19):
+        prefix = model(ids[:, :prefix_length], use_cache=True)
+        check(prefix.logits, full[:, :prefix_length])
+        suffix = model(ids[:, prefix_length:], cache=prefix.cache)
+        check(suffix.logits, full[:, prefix_length:])
+    cache = model(ids[:, :2]).cache
+    for index in range(2, ids.shape[1]):
+        output = model(ids[:, index : index + 1], cache=cache)
+        check(output.logits, full[:, index : index + 1])
+    state = cache.frontend_states[1]
+    assert state.row_pos.tolist() == [35, 35, 35]
+    assert state.sink_pos[0].tolist() == list(range(4))
+    assert sorted(state.win_pos[0].tolist()) == list(range(19, 35))
+
+    padded = ids.clone()
+    padded[1, :-1] = 0
+    padded[2, :12] = 0
+    mask = padded.ne(0)
+    positions = (mask.cumsum(1) - 1).clamp_min(0)
+    expected = torch.cat([
+        model(row[active][None], use_cache=False).logits[:, -1:]
+        for row, active in zip(padded, mask, strict=True)
+    ])
+    check(model(padded, attention_mask=mask, position_ids=positions,
+                use_cache=False).logits[:, -1:], expected)
+    bucketed = _flash_prefill(model, padded, mask)
+    assert bucketed.frontend_states[1].row_pos.tolist() == [34, 0, 22]
+    check(model(padded[:, -1:], cache=bucketed.clone()).logits, expected)
+    direct = model(padded[:, :-1], attention_mask=mask[:, :-1], use_cache=True)
+    check(model(padded[:, -1:], cache=direct.cache).logits, expected)
+    order = torch.tensor([2, 0, 0, 1], device=device)
+    bucketed.reorder_cache(order)
+    check(model(padded[order, -1:], cache=bucketed).logits, expected[order])
+    bucketed.reset(torch.tensor([0], device=device))
+    assert bucketed.frontend_states[1].row_pos[0] == 0
+    assert (bucketed.frontend_states[1].win_pos[0] == -1).all()
+
+
+def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
+    torch.manual_seed(73)
+    config = Qwen35RWKVConfig(
+        tiny_qwen("2b").config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
+        gqa_local_window=16, gqa_sink_tokens=4,
+    )
+    model = Qwen35RWKVForCausalLM(config).train()
+    model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+    ids = torch.randint(3, 32, (2, 24))
+    outputs = model(ids, use_cache=True)
+    assert outputs.cache is None
+    mixer = model.model.layers[1].tmix
+    params = (mixer.q_norm.weight, mixer.k_norm.weight, mixer.far_router.weight,
+              mixer.r_proj.weight, mixer.w0)
+    grads = torch.autograd.grad(outputs.logits.square().mean(), params)
+    assert all(grad.isfinite().all() and grad.abs().max() > 0 for grad in grads)
+
+    model = apply_mixed_precision(model.eval())
+    model.save_pretrained(tmp_path)
+    restored, info = Qwen35RWKVForCausalLM.from_pretrained(
+        tmp_path, dtype=None, output_loading_info=True,
+    )
+    assert not info["missing_keys"] and not info["unexpected_keys"]
+    assert restored.config.gqa_local_window == 16 and restored.config.gqa_sink_tokens == 4
+    assert restored.config.gqa_qk_norm and restored.config.gqa_rope
+    mixer = restored.model.layers[1].tmix
+    assert mixer.q_norm.weight.dtype == mixer.k_norm.weight.dtype == torch.float32
+    assert mixer.far_router.weight.dtype == mixer.far_router.bias.dtype == torch.float32
+    assert mixer.r_proj.weight.dtype == torch.bfloat16
+    assert not any("lora_" in name for name in restored.state_dict())
+    with torch.no_grad():
+        torch.testing.assert_close(
+            restored(ids, use_cache=False).logits, model(ids, use_cache=False).logits,
+        )
+
+
+@torch.no_grad()
 def test_hybrid_audit_skips_native_gdn():
     source = tiny_qwen("2b")
     model, report = convert_qwen35(source, keep_gdn=True, mode="audit")
