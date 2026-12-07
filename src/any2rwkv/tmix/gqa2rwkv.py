@@ -875,13 +875,15 @@ def evaluate_gqa_recall(
         v[:, 15, :, 0] = 1
         controls = torch.randn(
             1, length, attn.hidden_size, generator=torch.Generator().manual_seed(4096 + distance)
-        ).to(device=device, dtype=attn.w0.dtype)
+        ).to(device=device, dtype=attn.r_proj.weight.dtype)
         _, logits, _, _, _, _, gate, _ = prepare_wkv(attn, controls, None)
-        rate = (attn.a0.flatten().float() + (controls @ attn.a1 @ attn.a2).float()).sigmoid()
+        rate = (
+            attn.a0.flatten().float() + (controls.to(attn.a1.dtype) @ attn.a1 @ attn.a2).float()
+        ).sigmoid()
         direction = F.normalize(k * attn.k_k.float().reshape(heads, width), dim=-1)
         rate = rate.reshape_as(k)
         k = k * (1 + (rate - 1) * attn.k_a.float().reshape(heads, width))
-        logits = logits.float() + attn.w0.flatten().float()
+        decay_bias = attn.w0.flatten()
         left, right = -direction, direction * rate
         if use_flash:
             backend = load_flash_rwkv2()
@@ -892,6 +894,7 @@ def evaluate_gqa_recall(
                 backend.pretrain_tmix_wkv7_recurrent_bf16(
                     *(x.flatten(-2).contiguous() for x in tensors),
                     head_size=width,
+                    decay_bias=decay_bias,
                     decay_scale=attn.config.decay_scale,
                 )
                 .reshape_as(v)
@@ -899,13 +902,18 @@ def evaluate_gqa_recall(
             )
             if verify_reference:
                 rq, state_logits, rk, rv, rl, rr = tensors
-                reference_decay = -attn.config.decay_scale * state_logits.float().sigmoid()
+                reference_decay = -attn.config.decay_scale * (
+                    state_logits.flatten(-2).float() + decay_bias.float()
+                ).sigmoid().reshape_as(rk)
                 reference, _ = dplr_scan(rq, rk, rv, rl, rr, reference_decay)
                 metrics[f"flash_reference_{distance}_nmse"] = nmse(raw, reference)
         else:
-            decay = -attn.config.decay_scale * logits.sigmoid().reshape_as(k)
+            decay = -attn.config.decay_scale * (logits.float() + decay_bias.float()).sigmoid()
+            decay = decay.reshape_as(k)
             raw = dplr_scan(q, k, v, left, right, decay)[0]
-        norm = attn.g_norm(raw[:, -1].flatten(-2).to(attn.w0)).reshape(1, heads, width).float()
+        norm = attn.g_norm(
+            raw[:, -1].flatten(-2).to(attn.g_norm.weight)
+        ).reshape(1, heads, width).float()
         shortcut = (q[:, -1] * k[:, -1] * r_k).sum(-1, keepdim=True) * v[:, -1]
         recalled = (norm + shortcut) * gate[:, -1].reshape_as(norm)
         hit = recalled[..., 0] > recalled[..., 1:].amax(-1)
@@ -952,7 +960,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         self.dynamic_init = dynamic_init
 
     def _accept_recall(self, target):
-        use_flash = target.w0.is_cuda and target.w0.dtype == torch.bfloat16
+        use_flash = target.r_proj.weight.is_cuda and target.r_proj.weight.dtype == torch.bfloat16
         metrics = evaluate_gqa_recall(target, use_flash=use_flash, bank_width=target.gqa_bank_width)
         try:
             require_gqa_acceptance(metrics, self.min_recall)
@@ -1006,7 +1014,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         source,
         batch_iter=None,
         *,
-        steps=1,
+        steps=None,
         config: DistillConfig | None = None,
         val_iter=None,
         **lambdas,
@@ -1076,7 +1084,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         return SurgeryState(target, state.assigned_keys, "absorb_error", state.reports)
 
     def step4_blockwise_distill(self, state, source_block, target_block=None, cache=None, **kwargs):
-        accept = self._accept_recall if self.min_recall is not None else None
+        accept = self._accept_recall if self.min_recall else None
         return super().step4_blockwise_distill(
             state, source_block, target_block, cache, accept=accept, **kwargs
         )

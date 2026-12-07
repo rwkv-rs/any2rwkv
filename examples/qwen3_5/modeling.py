@@ -1,6 +1,7 @@
 """Qwen3.5 text decoder with canonical RWKV-7 TimeMix."""
 
 from copy import copy
+from re import escape
 
 import torch
 from torch import nn
@@ -31,6 +32,32 @@ from any2rwkv.tmix.base import (
 )
 
 from .presets import detect_variant
+
+
+def _mixed_precision_dtype(name, compute_dtype):
+    *_, parent, leaf = name.split(".") if "." in name else ("", name)
+    if parent in ("input_layernorm", "post_attention_layernorm", "g_norm") or name in (
+        "model.norm.weight", "norm.weight",
+    ):
+        return torch.float32
+    if leaf.startswith("x_") or leaf in {
+        "w0", "w1", "w2", "a0", "a1", "a2", "v0", "v1", "v2", "k_k", "k_a", "r_k", "r_scale",
+    }:
+        return torch.float32
+    return compute_dtype
+
+
+@torch.no_grad()
+def apply_mixed_precision(model, compute_dtype=torch.bfloat16):
+    """Keep RWKV controls and decoder norms in FP32 with low-precision projections."""
+    if isinstance(model, _Qwen35RWKVPreTrainedModel):
+        model.config.mixed_precision_dtype = str(compute_dtype).removeprefix("torch.")
+    for name, parameter in model.named_parameters():
+        parameter.data = parameter.data.to(_mixed_precision_dtype(name, compute_dtype))
+    for module in model.modules():
+        if isinstance(module, GaugeRwkvAttention):
+            module.r_scale = module.r_scale.float()
+    return model
 
 
 class Qwen35RWKVConfig(PreTrainedConfig):
@@ -250,8 +277,9 @@ class Qwen35RWKVDecoderLayer(nn.Module):
                     self.tmix.layer_idx, shift, state, training=torch.is_grad_enabled()
                 )
             mixed, v_first = torch.cat(outputs, 1), torch.cat(values, 1)
-        residual = hidden + mixed
-        return residual + self.mlp(self.post_attention_layernorm(residual)), v_first
+        residual = (hidden.float() + mixed.float()).to(hidden.dtype)
+        mlp_out = self.mlp(self.post_attention_layernorm(residual))
+        return (residual.float() + mlp_out.float()).to(hidden.dtype), v_first
 
 
 class _Qwen35RWKVPreTrainedModel(PreTrainedModel):
@@ -259,6 +287,18 @@ class _Qwen35RWKVPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     _no_split_modules = ["Qwen35RWKVDecoderLayer"]
     _keys_to_ignore_on_load_missing = [r"\.tmix\.r_scale$"]
+
+    def _get_dtype_plan(self, dtype):
+        compute_dtype = getattr(self.config, "mixed_precision_dtype", None)
+        if compute_dtype is None:
+            return super()._get_dtype_plan(dtype)
+        compute_dtype = getattr(torch, compute_dtype)
+        # Transformers resolves dtype=None to its default dtype before loading tensors.
+        # Declare the checkpoint's mixed policy so the loader does not cast every weight alike.
+        return {
+            rf"^{escape(name)}$": _mixed_precision_dtype(name, compute_dtype)
+            for name, _ in self.named_parameters(remove_duplicate=False)
+        } | {r"\.tmix\.r_scale$": torch.float32}
 
     @torch.no_grad()
     def _init_weights(self, module):

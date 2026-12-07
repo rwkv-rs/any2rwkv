@@ -24,8 +24,34 @@ class GaugeRwkvAttention(RwkvAttention):
         super().__init__(config, layer_idx)
         self.register_buffer("r_scale", torch.ones(self.num_heads, 1))
 
+    def _prepare_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
+        dtype = xr.dtype
+        r = self.r_proj(xr.to(self.r_proj.weight.dtype))
+        k = self.k_proj(xk.to(self.k_proj.weight.dtype)).float()
+        v = self.v_proj(xv.to(self.v_proj.weight.dtype))
+        decay = (xw.to(self.w1.dtype) @ self.w1).tanh() @ self.w2
+        rate = self.a0.flatten().float() + (xa.to(self.a1.dtype) @ self.a1 @ self.a2).float()
+        rate = rate.sigmoid().to(self.a0.dtype).float()
+        gate = (xg.to(self.g1.dtype) @ self.g1).sigmoid() @ self.g2
+        if self.layer_idx == 0 or v_first is None:
+            v_first = v
+        else:
+            value_projection = xv.to(self.v1.dtype) @ self.v1 @ self.v2
+            value_gate = self.v0.flatten().float() + value_projection.float()
+            v = v.float() + (v_first.float() - v.float()) * value_gate.sigmoid()
+        direction = F.normalize(
+            (k * self.k_k.flatten().float()).unflatten(-1, (self.num_heads, self.head_size)),
+            dim=-1,
+        ).flatten(-2)
+        k = k * (1.0 + (rate - 1.0) * self.k_a.flatten().float())
+        tensors = (r, decay, k, v, -direction, direction * rate, gate, v_first)
+        return tuple(t.to(dtype) for t in tensors)
+
     def _flash_shifts(self, hidden_states, attention_shift=None, cu_seqlens=None):
         dtype = hidden_states.dtype
+        if self.x_w.dtype == torch.float32 and cu_seqlens is None:
+            shifted = _shift_inputs(self, hidden_states, attention_shift)
+            return shifted if attention_shift is None else (*shifted, hidden_states[:, -1])
         shifts = load_flash_rwkv2().pretrain_tmix_tokenshift_bf16(
             hidden_states.contiguous().squeeze(0) if cu_seqlens is not None
             else hidden_states.contiguous(),
@@ -46,29 +72,29 @@ class GaugeRwkvAttention(RwkvAttention):
         dtype = hidden_states.dtype
         shifts = self._flash_shifts(hidden_states, attention_shift, cu_seqlens)
         r, decay, k, v, left, right, gate, first = self._prepare_wkv(*shifts[:6], v_first)
-        decay_bias = None
-        if self.tmix_hidden_size == self.hidden_size:
-            decay = (decay.float() + self.w0.float()).to(dtype)
-        else:
-            decay_bias = self.w0.flatten()
         inputs = (r, decay, k, v, left, right)
         if cu_seqlens is not None:
             inputs = tuple(t.view(-1, self.num_heads, self.head_size) for t in inputs)
         raw = backend.pretrain_tmix_wkv7_recurrent_bf16(
             *inputs, head_size=self.head_size, initial_state=wkv_state, cu_seqlens=cu_seqlens,
-            return_final_state=wkv_state is not None, decay_bias=decay_bias,
+            return_final_state=wkv_state is not None, decay_bias=self.w0.flatten(),
             decay_scale=self.config.decay_scale,
         )
         next_state = None
         if wkv_state is not None:
             raw, next_state = raw
-        raw = _unscale_raw(self, raw).reshape_as(r)
-        output = backend.pretrain_tmix_readout_bf16(
-            raw.contiguous(), r, k, v, self.r_k.to(dtype), self.g_norm.weight.to(dtype),
-            self.g_norm.bias.to(dtype), gate, head_size=self.head_size,
-        )
+        if self.g_norm.weight.dtype == torch.float32 or self.r_k.dtype == torch.float32:
+            output, _ = readout(self, raw, r, k, v, gate)
+        else:
+            raw = _unscale_raw(self, raw).reshape_as(r)
+            output = backend.pretrain_tmix_readout_bf16(
+                raw.to(dtype).contiguous(), r, k, v, self.r_k.to(dtype),
+                self.g_norm.weight.to(dtype), self.g_norm.bias.to(dtype), gate,
+                head_size=self.head_size,
+            )
+            output = self.o_proj(output.to(self.o_proj.weight.dtype))
         next_shift = shifts[6] if attention_shift is not None else None
-        return self.o_proj(output.to(self.w0.dtype)).to(dtype), first, next_shift, next_state
+        return output.to(dtype), first, next_shift, next_state
 
 
 @torch.no_grad()
@@ -120,7 +146,7 @@ class TmixSurgeon(BlockSurgeon[TSource, RwkvAttention, TIntermediate]):
             scaffold.canonical,
             pairs(batch_iter),
             lambda hidden: scaffold(hidden)[0],
-            steps=steps if config is None else None,
+            steps=1 if steps is None and config is None else steps,
             config=config,
             val_pairs=None if val_iter is None else pairs(val_iter),
             accept=accept,
@@ -168,23 +194,40 @@ def dplr_forward(r, k, v, left, right, log_decay, *, flash=False, decay_scale=8.
     return result.reshape_as(v).float()
 
 
-def prepare_wkv(attn, hidden, first, shift=None):
+def _shift_inputs(attn, hidden, shift):
     previous = (
         F.pad(hidden[:, :-1], (0, 0, 1, 0))
         if shift is None
         else torch.cat((shift[:, None], hidden[:, :-1]), dim=1)
     )
+    if isinstance(attn, GaugeRwkvAttention) and attn.x_w.dtype == torch.float32:
+        delta = previous.float() - hidden.float()
+        return tuple(
+            (hidden + delta * getattr(attn, f"x_{name}")).to(hidden.dtype)
+            if name in "rkg" else hidden + delta * getattr(attn, f"x_{name}")
+            for name in "rwkvag"
+        )
     delta = previous - hidden
-    shifted = [hidden + delta * getattr(attn, f"x_{name}") for name in "rwkvag"]
-    if attn.layer_idx and first is None:
-        first = attn.v_proj(shifted[3])
+    return tuple(hidden + delta * getattr(attn, f"x_{name}") for name in "rwkvag")
+
+
+def prepare_wkv(attn, hidden, first, shift=None):
+    shifted = _shift_inputs(attn, hidden, shift)
+    if attn.layer_idx and first is None and not isinstance(attn, GaugeRwkvAttention):
+        first = attn.v_proj(shifted[3].to(attn.v_proj.weight.dtype))
     return attn._prepare_wkv(*shifted, first)
 
 
 def readout(attn, raw, r, k, v, gate):
     shape = (attn.num_heads, attn.head_size)
     raw = _unscale_raw(attn, raw)
-    normalized = attn.g_norm(raw.reshape(-1, attn.tmix_hidden_size).to(attn.g_norm.weight))
+    raw = raw.reshape(-1, attn.tmix_hidden_size)
+    norm = attn.g_norm
+    if norm.weight.dtype == torch.float32 or attn.r_k.dtype == torch.float32:
+        normalized = F.group_norm(raw.float(), norm.num_groups, norm.weight.float(),
+                                  norm.bias.float(), norm.eps)
+    else:
+        normalized = norm(raw.to(norm.weight.dtype))
     shortcut = (r.float() * k.float()).unflatten(-1, shape) * attn.r_k.float()
     shortcut = shortcut.sum(-1, keepdim=True) * v.float().unflatten(-1, shape)
     boundary = normalized.reshape_as(r).float() + shortcut.flatten(-2)
@@ -256,11 +299,9 @@ def rwkv_forward(attn: RwkvAttention, hidden, v_first=None, *, cache=None):
         cache.update_layer(attn.layer_idx, attention_shift=hidden[:, -1], training=False)
         return output, first
     if flash:
-        if attn.layer_idx and v_first is None:
-            previous = F.pad(hidden[:, :-1], (0, 0, 1, 0))
-            if shift is not None:
-                previous = torch.cat((shift[:, None], hidden[:, :-1]), dim=1)
-            v_first = attn.v_proj(hidden + (previous - hidden) * attn.x_v)
+        if attn.layer_idx and v_first is None and not isinstance(attn, GaugeRwkvAttention):
+            xv = _shift_inputs(attn, hidden, shift)[3]
+            v_first = attn.v_proj(xv.to(attn.v_proj.weight.dtype))
         result = attn(hidden, v_first, shift, state, use_unfused_projections=True)
     else:
         result = rwkv_reference(attn, hidden, v_first, shift, state)
@@ -435,7 +476,9 @@ def absorb_output_residual(
         target.o_proj.weight.copy_(weight)
 
 
-def distill_block(state, target_block, cache, *, forward=None, steps=0, config=None, accept=None):
+def distill_block(
+    state, target_block, cache, *, forward=None, steps=None, config=None, accept=None, loss_fn=None,
+):
     if forward is not None and (steps or config is not None):
         hidden, first = (cache.load(), cache.load_v_first()) if cache is not None else (None, None)
         pairs, predict, *validation = forward(state.module, hidden, first)
@@ -443,10 +486,15 @@ def distill_block(state, target_block, cache, *, forward=None, steps=0, config=N
             state.module,
             pairs,
             predict,
-            steps=steps if config is None else None,
+            steps=steps,
             config=config,
             val_pairs=validation[0] if validation else None,
             accept=accept,
+            loss_fn=loss_fn,
         )
-        state.reports.append(ErrorReport("block_distill", asdict(summary)))
+        metrics = asdict(summary)
+        if loss_fn is not None:
+            metrics["train_loss"] = metrics.pop("train_nmse")
+            metrics["val_loss"] = metrics.pop("val_nmse")
+        state.reports.append(ErrorReport("block_distill", metrics))
     return state

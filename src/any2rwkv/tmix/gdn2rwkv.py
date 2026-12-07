@@ -571,7 +571,7 @@ class GDN2RWKVSurgeon(TmixSurgeon[nn.Module, GDNScaffoldTimeMix]):
         source,
         batch_iter=None,
         *,
-        steps=1,
+        steps=None,
         config: DistillConfig | None = None,
         val_iter=None,
         **lambdas,

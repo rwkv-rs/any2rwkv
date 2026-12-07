@@ -113,7 +113,8 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
         source_block=None,
         target_block=None,
         block_forward=None,
-        block_steps=0,
+        block_loss_fn=None,
+        block_steps=None,
         intra_config=None,
         block_config=None,
         val_iter=None,
@@ -154,6 +155,7 @@ class BlockSurgeon(ABC, Generic[TSource, TTarget, TIntermediate]):
                 target_block,
                 cache,
                 forward=block_forward,
+                loss_fn=block_loss_fn,
                 steps=block_steps,
                 config=block_config,
             )
@@ -182,6 +184,8 @@ class DistillConfig:
     val_fraction: float = 0.1
     patience: int | None = None
     min_delta: float = 1e-5
+    projection_lr_scale: float = 0.1
+    full_rate_decay: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -192,12 +196,24 @@ class DistillSummary:
     steps: int
 
 
-def distill_parameter_groups(named_parameters, lr, decay_lr_scale, *, full_rate_decay=()):
-    groups = ({"params": [], "lr": lr}, {"params": [], "lr": lr * decay_lr_scale})
+def distill_parameter_groups(
+    named_parameters, lr, decay_lr_scale, *, projection_lr_scale=1.0, full_rate_decay=(),
+):
+    groups = {
+        scale: {"params": [], "lr": lr * scale}
+        for scale in (1.0, decay_lr_scale, projection_lr_scale)
+    }
+    projections = {"r_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight"}
     for name, parameter in named_parameters:
-        slow_decay = name.rsplit(".", 1)[-1] in {"w0", "w1", "w2"} and name not in full_rate_decay
-        groups[slow_decay]["params"].append(parameter)
-    return [group for group in groups if group["params"]]
+        leaf = name.rsplit(".", 1)[-1]
+        scale = 1.0
+        free_decay = name in full_rate_decay or leaf in full_rate_decay
+        if leaf in {"w0", "w1", "w2"} and not free_decay:
+            scale = decay_lr_scale
+        elif ".".join(name.rsplit(".", 2)[-2:]) in projections:
+            scale = projection_lr_scale
+        groups[scale]["params"].append(parameter)
+    return [group for group in groups.values() if group["params"]]
 
 
 def distill_lr_schedule(optimizer, total, warmup_ratio):
@@ -239,8 +255,9 @@ def fit_outputs(
     config: DistillConfig | None = None,
     val_pairs=None,
     accept=None,
+    loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> DistillSummary:
-    """Fit fixed teacher outputs and restore the best held-out NMSE parameters."""
+    """Fit fixed teacher outputs and restore the best held-out parameters."""
     legacy = config is None and steps is not None
     config = config or DistillConfig(val_fraction=0.0 if legacy else 0.1)
     if lr is not None:
@@ -285,6 +302,8 @@ def fit_outputs(
         ((name, master) for (name, _), master in zip(named, masters, strict=True)),
         config.lr,
         config.decay_lr_scale,
+        projection_lr_scale=config.projection_lr_scale,
+        full_rate_decay=config.full_rate_decay,
     )
     optimizer = torch.optim.AdamW(groups, fused=False)
     total = steps if steps is not None else config.epochs * len(pairs)
@@ -299,12 +318,17 @@ def fit_outputs(
     def evaluate(batches):
         error = energy = 0.0
         for inputs, teacher in batches:
-            squared, denominator = errors(inputs, teacher)
-            error += squared.item()
-            energy += denominator.item()
+            if loss_fn is None:
+                squared, denominator = errors(inputs, teacher)
+                error += squared.item()
+                energy += denominator.item()
+            else:
+                tokens = teacher.numel() // teacher.shape[-1] if teacher.ndim >= 2 else 1
+                error += loss_fn(forward(inputs), teacher).item() * tokens
+                energy += tokens
         score = error / max(energy, 1e-8)
         if not math.isfinite(score):
-            raise FloatingPointError("non-finite distillation validation NMSE")
+            raise FloatingPointError("non-finite distillation validation loss")
         return score
 
     best_epoch = stale = completed = 0
@@ -319,8 +343,11 @@ def fit_outputs(
             for step in range(total):
                 inputs, teacher = pairs[step % len(pairs)]
                 optimizer.zero_grad(set_to_none=True)
-                error, energy = errors(inputs, teacher)
-                loss = error / energy.clamp_min(1e-8)
+                if loss_fn is None:
+                    error, energy = errors(inputs, teacher)
+                    loss = error / energy.clamp_min(1e-8)
+                else:
+                    loss = loss_fn(forward(inputs), teacher)
                 if not torch.isfinite(loss):
                     raise FloatingPointError("non-finite distillation loss")
                 gradients = torch.autograd.grad(loss, parameters, allow_unused=True)

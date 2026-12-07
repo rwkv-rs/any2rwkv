@@ -35,7 +35,7 @@ from any2rwkv.utils.protocols import (
     distill_parameter_groups,
 )
 
-from .modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM
+from .modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM, apply_mixed_precision
 from .presets import detect_variant
 
 DEFAULT_GLOBAL_KL_LR = 3e-5
@@ -63,7 +63,7 @@ def _homotopy_steps(steps, *, epoch_training):
     for group in names:
         for value in (1.0,) if epoch_training and "lambda_feature" not in group else (0.5, 1.0):
             active.update(dict.fromkeys(group, value))
-            stages.append({"steps": steps, **active})
+            stages.append({"steps": None if epoch_training else steps, **active})
     return stages
 
 
@@ -82,10 +82,24 @@ def _validation_count(count, fraction):
 def _gqa_recall(mixer, *, verify_reference=False, bank_width=None):
     return evaluate_gqa_recall(
         mixer,
-        use_flash=mixer.w0.is_cuda and mixer.w0.dtype == torch.bfloat16,
+        use_flash=mixer.r_proj.weight.is_cuda and mixer.r_proj.weight.dtype == torch.bfloat16,
         verify_reference=verify_reference,
         bank_width=bank_width,
     )
+
+
+def _downstream_norm_block_loss(next_norm):
+    def loss(prediction, teacher):
+        pred_norm = next_norm(prediction).float()
+        target_norm = next_norm(teacher).float()
+        diff = pred_norm - target_norm
+        norm_nmse = diff.square().sum() / target_norm.square().sum().clamp_min(1e-12)
+        ch_rms = target_norm.detach().square().mean(dim=(0, 1), keepdim=True).sqrt().clamp_min(1e-4)
+        channel_balanced = (diff / ch_rms).square().mean()
+        cosine_loss = (1.0 - F.cosine_similarity(pred_norm, target_norm, dim=-1, eps=1e-8)).mean()
+        return (norm_nmse + channel_balanced + cosine_loss) / 3.0
+
+    return loss
 
 
 def _save_safetensors(path, tensors, metadata):
@@ -222,6 +236,7 @@ def global_kl_polish(
     steps=0,
     lr=DEFAULT_GLOBAL_KL_LR,
     decay_lr_scale=0.075,
+    projection_lr_scale=1.0,
     gqa_decay_lr_scale=None,
     init_gqa_decay=False,
     train_norms=False,
@@ -391,6 +406,7 @@ def global_kl_polish(
          if name not in gqa_decay_names and name not in lora_names),
         lr,
         decay_lr_scale,
+        projection_lr_scale=projection_lr_scale,
     )
     gqa_decay_masters = [master for name, master in named_masters if name in gqa_decay_names]
     if gqa_decay_masters:
@@ -710,6 +726,7 @@ def global_kl_polish(
         "validation_context_length": validation_ids.shape[1],
         "lr": lr,
         "decay_lr_scale": decay_lr_scale,
+        "projection_lr_scale": projection_lr_scale,
         "gqa_decay_lr_scale": gqa_decay_lr_scale,
         "init_gqa_decay": init_gqa_decay,
         "train_norms": train_norms,
@@ -802,8 +819,8 @@ def convert_qwen35(
     wkv_mode="fp32io16",
     math_calibration_sequences=128,
     validation_fraction=None,
-    intra_steps=1,
-    block_steps=1,
+    intra_steps=None,
+    block_steps=None,
     cache=None,
     polish=None,
     intra_config=None,
@@ -827,7 +844,10 @@ def convert_qwen35(
         raise ValueError(f"unknown conversion mode {mode!r}")
     if mode == "full" and calibration_ids is None:
         raise ValueError("full conversion requires calibration token IDs")
+    if block_steps is None and block_config is None:
+        block_steps = 1
     device = torch.device(device or source.device)
+    mixed_precision = device.type == "cuda" and source.dtype == torch.bfloat16
     source.to("cpu" if offload_source_layers else device).eval()
     variant = detect_variant(source.config)
     config = Qwen35RWKVConfig(
@@ -880,7 +900,10 @@ def convert_qwen35(
     train = slice(None, train_count)
     math_train = slice(None, min(train_count, math_calibration_sequences))
     validation = slice(-count, None) if count else slice(0, 0)
-    gqa_stages = _homotopy_steps(intra_steps, epoch_training=intra_config is not None)
+    gqa_stages = _homotopy_steps(
+        1 if intra_steps is None else intra_steps,
+        epoch_training=intra_steps is None and intra_config is not None,
+    )
     conversion_key = hashlib.sha256(calibration_ids.cpu().contiguous().numpy().tobytes())
     conversion_key.update(
         json.dumps(
@@ -898,6 +921,8 @@ def convert_qwen35(
                 "intra_config": asdict(intra_config) if intra_config else intra_steps,
                 "gqa_intra_stages": gqa_stages,
                 "block_config": asdict(block_config) if block_config else block_steps,
+                "block_loss": "downstream_norm",
+                "mixed_precision": mixed_precision,
             },
             sort_keys=True,
             default=str,
@@ -976,6 +1001,10 @@ def convert_qwen35(
                 h = student_hidden if cached_hidden is None else cached_hidden.to(teacher_hidden)
                 f = first if cached_first is None else cached_first.to(teacher_hidden)
                 layer.tmix = candidate
+                if mixed_precision:
+                    apply_mixed_precision(layer.tmix)
+                if not gdn:
+                    rebalance_rwkv_gauge(layer.tmix)
                 if block_config is None:
                     return [(None, next_teacher)], lambda _: layer(h, f)[0]
                 pairs = [((h[train], None if f is None else f[train]), next_teacher[train])]
@@ -996,6 +1025,8 @@ def convert_qwen35(
             elif restoring and checkpoint.is_file():
                 spec = surgeon.step0_load_architecture(mixer)
                 layer.tmix = spec.target
+                if mixed_precision:
+                    apply_mixed_precision(layer.tmix)
                 entry = _load_layer(checkpoint, layer.tmix, conversion_key)
                 spec.target_contract.check(layer.tmix, layer.tmix.state_dict()).assert_complete(
                     f"resumed layer {index}"
@@ -1023,6 +1054,20 @@ def convert_qwen35(
                     and mixer_config.tmix_hidden_size > mixer.o_proj.in_features
                 ):
                     absorb_kwargs["reference_calibration"] = math_hidden
+                loss_fn = None
+                layer_block_config = block_config
+                if mode == "full" and (block_steps or block_config is not None):
+                    next_norm = (
+                        source.model.layers[index + 1].input_layernorm
+                        if index + 1 < config.num_hidden_layers else source.model.norm
+                    )
+                    next_norm.to(device).requires_grad_(False)
+                    loss_fn = _downstream_norm_block_loss(next_norm)
+                    if not gdn:
+                        layer_block_config = replace(
+                            block_config or DistillConfig(val_fraction=0.0),
+                            full_rate_decay=("w0", "w1", "w2"),
+                        )
                 layer.tmix, result = surgeon.run(
                     mixer,
                     math_hidden,
@@ -1035,9 +1080,10 @@ def convert_qwen35(
                     absorb_kwargs=absorb_kwargs,
                     metric_calibration=normalized[validation] if count else None,
                     intra_config=intra_config,
-                    block_config=block_config,
+                    block_config=layer_block_config,
                     cache=cache,
                     block_forward=fit_block,
+                    block_loss_fn=loss_fn,
                     block_steps=block_steps,
                     target_block=layer,
                 )
@@ -1099,7 +1145,9 @@ def convert_qwen35(
         rotary.cpu()
     if target is not None:
         target.eval()
-        if keep_gdn and mode == "init_only" and count:
+        if mixed_precision:
+            apply_mixed_precision(target)
+        if keep_gdn and count:
             source.model.norm.to(device)
             source.lm_head.to(device)
             teacher = source.model.norm(teacher_hidden[validation]).flatten(0, 1)
@@ -1160,6 +1208,9 @@ def _load_calibration_tokens(path, *, count=None, length=None):
         ids = torch.from_numpy(np.memmap(path, dtype=dtype, mode="c", shape=(rows, context)))
     else:
         ids = load_file(path)["input_ids"]
+    if length is not None and length > ids.shape[1]:
+        tokens = ids.numel() // length * length
+        ids = ids.reshape(-1)[:tokens].reshape(-1, length)
     return ids[:count, :length]
 
 
@@ -1196,6 +1247,7 @@ def main():
     parser.add_argument("--intra-batch-size", type=int)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--decay-lr-scale", type=float, default=0.02)
+    parser.add_argument("--projection-lr-scale", type=float, default=0.1)
     parser.add_argument("--val-fraction", type=float, default=0.1)
     parser.add_argument(
         "--min-gqa-recall", type=float,
@@ -1204,6 +1256,7 @@ def main():
     parser.add_argument("--global-kl-steps", type=int, default=0)
     parser.add_argument("--global-kl-lr", type=float, default=DEFAULT_GLOBAL_KL_LR)
     parser.add_argument("--global-kl-decay-lr-scale", type=float, default=0.075)
+    parser.add_argument("--global-kl-projection-lr-scale", type=float, default=1.0)
     parser.add_argument(
         "--global-kl-gqa-decay-lr-scale", type=float,
         help="LR multiplier for GQA w0, w1, and w2; defaults to 1.0 when initialized in this run",
@@ -1254,6 +1307,7 @@ def main():
         "--global-kl-validation-tokens", type=Path,
         help="Held-out pack for --global-kl-from, with an independent context length",
     )
+    parser.add_argument("--global-kl-validation-context-length", type=int)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -1261,7 +1315,10 @@ def main():
         parser.error("Distributed conversion requires a CUDA --global-kl-from run")
     if args.global_kl_from and (not args.global_kl_steps or not args.calibration_tokens):
         parser.error("--global-kl-from requires --global-kl-steps and --calibration-tokens")
-    separate_packs = args.global_kl_training_tokens or args.global_kl_validation_tokens
+    separate_packs = (
+        args.global_kl_training_tokens or args.global_kl_validation_tokens
+        or args.global_kl_validation_context_length is not None
+    )
     if separate_packs and not args.global_kl_from:
         parser.error("Separate Global KL token packs require --global-kl-from")
     if not 0 <= args.val_fraction < 1:
@@ -1273,6 +1330,7 @@ def main():
     global_options = dict(
         batch_size=args.global_kl_batch_size,
         decay_lr_scale=args.global_kl_decay_lr_scale,
+        projection_lr_scale=args.global_kl_projection_lr_scale,
         gqa_decay_lr_scale=args.global_kl_gqa_decay_lr_scale,
         init_gqa_decay=args.global_kl_init_gqa_decay,
         train_norms=args.global_kl_train_norms,
@@ -1309,7 +1367,9 @@ def main():
         ).input_ids
     if args.global_kl_from:
         if args.global_kl_validation_tokens:
-            validation_ids = _load_calibration_tokens(args.global_kl_validation_tokens)
+            validation_ids = _load_calibration_tokens(
+                args.global_kl_validation_tokens, length=args.global_kl_validation_context_length,
+            )
         else:
             count = _validation_count(len(ids), args.val_fraction)
             if not count:
@@ -1319,8 +1379,12 @@ def main():
             _load_calibration_tokens(path, length=ids.shape[1])
             for path in args.global_kl_training_tokens
         )
-        target = Qwen35RWKVForCausalLM.from_pretrained(args.global_kl_from, dtype=dtype)
+        target = Qwen35RWKVForCausalLM.from_pretrained(args.global_kl_from, dtype=None)
         target.to(args.device)
+        if dtype == torch.bfloat16:
+            apply_mixed_precision(target)
+        else:
+            target.float()
         if world_size > 1:
             dist.init_process_group("nccl", device_id=torch.device(args.device))
         try:
@@ -1354,6 +1418,7 @@ def main():
         batch_size=args.intra_batch_size or args.batch_size,
         lr=args.lr,
         decay_lr_scale=args.decay_lr_scale,
+        projection_lr_scale=args.projection_lr_scale,
         val_fraction=args.val_fraction,
     )
     target, _ = convert_qwen35(
@@ -1368,13 +1433,10 @@ def main():
         wkv_mode=args.wkv_mode,
         math_calibration_sequences=args.math_calibration_sequences,
         validation_fraction=args.val_fraction if args.mode != "audit" else None,
-        intra_steps=args.intra_steps if args.intra_steps is not None else 1,
-        block_steps=args.block_steps if args.block_steps is not None else 1,
-        intra_config=intra_config if args.intra_steps is None else None,
-        block_config=(
-            replace(intra_config, epochs=args.block_epochs, batch_size=args.batch_size)
-            if args.block_steps is None else None
-        ),
+        intra_steps=args.intra_steps,
+        block_steps=args.block_steps,
+        intra_config=intra_config,
+        block_config=replace(intra_config, epochs=args.block_epochs, batch_size=args.batch_size),
         resume=args.resume,
         min_gqa_recall=0.9 if args.mode == "full" and args.min_gqa_recall is None
         else args.min_gqa_recall,

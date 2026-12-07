@@ -21,7 +21,7 @@ from any2rwkv.utils.eval import (
 )
 
 from .convert import load_source
-from .modeling import Qwen35RWKVCache, Qwen35RWKVForCausalLM
+from .modeling import Qwen35RWKVCache, Qwen35RWKVForCausalLM, apply_mixed_precision
 
 
 @torch.no_grad()
@@ -237,8 +237,12 @@ def main():
             return
         if dtype == torch.bfloat16:
             torch.cuda.empty_cache()
-        converted = Qwen35RWKVForCausalLM.from_pretrained(args.converted, dtype=dtype)
+        converted = Qwen35RWKVForCausalLM.from_pretrained(args.converted, dtype=None)
         converted.to(args.device)
+        if dtype == torch.bfloat16:
+            apply_mixed_precision(converted)
+        else:
+            converted.float()
         after = _measure_model(converted, AutoTokenizer.from_pretrained(args.converted), **options)
         if rank == 0:
             args.output.mkdir(parents=True, exist_ok=True)

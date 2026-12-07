@@ -33,8 +33,10 @@ from any2rwkv.utils.eval import (
     compare_eval_reports,
     run_uncheatable_eval,
 )
+from any2rwkv.utils.protocols import distill_parameter_groups, fit_outputs
 from examples.qwen3_5.convert import (
     _CmixLoRALinear,
+    _downstream_norm_block_loss,
     _load_calibration_tokens,
     _training_batches,
     convert_qwen35,
@@ -42,7 +44,7 @@ from examples.qwen3_5.convert import (
     load_source,
 )
 from examples.qwen3_5.eval import _flash_prefill
-from examples.qwen3_5.modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM
+from examples.qwen3_5.modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM, apply_mixed_precision
 from examples.qwen3_5.presets import PRESETS
 
 
@@ -52,6 +54,42 @@ def cpu_threads():
     torch.set_num_threads(2)
     yield
     torch.set_num_threads(previous)
+
+
+def test_downstream_norm_block_distillation():
+    norm = torch.nn.LayerNorm(3, elementwise_affine=False)
+    loss = _downstream_norm_block_loss(norm)
+    model = torch.nn.Linear(3, 3, bias=False)
+    with torch.no_grad():
+        model.weight.copy_(torch.eye(3))
+    a = torch.tensor([[[1.0, -1.0, 0.5]]])
+    b = torch.tensor([[[-0.5, 1.0, 0.25], [1.0, 0.25, 0.8], [0.5, -0.75, 1.0]]])
+    train = a.roll(1, dims=-1)
+    initial = loss(model(a), train).item()
+    validation = [(a, train), (b, b.roll(1, dims=-1))]
+    summary = fit_outputs(
+        model, [(a, train)], model, loss_fn=loss, val_pairs=validation,
+        config=DistillConfig(epochs=4, lr=0.05, batch_size=1),
+    )
+    assert summary.best_epoch > 0
+    assert summary.train_nmse < initial
+    assert summary.val_nmse == pytest.approx(
+        (loss(model(a), train).item() + 3 * loss(model(b), validation[1][1]).item()) / 4,
+    )
+    torch.testing.assert_close(loss(b, b), torch.tensor(0.0), atol=1e-7, rtol=0.0)
+
+
+def test_distillation_projection_and_decay_learning_rates():
+    names = ("r_proj.weight", "canonical.k_proj.weight", "6.v_proj.weight", "o_proj.weight",
+             "g1", "g_norm.bias", "w0", "6.w1", "7.w2")
+    parameters = {name: torch.nn.Parameter(torch.zeros(1)) for name in names}
+    groups = distill_parameter_groups(
+        parameters.items(), 1.0, 0.02, projection_lr_scale=0.1, full_rate_decay=("w0", "6.w1"),
+    )
+    rates = {id(parameter): group["lr"] for group in groups for parameter in group["params"]}
+    assert tuple(rates[id(parameters[name])] for name in names) == (
+        0.1, 0.1, 0.1, 0.1, 1.0, 1.0, 1.0, 1.0, 0.02,
+    )
 
 
 def tiny_qwen(variant, *, layers=2):
@@ -725,6 +763,42 @@ def test_cuda_flashrwkv2_cache(wkv_mode):
             loss = model(ids, use_cache=False).logits.float().square().mean()
             gradients = torch.autograd.grad(loss, model.model.layers[0].tmix.w1)[0]
         assert torch.isfinite(gradients).all() and gradients.abs().max() > 0
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_mixed_precision_checkpoint_and_cache(device, tmp_path):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("FlashRWKV2 requires CUDA")
+    torch.manual_seed(47)
+    source = tiny_qwen("2b")
+    ids = torch.tensor([[3, 4, 5, 6]], device=device)
+    model, _ = convert_qwen35(source, calibration_ids=ids.cpu(), keep_gdn=True)
+    apply_mixed_precision(model.to(device))
+    mixer = model.model.layers[1].tmix
+    with torch.no_grad():
+        mixer.w0.fill_(-4.001)
+    model.save_pretrained(tmp_path)
+    restored = Qwen35RWKVForCausalLM.from_pretrained(tmp_path, dtype=None).to(device)
+    for name, tensor in model.state_dict().items():
+        assert restored.state_dict()[name].dtype == tensor.dtype, name
+    restored_mixer = restored.model.layers[1].tmix
+    assert all(
+        parameter.dtype == torch.float32 for parameter in
+        (restored_mixer.w0, restored_mixer.w1, restored_mixer.x_r, restored_mixer.r_scale,
+         restored_mixer.g_norm.weight, restored_mixer.r_k, restored.model.norm.weight)
+    )
+    assert restored_mixer.r_proj.weight.dtype == restored_mixer.g1.dtype == torch.bfloat16
+    torch.testing.assert_close(restored_mixer.w0, mixer.w0, rtol=0, atol=0)
+    if device == "cuda":
+        loss = restored(ids, use_cache=False).logits.float().square().mean()
+        grads = torch.autograd.grad(loss, (restored_mixer.w0, restored_mixer.r_proj.weight))
+        assert all(grad.isfinite().all() and grad.abs().max() > 0 for grad in grads)
+        assert grads[0].dtype == torch.float32 and grads[1].dtype == torch.bfloat16
+        with torch.no_grad():
+            full = restored(ids, use_cache=False).logits
+            prefix = restored(ids[:, :2], use_cache=True)
+            cached = restored(ids[:, 2:], cache=prefix.cache, use_cache=True).logits
+        torch.testing.assert_close(cached.float(), full[:, 2:].float(), atol=0.035, rtol=0.15)
 
 
 def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):
