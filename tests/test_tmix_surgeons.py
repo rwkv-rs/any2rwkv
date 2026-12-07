@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -16,6 +18,7 @@ from any2rwkv.tmix import (
 )
 from any2rwkv.tmix.base import (
     GaugeRwkvAttention,
+    absorb_output_residual,
     initialize_controls,
     prepare_wkv,
     readout,
@@ -24,11 +27,17 @@ from any2rwkv.tmix.base import (
     rwkv_reference,
     wkv_features,
 )
-from any2rwkv.tmix.gqa2rwkv import evaluate_gqa_recall, exact_gqa_attention
+from any2rwkv.tmix.gqa2rwkv import (
+    _prefix_write_probability,
+    evaluate_gqa_recall,
+    exact_gqa_attention,
+    require_gqa_acceptance,
+)
 from any2rwkv.tmix.kda2rwkv import kda_to_dplr
 from any2rwkv.tmix.qsa2gqa import DenseGQA
 from any2rwkv.tmix.qsa2rwkv import QSA2RWKVSurgeon
 from any2rwkv.utils import SurgeryIncompleteWarning
+from any2rwkv.utils.math_ops import solve_normal_equations
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -411,6 +420,109 @@ def test_gqa_decay_and_erase_gradients_are_live():
     assert all(gradient.isfinite().all() and gradient.abs().max() > 0 for gradient in gradients)
 
 
+def test_gqa_prefix_write_probability_matches_exact_prefix_ratios():
+    length = 8
+    positions = torch.arange(length)
+    distance = positions[:, None] - positions[None, :]
+    for retention in (1.0, 0.8):
+        scores = (distance.double() * math.log(retention)).masked_fill(distance < 0, -torch.inf)
+        probability = scores.softmax(-1)
+        expected = retention ** distance.clamp(min=0).double()
+        expected = 1.0 / expected.tril().sum(-1)
+        torch.testing.assert_close(_prefix_write_probability(probability), expected)
+    sink = torch.zeros(length, length, dtype=torch.float64)
+    sink[:, 3] = 4
+    write = _prefix_write_probability(sink.masked_fill(distance < 0, -torch.inf).softmax(-1))
+    assert write[3] > 0.9 and write[4] < 0.02
+
+
+@pytest.mark.parametrize("gate_rank", [128, 256])
+@torch.no_grad()
+def test_widened_gqa_dynamic_controls_and_readout(gate_rank, monkeypatch):
+    torch.manual_seed(31)
+    source = Qwen3_5Attention(
+        Qwen3_5TextConfig(
+            hidden_size=32, num_hidden_layers=1, layer_types=["full_attention"],
+            num_attention_heads=1, num_key_value_heads=1, head_dim=128,
+        ),
+        0,
+    ).eval()
+    # A fixed query and rising key scores make recent values dominate each prefix.
+    hidden = torch.randn(22, 16, 32)
+    hidden[..., 0] = 1
+    hidden[..., 1] = torch.linspace(0.05, 1.0, hidden.shape[1])
+    source.q_proj.weight[:128].zero_()
+    source.q_proj.weight[127, 0] = 1
+    source.k_proj.weight.zero_()
+    source.k_proj.weight[126, 0] = 1
+    source.k_proj.weight[127, 1] = 1
+    source.v_proj.weight[:, :2].zero_()
+    config = RwkvConfig(
+        hidden_size=32, tmix_hidden_size=256, head_size=128, gate_low_rank_dim=gate_rank,
+        decay_low_rank_dim=8, a_low_rank_dim=8, decay_scale=8.0,
+    )
+    calibration = hidden[:11]
+    surgeon = GQA2RWKVSurgeon(target_config=config)
+    state = surgeon.step1_math_init(source, surgeon.step0_load_architecture(source), calibration)
+    target = state.module.canonical
+    init = state.reports[0].metrics
+    assert init["E4_11823_adopted"]
+    assert init["E3_complementary_basis_adopted"]
+    assert init["E4_affine_nmse"] == pytest.approx(init["E4_static_affine_nmse"])
+    torch.testing.assert_close(target.o_proj.weight[:, :128], source.o_proj.weight)
+    assert target.o_proj.weight[:, 128:].count_nonzero() == 0
+    assert target.g1[:, 128:].count_nonzero() == target.g2[128:].count_nonzero() == 0
+    assert all(getattr(target, name).count_nonzero() for name in ("w1", "w2", "a1", "a2"))
+    assert not torch.equal(target.w0.flatten()[:128], target.w0.flatten()[128:])
+    parts = prepare_wkv(target, hidden, None)
+    logits, erase = parts[1], parts[5]
+    assert (logits[:, 1:] - logits[:, :-1]).abs().max() > 0
+    assert (erase.norm(dim=-1)[:, 1:] - erase.norm(dim=-1)[:, :-1]).abs().max() > 0
+    source_gate = source.q_proj(hidden)[..., 128:].sigmoid()
+    torch.testing.assert_close(parts[-2], source_gate.repeat(1, 1, 2))
+    teacher = exact_gqa_attention(source, hidden)
+    torch.testing.assert_close(state.module(hidden)[0], teacher)
+    state.module.set_lambdas(0.5)
+    assert state.module(hidden)[0].isfinite().all()
+    state.module.set_lambdas(1.0)
+    torch.testing.assert_close(state.module(hidden)[0], rwkv_reference(target, hidden)[0])
+    before = (state.module(hidden)[0] - teacher).square().mean()
+    final = surgeon.step3_absorb_error(state, source, hidden)
+    assert final.module.o_proj.weight.shape == (32, 256)
+    readout_metrics = final.reports[-1].metrics
+    assert readout_metrics["projected_nmse_after"] < readout_metrics["projected_nmse_before_output"]
+    assert readout_metrics["projected_output_input_width"] == 256
+    assert (rwkv_reference(final.module, hidden)[0] - teacher).square().mean() < before
+    assert surgeon.step5_collect_metrics(source, final.module, hidden).metrics["tmix_nmse"] < 1
+
+    original = target.o_proj.weight.clone()
+
+    tried_ridges = []
+
+    def unstable_solve(gram, cross, *, ridge_factor):
+        tried_ridges.append(ridge_factor)
+        return cross.T.new_full((cross.shape[-1], gram.shape[-1]), float("nan"))
+
+    monkeypatch.setattr("any2rwkv.tmix.base.solve_normal_equations", unstable_solve)
+    rejected = surgeon.step3_absorb_error(state, source, hidden)
+    assert not rejected.reports[-1].metrics["projected_output_adopted"]
+    assert tried_ridges == [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1]
+    torch.testing.assert_close(target.o_proj.weight, original, atol=0, rtol=0)
+
+    rejecting = GQA2RWKVSurgeon(target_config=config, min_recall=0.9)
+
+    def evaluate(target, *, use_flash, bank_width):
+        assert bank_width == source.o_proj.in_features < target.tmix_hidden_size
+        return {"recall_1024_hit_at_1": 0.9375, "bank_0_recall_1024_hit_at_1": 0.875}
+
+    monkeypatch.setattr("any2rwkv.tmix.gqa2rwkv.evaluate_gqa_recall", evaluate)
+    fallback = rejecting.step1_math_init(
+        source, rejecting.step0_load_architecture(source), calibration,
+    )
+    assert not fallback.reports[0].metrics["E4_11823_adopted"]
+    assert (fallback.module.canonical.w0 == -12).all()
+
+
 @torch.no_grad()
 def test_gqa_step3_recovers_pre_projection_shortcut(monkeypatch):
     torch.manual_seed(48)
@@ -437,6 +549,50 @@ def test_gqa_step3_recovers_pre_projection_shortcut(monkeypatch):
     assert metrics["pre_projection_after_nmse"] < metrics["pre_projection_before_nmse"]
     assert target.r_k.count_nonzero() > 0
     assert target.o_proj.weight.isfinite().all()
+
+
+@pytest.mark.parametrize("finite_refit", [True, False])
+def test_absorb_output_residual_selects_normalized_ridge_and_refits(monkeypatch, finite_refit):
+    target = nn.Module()
+    target.o_proj = nn.Linear(1, 2, bias=False)
+    nn.init.zeros_(target.o_proj.weight)
+    hidden = torch.ones(4, 1, 1)
+    expected = torch.tensor([[[1000., 1.]], [[1000., 1.]], [[700., 1.]], [[700., 1.]]])
+    forward_batches = []
+
+    def features(target, inputs, first):
+        forward_batches.append(len(inputs))
+        return inputs, ()
+
+    def solve(gram, cross, *, ridge_factor):
+        if gram.item() == len(hidden) and not finite_refit:
+            return torch.full_like(cross.T, torch.nan)
+        return solve_normal_equations(gram, cross, ridge_factor=ridge_factor)
+
+    monkeypatch.setattr("any2rwkv.tmix.base.wkv_features", features)
+    monkeypatch.setattr("any2rwkv.tmix.base.readout", lambda target, raw: (target.o_proj(raw), raw))
+    monkeypatch.setattr("any2rwkv.tmix.base.solve_normal_equations", solve)
+    metrics = absorb_output_residual(target, hidden, expected, validation_split=2, batch_size=1)
+
+    assert forward_batches == [1, 1, 1, 1]
+    assert metrics["projected_output_ridge_factor"] == 0.1
+    large_channel = 850. if finite_refit else 1000.
+    torch.testing.assert_close(target.o_proj.weight, torch.tensor([[large_channel], [1.]]) / 1.1)
+
+
+def test_gqa_acceptance_gates_retrieval_bank_and_checks_all_metrics():
+    recall = {"recall_1024_hit_at_1": 0.5}
+    with pytest.raises(ValueError, match="recall_1024_hit_at_1"):
+        require_gqa_acceptance(recall)
+
+    bank_0 = "bank_0_recall_1024_hit_at_1"
+    bank_1 = "bank_1_recall_1024_hit_at_1"
+    flash = "flash_reference_1024_nmse"
+    metrics = recall | {bank_0: 1.0, bank_1: 0.0, flash: 1e-3}
+    require_gqa_acceptance(metrics)
+    for name, value in ((bank_0, 0.8), (bank_1, math.nan), (flash, 2e-3)):
+        with pytest.raises(ValueError, match=name):
+            require_gqa_acceptance(metrics | {name: value})
 
 
 @torch.no_grad()

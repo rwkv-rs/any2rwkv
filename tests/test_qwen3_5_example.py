@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
@@ -33,7 +33,10 @@ from any2rwkv.utils.eval import (
     compare_eval_reports,
     run_uncheatable_eval,
 )
+from any2rwkv.utils.protocols import distill_parameter_groups, fit_outputs
 from examples.qwen3_5.convert import (
+    _CmixLoRALinear,
+    _downstream_norm_block_loss,
     _load_calibration_tokens,
     _training_batches,
     convert_qwen35,
@@ -41,7 +44,7 @@ from examples.qwen3_5.convert import (
     load_source,
 )
 from examples.qwen3_5.eval import _flash_prefill
-from examples.qwen3_5.modeling import Qwen35RWKVForCausalLM
+from examples.qwen3_5.modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM, apply_mixed_precision
 from examples.qwen3_5.presets import PRESETS
 
 
@@ -51,6 +54,42 @@ def cpu_threads():
     torch.set_num_threads(2)
     yield
     torch.set_num_threads(previous)
+
+
+def test_downstream_norm_block_distillation():
+    norm = torch.nn.LayerNorm(3, elementwise_affine=False)
+    loss = _downstream_norm_block_loss(norm)
+    model = torch.nn.Linear(3, 3, bias=False)
+    with torch.no_grad():
+        model.weight.copy_(torch.eye(3))
+    a = torch.tensor([[[1.0, -1.0, 0.5]]])
+    b = torch.tensor([[[-0.5, 1.0, 0.25], [1.0, 0.25, 0.8], [0.5, -0.75, 1.0]]])
+    train = a.roll(1, dims=-1)
+    initial = loss(model(a), train).item()
+    validation = [(a, train), (b, b.roll(1, dims=-1))]
+    summary = fit_outputs(
+        model, [(a, train)], model, loss_fn=loss, val_pairs=validation,
+        config=DistillConfig(epochs=4, lr=0.05, batch_size=1),
+    )
+    assert summary.best_epoch > 0
+    assert summary.train_nmse < initial
+    assert summary.val_nmse == pytest.approx(
+        (loss(model(a), train).item() + 3 * loss(model(b), validation[1][1]).item()) / 4,
+    )
+    torch.testing.assert_close(loss(b, b), torch.tensor(0.0), atol=1e-7, rtol=0.0)
+
+
+def test_distillation_projection_and_decay_learning_rates():
+    names = ("r_proj.weight", "canonical.k_proj.weight", "6.v_proj.weight", "o_proj.weight",
+             "g1", "g_norm.bias", "w0", "6.w1", "7.w2")
+    parameters = {name: torch.nn.Parameter(torch.zeros(1)) for name in names}
+    groups = distill_parameter_groups(
+        parameters.items(), 1.0, 0.02, projection_lr_scale=0.1, full_rate_decay=("w0", "6.w1"),
+    )
+    rates = {id(parameter): group["lr"] for group in groups for parameter in group["params"]}
+    assert tuple(rates[id(parameters[name])] for name in names) == (
+        0.1, 0.1, 0.1, 0.1, 1.0, 1.0, 1.0, 1.0, 0.02,
+    )
 
 
 def tiny_qwen(variant, *, layers=2):
@@ -77,7 +116,8 @@ def tiny_qwen(variant, *, layers=2):
             hidden_size=width,
             num_hidden_layers=layers,
             max_position_embeddings=128,
-            layer_types=["linear_attention", "full_attention"][:layers],
+            layer_types=["linear_attention", "full_attention"] * (layers // 2)
+            + ["linear_attention"] * (layers % 2),
             head_dim=256,
             num_attention_heads=q_heads,
             num_key_value_heads=kv_heads,
@@ -111,8 +151,14 @@ def test_conversion_roundtrip(variant, tmp_path):
     assert (model.config.hidden_size != model.model.rwkv_config.tmix_hidden_size) == (
         variant != "2b"
     )
+    config_path = tmp_path / "config.json"
+    legacy = json.loads(config_path.read_text())
+    legacy.pop("tmix_types", None)
+    legacy.pop("keep_gdn", None)
+    config_path.write_text(json.dumps(legacy))
     reloaded, info = Qwen35RWKVForCausalLM.from_pretrained(tmp_path, output_loading_info=True)
     assert not info["missing_keys"] and not info["unexpected_keys"]
+    assert reloaded.config.tmix_types == ["rwkv", "rwkv"]
     assert isinstance(AutoModelForCausalLM.from_config(reloaded.config), Qwen35RWKVForCausalLM)
     assert [layer.tmix.head_size for layer in reloaded.model.layers] == [128, 256]
     assert reloaded.config.get_rwkv_config(0).gate_low_rank_dim == (
@@ -135,6 +181,100 @@ def test_conversion_roundtrip(variant, tmp_path):
     padded = torch.cat((torch.zeros_like(ids[:, :1]), ids), dim=1)
     mask = padded != 0
     torch.testing.assert_close(reloaded(padded, attention_mask=mask).logits[:, 1:], full)
+
+
+@pytest.mark.parametrize("variant", ["2b", "35b"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@torch.no_grad()
+def test_hybrid_roundtrip_and_cache(variant, device, tmp_path):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("FlashRWKV2 requires CUDA")
+    torch.manual_seed(19)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    source = tiny_qwen(variant, layers=4).to(device, dtype=dtype)
+    width = source.config.num_attention_heads * source.config.head_dim
+    widened = Qwen35RWKVConfig(source.config, keep_gdn=True, gqa_tmix_hidden_size=2 * width)
+    assert widened.get_rwkv_config(1).gate_low_rank_dim == width
+    ids = torch.tensor([[3, 4, 5, 6], [5, 6, 7, 8]], device=device)
+    model, report = convert_qwen35(
+        source, calibration_ids=ids, keep_gdn=True, gqa_tmix_hidden_size=2 * width,
+        gqa_gate_low_rank_dim=2 * width, output_dir=tmp_path,
+    )
+    assert model.config.tmix_types == ["linear_attention", "rwkv"] * 2
+    assert model.config.rwkv_layer_configs[0::2] == [None, None]
+    assert model.config.rwkv_config["tmix_hidden_size"] == 2 * width
+    assert [entry["index"] for entry in report["layers"] if entry.get("retained")] == [0, 2]
+    assert report["layers"][1]["errors"][0]["metrics"]["E4_11823_adopted"]
+    assert all(
+        model.model.layers[i].tmix is source.model.layers[i].linear_attn
+        for i in (0, 2)
+    )
+    bad_configs = model.config.rwkv_layer_configs.copy()
+    bad_configs[3] = bad_configs[3] | {"tmix_hidden_size": width}
+    with pytest.raises(ValueError, match="share a TimeMix width"):
+        Qwen35RWKVConfig(
+            source.config, tmix_types=model.config.tmix_types, rwkv_layer_configs=bad_configs,
+        )
+    model, info = Qwen35RWKVForCausalLM.from_pretrained(
+        tmp_path, dtype=dtype, output_loading_info=True,
+    )
+    assert not info["missing_keys"] and not info["unexpected_keys"]
+    model.to(device)
+    full = model(ids, use_cache=False).logits
+    hidden = model.model.embed_tokens(ids)
+    hidden, first = model.model.layers[0](hidden)
+    assert first is None
+    hidden, first = model.model.layers[1](hidden)
+    assert first.shape[-1] == 2 * width
+    hidden, carried = model.model.layers[2](hidden, first)
+    assert carried is first
+    _, carried = model.model.layers[3](hidden, carried)
+    assert carried is first
+    cache = model(ids[:, :-1], use_cache=True).cache
+    assert cache.for_layer(0) is cache
+    conv = cache.get_conv_state(0).clone()
+    recurrent = cache.get_recurrent_state(0).clone()
+    atol, rtol = (0.014, 0.06) if dtype == torch.bfloat16 else (1e-5, 1e-4)
+
+    def check(actual, expected):
+        torch.testing.assert_close(actual.float(), expected.float(), atol=atol, rtol=rtol)
+
+    check(model(ids[:, -1:], cache=cache.clone()).logits, full[:, -1:])
+    detached = cache.detach()
+    detached.get_conv_state(0).zero_()
+    detached.get_recurrent_state(0).zero_()
+    assert torch.equal(cache.get_conv_state(0), conv)
+    assert torch.equal(cache.get_recurrent_state(0), recurrent)
+    detached.reset()
+    assert detached.get_seq_length() == 0 and detached.get_conv_state(0) is None
+    check(model(ids, cache=detached).logits, full)
+    for operation in ("batch_select_indices", "reorder_cache"):
+        selected = cache.clone()
+        order = torch.tensor([1, 1, 0], device=device)
+        getattr(selected, operation)(order)
+        check(model(ids[order, -1:], cache=selected).logits, full[order, -1:])
+    assert model.generate(ids, max_new_tokens=2, num_beams=2).shape[1] >= 5
+
+    padded = torch.tensor([[3, 4, 5, 6], [0, 0, 0, 7], [0, 5, 6, 8]], device=device)
+    mask = padded.ne(0)
+    cached = _flash_prefill(model, padded, mask)
+    assert cached.get_seq_length() == 3
+    multi = model(padded[:, -1:], cache=cached).logits
+    expected = torch.cat([
+        model(row[active].unsqueeze(0), use_cache=False).logits[:, -1:]
+        for row, active in zip(padded, mask, strict=True)
+    ])
+    check(multi, expected)
+
+
+def test_hybrid_audit_skips_native_gdn():
+    source = tiny_qwen("2b")
+    model, report = convert_qwen35(source, keep_gdn=True, mode="audit")
+    assert model is None
+    assert report["layers"][0] == {
+        "index": 0, "source_tmix": "linear_attention", "retained": True,
+    }
+    assert report["layers"][1]["errors"][0]["stage"] == "audit"
 
 
 def test_full_conversion_uses_cache_and_block_steps(tmp_path):
@@ -329,6 +469,62 @@ def test_global_kl_initializes_gqa_spectrum_and_can_train_on_kl_alone():
     assert math.isfinite(result["validation_hidden_nmse_after"])
 
 
+@pytest.mark.parametrize(("variant", "selection"), [("2b", "all"), ("35b", "rwkv")])
+def test_hybrid_global_kl_cmix_lora_merges_and_reloads(variant, selection, tmp_path):
+    torch.manual_seed(42)
+    source = tiny_qwen(variant)
+    ids = torch.randint(3, 31, (6, 8))
+    model, _ = convert_qwen35(source, calibration_ids=ids[:2], keep_gdn=True)
+    gdn = model.model.layers[0].tmix
+    before_gdn = {name: value.clone() for name, value in gdn.state_dict().items()}
+    cmix = [
+        layer.mlp.shared_expert if variant == "35b" else layer.mlp
+        for layer in model.model.layers
+    ]
+    base = cmix[1].up_proj
+    adapter = _CmixLoRALinear(base, 4, 2, torch.Generator().manual_seed(42))
+    inputs = torch.randn(2, base.in_features)
+    assert torch.equal(adapter(inputs), base(inputs))
+    with torch.no_grad():
+        assert torch.equal(adapter(inputs), base(inputs))
+    assert adapter.lora_B.count_nonzero() == 0
+    first = adapter.lora_A.detach().clone()
+    grad_a, grad_b = torch.autograd.grad(adapter(inputs).sum(), (adapter.lora_A, adapter.lora_B))
+    assert grad_a.count_nonzero() == 0 and grad_b.count_nonzero() > 0
+    assert first.count_nonzero() > 0
+    before_mlp = {name: value.detach().clone() for name, value in cmix[1].state_dict().items()}
+    path = tmp_path / "global_kl_best.safetensors"
+    model.requires_grad_(False)
+    result = global_kl_polish(
+        source, model, ids[2:5], validation_ids=ids[5:], steps=3, lr=5e-5,
+        hidden_weight=float(selection == "rwkv"), cmix_lora_rank=4, cmix_lora_alpha=2,
+        cmix_lora_lr_scale=4.0,
+        cmix_lora_layers=selection, checkpoint=path,
+    )
+    assert result["best_step"] > 0
+    assert result["validation_kl_after"] < result["validation_kl_before"]
+    assert not any(isinstance(module, _CmixLoRALinear) for module in model.modules())
+    assert not any(parameter.requires_grad for parameter in model.parameters())
+    assert all(torch.equal(gdn.state_dict()[name], value) for name, value in before_gdn.items())
+    assert all(torch.equal(cmix[1].state_dict()[name], value) for name, value in before_mlp.items())
+    saved = load_file(path)
+    merged = model.state_dict()
+    prefix = "model.layers.1.mlp"
+    if variant == "35b":
+        prefix += ".shared_expert"
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        key = f"{prefix}.{name}.weight"
+        torch.testing.assert_close(saved[key], merged[key], atol=0, rtol=0)
+        assert not torch.equal(merged[key], before_mlp[f"{name}.weight"])
+    assert any(key.startswith("model.layers.0.mlp.") for key in saved) == (selection == "all")
+    assert not any("lora_" in key for key in saved)
+    model.save_pretrained(tmp_path)
+    reloaded = Qwen35RWKVForCausalLM.from_pretrained(tmp_path)
+    with torch.no_grad():
+        expected = model(ids, use_cache=False).logits
+        assert torch.equal(reloaded(ids, use_cache=False).logits, expected)
+
+
 @pytest.mark.parametrize("hidden_weight", [0.0, 1.0])
 def test_global_hidden_alignment_projects_logits_only_at_validation(hidden_weight):
     torch.manual_seed(42)
@@ -399,19 +595,22 @@ def test_global_kl_stops_at_validation_check(regression):
 def _distributed_worker(rank, rendezvous):
     torch.set_num_threads(1)
     torch.manual_seed(42)
-    source = tiny_qwen("2b", layers=1)
+    source = tiny_qwen("2b")
     ids = torch.randint(3, 31, (7, 6))
-    target, _ = convert_qwen35(source, calibration_ids=ids[:2])
+    target, _ = convert_qwen35(source, calibration_ids=ids[:2], keep_gdn=True)
     dist.init_process_group(
         "gloo", init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=30)
     )
     try:
         polish = global_kl_polish(
-            source, target, ids[:4], validation_ids=ids[4:], steps=2, validation_interval=1
+            source, target, ids[:4], validation_ids=ids[4:], steps=2, validation_interval=1,
+            lr=5e-5, cmix_lora_rank=4,
         )
         assert polish["world_size"] == 2
         assert polish["validation_sequences"] == 3
-        weights = torch.nn.utils.parameters_to_vector(target.model.layers[0].tmix.parameters())
+        assert polish["best_step"] > 0
+        weights = torch.nn.utils.parameters_to_vector(target.model.layers[1].parameters())
+        assert isinstance(target.model.layers[1].mlp.gate_proj, torch.nn.Linear)
         replicas = [torch.empty_like(weights) for _ in range(2)]
         dist.all_gather(replicas, weights)
         torch.testing.assert_close(replicas[0], replicas[1], rtol=0, atol=0)
@@ -436,6 +635,82 @@ def _distributed_worker(rank, rendezvous):
 def test_distributed_kl_and_eval_dispatch(tmp_path):
     torch.multiprocessing.spawn(
         _distributed_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2
+    )
+
+
+def _distributed_conversion_worker(rank, rendezvous, output):
+    torch.set_num_threads(1)
+    torch.manual_seed(42)
+    source = tiny_qwen("2b", layers=4)
+    # The first two rows give each rank the same objective as the first serial step.
+    ids = torch.randint(3, 31, (3, 6)).repeat_interleave(torch.tensor([2, 2, 1]), dim=0)
+    options = dict(
+        calibration_ids=ids, mode="full", keep_gdn=True, intra_steps=0,
+        math_calibration_sequences=3, validation_fraction=0.2, block_steps=1,
+        block_config=DistillConfig(batch_size=1, lr=1e-4),
+    )
+    serial, serial_report = convert_qwen35(source, **options)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=60),
+    )
+    try:
+        def assert_primary(function):
+            def checked(*args, **kwargs):
+                assert rank == 0
+                return function(*args, **kwargs)
+            return checked
+
+        with pytest.MonkeyPatch.context() as patch:
+            import examples.qwen3_5.convert as conversion
+
+            patch.setattr(
+                conversion, "_save_conversion", assert_primary(conversion._save_conversion),
+            )
+            patch.setattr(conversion, "_save_layer", assert_primary(conversion._save_layer))
+            for name in ("step1_math_init", "step3_absorb_error"):
+                patch.setattr(GQA2RWKVSurgeon, name, assert_primary(getattr(GQA2RWKVSurgeon, name)))
+            model, report = convert_qwen35(source, **options, output_dir=output)
+        replicas = [None, None]
+        dist.all_gather_object(replicas, report)
+        assert replicas[0] == replicas[1]
+        assert report["validation_kl"] == pytest.approx(serial_report["validation_kl"], abs=1e-7), (
+            report["validation_kl"], serial_report["validation_kl"],
+        )
+        for index in (1, 3):
+            assert report["layers"][index]["errors"][-3]["stage"] == "block_distill"
+            assert report["layers"][index]["errors"][-3]["metrics"]["steps"] == 1
+            for distributed_error, serial_error in zip(
+                report["layers"][index]["errors"][-2:],
+                serial_report["layers"][index]["errors"][-2:],
+                strict=True,
+            ):
+                assert distributed_error["metrics"] == pytest.approx(
+                    serial_error["metrics"], abs=2e-5,
+                ), (distributed_error, serial_error)
+
+        for name, value in model.state_dict().items():
+            weights = [torch.empty_like(value) for _ in range(2)]
+            dist.all_gather(weights, value.contiguous())
+            torch.testing.assert_close(weights[0], weights[1], rtol=0, atol=0, msg=name)
+            torch.testing.assert_close(value, serial.state_dict()[name], atol=2e-5, rtol=2e-4)
+
+        if rank == 0:
+            restored = Qwen35RWKVForCausalLM.from_pretrained(output).eval()
+            for name, value in restored.state_dict().items():
+                torch.testing.assert_close(value, model.state_dict()[name], rtol=0, atol=0)
+            with torch.no_grad():
+                torch.testing.assert_close(
+                    restored(ids, use_cache=False).logits, serial(ids, use_cache=False).logits,
+                    atol=2e-5, rtol=2e-4,
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_distributed_hybrid_conversion(tmp_path):
+    torch.multiprocessing.spawn(
+        _distributed_conversion_worker,
+        args=((tmp_path / "convert-rendezvous").as_uri(), tmp_path / "checkpoint"), nprocs=2,
     )
 
 
@@ -564,6 +839,41 @@ def test_cuda_flashrwkv2_cache(wkv_mode):
             loss = model(ids, use_cache=False).logits.float().square().mean()
             gradients = torch.autograd.grad(loss, model.model.layers[0].tmix.w1)[0]
         assert torch.isfinite(gradients).all() and gradients.abs().max() > 0
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_mixed_precision_checkpoint_and_cache(device, tmp_path):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("FlashRWKV2 requires CUDA")
+    torch.manual_seed(47)
+    config = Qwen35RWKVConfig(tiny_qwen("2b").config, keep_gdn=True)
+    ids = torch.tensor([[3, 4, 5, 6]], device=device)
+    model = apply_mixed_precision(Qwen35RWKVForCausalLM(config).to(device))
+    mixer = model.model.layers[1].tmix
+    with torch.no_grad():
+        mixer.w0.fill_(-4.001)
+    model.save_pretrained(tmp_path)
+    restored = Qwen35RWKVForCausalLM.from_pretrained(tmp_path, dtype=None).to(device)
+    for name, tensor in model.state_dict().items():
+        assert restored.state_dict()[name].dtype == tensor.dtype, name
+    restored_mixer = restored.model.layers[1].tmix
+    assert all(
+        parameter.dtype == torch.float32 for parameter in
+        (restored_mixer.w0, restored_mixer.w1, restored_mixer.x_r, restored_mixer.r_scale,
+         restored_mixer.g_norm.weight, restored_mixer.r_k, restored.model.norm.weight)
+    )
+    assert restored_mixer.r_proj.weight.dtype == restored_mixer.g1.dtype == torch.bfloat16
+    torch.testing.assert_close(restored_mixer.w0, mixer.w0, rtol=0, atol=0)
+    if device == "cuda":
+        loss = restored(ids, use_cache=False).logits.float().square().mean()
+        grads = torch.autograd.grad(loss, (restored_mixer.w0, restored_mixer.r_proj.weight))
+        assert all(grad.isfinite().all() and grad.abs().max() > 0 for grad in grads)
+        assert grads[0].dtype == torch.float32 and grads[1].dtype == torch.bfloat16
+        with torch.no_grad():
+            full = restored(ids, use_cache=False).logits
+            prefix = restored(ids[:, :2], use_cache=True)
+            cached = restored(ids[:, 2:], cache=prefix.cache, use_cache=True).logits
+        torch.testing.assert_close(cached.float(), full[:, 2:].float(), atol=0.035, rtol=0.15)
 
 
 def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):

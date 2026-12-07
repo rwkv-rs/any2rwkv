@@ -21,7 +21,7 @@ from any2rwkv.utils.eval import (
 )
 
 from .convert import load_source
-from .modeling import Qwen35RWKVCache, Qwen35RWKVForCausalLM
+from .modeling import Qwen35RWKVCache, Qwen35RWKVForCausalLM, apply_mixed_precision
 
 
 @torch.no_grad()
@@ -42,6 +42,17 @@ def _flash_prefill(model, context, attention_mask):
         tokens = context.index_select(0, index)[:, start:-1].contiguous()
         prefix = model.model(input_ids=tokens, use_cache=True).cache
         for layer in range(model.config.num_hidden_layers):
+            if not model.config.is_rwkv_layer(layer):
+                conv = prefix.get_conv_state(layer)
+                recurrent = prefix.get_recurrent_state(layer)
+                if cache.get_conv_state(layer) is None:
+                    cache.update_conv_state(conv.new_zeros(batch, *conv.shape[1:]), layer)
+                    cache.update_recurrent_state(
+                        recurrent.new_zeros(batch, *recurrent.shape[1:]), layer
+                    )
+                cache.get_conv_state(layer).index_copy_(0, index, conv)
+                cache.get_recurrent_state(layer).index_copy_(0, index, recurrent)
+                continue
             shift, state, _ = cache.layer_states(layer, template, training=False)
             prefix_shift, prefix_state, _ = prefix.layer_states(
                 layer, template[: len(rows)], training=False
@@ -226,8 +237,12 @@ def main():
             return
         if dtype == torch.bfloat16:
             torch.cuda.empty_cache()
-        converted = Qwen35RWKVForCausalLM.from_pretrained(args.converted, dtype=dtype)
+        converted = Qwen35RWKVForCausalLM.from_pretrained(args.converted, dtype=None)
         converted.to(args.device)
+        if dtype == torch.bfloat16:
+            apply_mixed_precision(converted)
+        else:
+            converted.float()
         after = _measure_model(converted, AutoTokenizer.from_pretrained(args.converted), **options)
         if rank == 0:
             args.output.mkdir(parents=True, exist_ok=True)
