@@ -37,8 +37,12 @@ from any2rwkv.tmix.base import (
 
 from .presets import detect_variant
 
+_GDN_FP32_PARAMETERS = ("A_log", "norm.weight")
 
-def _mixed_precision_dtype(name, compute_dtype):
+
+def _mixed_precision_dtype(name, compute_dtype, *, preserve_native_gdn_precision=False):
+    if preserve_native_gdn_precision and name.rpartition(".tmix.")[2] in _GDN_FP32_PARAMETERS:
+        return torch.float32
     *_, parent, leaf = name.split(".") if "." in name else ("", name)
     if parent in (
         "input_layernorm", "post_attention_layernorm", "g_norm", "q_norm", "k_norm", "far_router",
@@ -54,10 +58,14 @@ def _mixed_precision_dtype(name, compute_dtype):
 @torch.no_grad()
 def apply_mixed_precision(model, compute_dtype=torch.bfloat16):
     """Keep RWKV controls and decoder norms in FP32 with low-precision projections."""
+    preserve_gdn = False
     if isinstance(model, _Qwen35RWKVPreTrainedModel):
         model.config.mixed_precision_dtype = str(compute_dtype).removeprefix("torch.")
+        preserve_gdn = getattr(model.config, "preserve_native_gdn_precision", False)
     for name, parameter in model.named_parameters():
-        parameter.data = parameter.data.to(_mixed_precision_dtype(name, compute_dtype))
+        parameter.data = parameter.data.to(
+            _mixed_precision_dtype(name, compute_dtype, preserve_native_gdn_precision=preserve_gdn)
+        )
     for module in model.modules():
         if isinstance(module, GaugeRwkvAttention):
             module.r_scale = module.r_scale.float()
@@ -426,10 +434,13 @@ class _Qwen35RWKVPreTrainedModel(PreTrainedModel):
         if compute_dtype is None:
             return super()._get_dtype_plan(dtype) | buffers
         compute_dtype = getattr(torch, compute_dtype)
+        preserve_gdn = getattr(self.config, "preserve_native_gdn_precision", False)
         # Transformers resolves dtype=None to its default dtype before loading tensors.
         # Declare the checkpoint's mixed policy so the loader does not cast every weight alike.
         return {
-            rf"^{escape(name)}$": _mixed_precision_dtype(name, compute_dtype)
+            rf"^{escape(name)}$": _mixed_precision_dtype(
+                name, compute_dtype, preserve_native_gdn_precision=preserve_gdn,
+            )
             for name, _ in self.named_parameters(remove_duplicate=False)
         } | buffers
 

@@ -39,6 +39,7 @@ from examples.qwen3_5.convert import (
     _CmixLoRALinear,
     _downstream_norm_block_loss,
     _load_calibration_tokens,
+    _restore_source_gdn_precision,
     _training_batches,
     convert_qwen35,
     global_kl_polish,
@@ -362,6 +363,28 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
         torch.testing.assert_close(
             restored(ids, use_cache=False).logits, model(ids, use_cache=False).logits,
         )
+
+
+def test_restore_source_gdn_precision_survives_reload(tmp_path):
+    source = tiny_qwen("2b")
+    gdn = source.model.layers[0].linear_attn
+    with torch.no_grad():
+        gdn.norm.weight.fill_(1.001)
+    target = Qwen35RWKVForCausalLM(Qwen35RWKVConfig(source.config, keep_gdn=True))
+    target.model.layers[0].tmix.load_state_dict(gdn.state_dict())
+    apply_mixed_precision(target)
+    assert target.model.layers[0].tmix.norm.weight.dtype == torch.bfloat16
+    _restore_source_gdn_precision(source, target)
+    apply_mixed_precision(target)
+    target.save_pretrained(tmp_path)
+
+    restored = Qwen35RWKVForCausalLM.from_pretrained(tmp_path, dtype=None)
+    mixer = restored.model.layers[0].tmix
+    for name in ("A_log", "norm.weight"):
+        actual, original = mixer.get_parameter(name), gdn.get_parameter(name)
+        assert actual.dtype == original.dtype == torch.float32
+        assert torch.equal(actual, original)
+    assert mixer.in_proj_qkv.weight.dtype == torch.bfloat16
 
 
 @torch.no_grad()

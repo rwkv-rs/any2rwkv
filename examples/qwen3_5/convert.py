@@ -37,7 +37,12 @@ from any2rwkv.utils.protocols import (
     distill_parameter_groups,
 )
 
-from .modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM, apply_mixed_precision
+from .modeling import (
+    _GDN_FP32_PARAMETERS,
+    Qwen35RWKVConfig,
+    Qwen35RWKVForCausalLM,
+    apply_mixed_precision,
+)
 from .presets import detect_variant
 
 DEFAULT_GLOBAL_KL_LR = 3e-5
@@ -54,6 +59,22 @@ def load_source(checkpoint, **kwargs):
         loaded, info = model
         return loaded.eval(), info
     return model.eval()
+
+
+@torch.no_grad()
+def _restore_source_gdn_precision(source, target):
+    for index, (teacher, student) in enumerate(
+        zip(source.model.layers, target.model.layers, strict=True)
+    ):
+        if isinstance(student.tmix, RwkvAttention):
+            continue
+        for name in _GDN_FP32_PARAMETERS:
+            original = teacher.linear_attn.get_parameter(name).detach()
+            retained = student.tmix.get_parameter(name)
+            if not torch.equal(retained, original.to(retained)):
+                raise ValueError(f"Retained GDN layer {index} parameter {name} differs from source")
+            retained.data = original.to(device=retained.device, copy=True)
+    target.config.preserve_native_gdn_precision = True
 
 
 def _homotopy_steps(steps, *, epoch_training):
@@ -1569,6 +1590,10 @@ def main():
         "--global-kl-from", type=Path, help="Polish an existing checkpoint under torchrun or Python"
     )
     parser.add_argument(
+        "--global-kl-restore-source-gdn-precision", action="store_true",
+        help="Restore original FP32 values for frozen native GDN decay and gated norm weights",
+    )
+    parser.add_argument(
         "--global-kl-training-tokens", type=Path, action="append", default=[],
         help="Additional training packs for --global-kl-from (repeatable)",
     )
@@ -1579,6 +1604,11 @@ def main():
     parser.add_argument("--global-kl-validation-context-length", type=int)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+
+    if args.global_kl_restore_source_gdn_precision and (
+        not args.global_kl_from or args.global_kl_gdn_lr_scale
+    ):
+        parser.error("Restoring source GDN precision requires --global-kl-from with frozen GDN")
     if args.global_kl_logit_chunk_size < 1:
         parser.error("--global-kl-logit-chunk-size must be positive")
     if args.global_kl_grad_accum_steps < 1:
@@ -1646,7 +1676,12 @@ def _run_conversion(args, parser, rank):
     )
 
     dtype = torch.bfloat16 if "cuda" in args.device else torch.float32
-    source = load_source(args.source, dtype=dtype)
+    restore_gdn = args.global_kl_restore_source_gdn_precision
+    source = load_source(args.source, dtype=torch.float32 if restore_gdn else dtype)
+    if restore_gdn and dtype != torch.float32:
+        for name, param in source.named_parameters():
+            if name.partition(".linear_attn.")[2] not in _GDN_FP32_PARAMETERS:
+                param.data = param.data.to(dtype)
     if not args.offload_source_layers:
         source.to(args.device)
     tokenizer = AutoTokenizer.from_pretrained(args.source)
@@ -1675,6 +1710,8 @@ def _run_conversion(args, parser, rank):
         )
         target = Qwen35RWKVForCausalLM.from_pretrained(args.global_kl_from, dtype=None)
         target.to(args.device)
+        if restore_gdn:
+            _restore_source_gdn_precision(source, target)
         if dtype == torch.bfloat16:
             apply_mixed_precision(target)
         else:
