@@ -25,7 +25,7 @@ from transformers.utils import logging as transformers_logging
 
 from any2rwkv.cmix import IdentityCmixSurgeon
 from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, evaluate_gqa_recall
-from any2rwkv.tmix.base import GaugeRwkvAttention, rebalance_rwkv_gauge
+from any2rwkv.tmix.base import GaugeRwkvAttention, HybridFrontendRwkvAttention, rebalance_rwkv_gauge
 from any2rwkv.tmix.gqa2rwkv import require_gqa_acceptance
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.datasets import build_packed_sequences
@@ -37,7 +37,12 @@ from any2rwkv.utils.protocols import (
     distill_parameter_groups,
 )
 
-from .modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM, apply_mixed_precision
+from .modeling import (
+    _GDN_FP32_PARAMETERS,
+    Qwen35RWKVConfig,
+    Qwen35RWKVForCausalLM,
+    apply_mixed_precision,
+)
 from .presets import detect_variant
 
 DEFAULT_GLOBAL_KL_LR = 3e-5
@@ -54,6 +59,22 @@ def load_source(checkpoint, **kwargs):
         loaded, info = model
         return loaded.eval(), info
     return model.eval()
+
+
+@torch.no_grad()
+def _restore_source_gdn_precision(source, target):
+    for index, (teacher, student) in enumerate(
+        zip(source.model.layers, target.model.layers, strict=True)
+    ):
+        if isinstance(student.tmix, RwkvAttention):
+            continue
+        for name in _GDN_FP32_PARAMETERS:
+            original = teacher.linear_attn.get_parameter(name).detach()
+            retained = student.tmix.get_parameter(name)
+            if not torch.equal(retained, original.to(retained)):
+                raise ValueError(f"Retained GDN layer {index} parameter {name} differs from source")
+            retained.data = original.to(device=retained.device, copy=True)
+    target.config.preserve_native_gdn_precision = True
 
 
 def _homotopy_steps(steps, *, epoch_training):
@@ -355,6 +376,10 @@ def global_kl_polish(
     gqa_bank_widths = {
         index: source.model.layers[index].self_attn.o_proj.in_features for index in gqa
     }
+    frontend_gqa = {
+        index for index, mixer in gqa.items() if isinstance(mixer, HybridFrontendRwkvAttention)
+    }
+    recall_at_1024 = "recall_1024_hit_at_1"
     for index, mixer in mixers.items():
         if not (freeze_gqa_recall and index in gqa):
             rebalance_rwkv_gauge(mixer)
@@ -389,7 +414,7 @@ def global_kl_polish(
     recall_parameters = recall_inputs | recall_rows | recall_channels | {"r_k"}
     named, bank_0_masks = [], {}
     for index, mixer in mixers.items():
-        frozen = set()
+        frozen = {"g2"} if index in frontend_gqa else set()
         if freeze_gqa_recall and index in gqa:
             bank_width = gqa_bank_widths[index]
             frozen = recall_parameters
@@ -440,14 +465,24 @@ def global_kl_polish(
         if scale is not None:
             master.mul_(scale)
     gqa_decay_names = {f"{index}.{name}" for index in gqa for name in ("w0", "w1", "w2")}
+    frontend_native_names = {
+        f"{index}.{name}"
+        for index in frontend_gqa
+        for name in ("g1", "q_norm.weight", "k_norm.weight", "x_r", "x_k", "x_v", "x_g")
+    }
     named_masters = [(name, master) for (name, _), master in zip(named, masters, strict=True)]
+    excluded_from_default = gqa_decay_names | frontend_native_names | lora_names | gdn_names
     groups = distill_parameter_groups(
-        ((name, master) for name, master in named_masters
-         if name not in gqa_decay_names and name not in lora_names and name not in gdn_names),
+        ((name, master) for name, master in named_masters if name not in excluded_from_default),
         lr,
         decay_lr_scale,
         projection_lr_scale=projection_lr_scale,
     )
+    frontend_native_masters = [
+        master for name, master in named_masters if name in frontend_native_names
+    ]
+    if frontend_native_masters:
+        groups.append({"params": frontend_native_masters, "lr": lr * projection_lr_scale})
     gqa_decay_masters = [master for name, master in named_masters if name in gqa_decay_names]
     if gqa_decay_masters:
         groups.append({"params": gqa_decay_masters, "lr": lr * gqa_decay_lr_scale})
@@ -660,6 +695,10 @@ def global_kl_polish(
         for layer, _, mlp in modules:
             layer.mlp = mlp
         recall_before = recall_metrics()
+        for index in frontend_gqa.intersection(recall_before):
+            require_gqa_acceptance(
+                {recall_at_1024: recall_before[index][recall_at_1024]}, min_gqa_recall,
+            )
         before, before_bands, before_hidden = validation_losses()
         best_kl, best_bands, best_hidden = before, before_bands, before_hidden
         best_recall = recall_candidate = recall_before
@@ -679,6 +718,9 @@ def global_kl_polish(
                 flush=True,
             )
             print(f"Global KL initial GQA w0 {json.dumps(decay_before)}", flush=True)
+            if frontend_gqa and recall_before:
+                scores = {i: recall_before[i][recall_at_1024] for i in sorted(frontend_gqa)}
+                print(f"Global KL initial frontend Recall@1024 {json.dumps(scores)}", flush=True)
         target.requires_grad_(False)
         for param in params:
             param.requires_grad_(True)
@@ -742,6 +784,11 @@ def global_kl_polish(
             failures = {}
             for index, metrics in recall_candidate.items():
                 try:
+                    if index in frontend_gqa:
+                        require_gqa_acceptance(
+                            {recall_at_1024: metrics[recall_at_1024]}, min_gqa_recall,
+                        )
+                        continue
                     require_gqa_acceptance(metrics, min_gqa_recall)
                     previous = recall_before[index]
                     prefix = "bank_0_recall_" if any(
@@ -756,12 +803,17 @@ def global_kl_polish(
                 except ValueError as error:
                     failures[index] = str(error)
             decay_stats = gqa_decay_stats()
+            frontend_recall = {
+                i: metrics[recall_at_1024]
+                for i, metrics in recall_candidate.items() if i in frontend_gqa
+            }
             history.append({
                 "step": step,
                 "kl": candidate,
                 "kl_by_position": candidate_bands,
                 "hidden_nmse": candidate_hidden,
                 "gqa_w0": decay_stats,
+                **({"frontend_recall_at_1024": frontend_recall} if frontend_recall else {}),
                 "recall_failures": failures,
             })
             if candidate < best_kl and not failures:
@@ -779,6 +831,12 @@ def global_kl_polish(
                     flush=True,
                 )
                 print(f"Global KL step {step}/{steps} GQA w0 {json.dumps(decay_stats)}", flush=True)
+                if frontend_recall:
+                    print(
+                        f"Global KL step {step}/{steps} frontend Recall@1024 "
+                        f"{json.dumps(frontend_recall)}",
+                        flush=True,
+                    )
             if abort_on_regression and candidate > before:
                 stop_reason = "validation_regression"
             elif target_validation_kl is not None and best_kl < target_validation_kl:
@@ -958,6 +1016,10 @@ def convert_qwen35(
     gqa_gate_low_rank_dim: int | None = None,
     gqa_decay_low_rank_dim: int | None = None,
     gqa_a_low_rank_dim: int | None = None,
+    gqa_qk_norm: bool = False,
+    gqa_rope: bool = False,
+    gqa_local_window: int = 0,
+    gqa_sink_tokens: int = 0,
     gqa_static_init=False,
     global_kl_steps=0,
     global_kl_lr=DEFAULT_GLOBAL_KL_LR,
@@ -990,7 +1052,12 @@ def convert_qwen35(
         gqa_gate_low_rank_dim=gqa_gate_low_rank_dim,
         gqa_decay_low_rank_dim=gqa_decay_low_rank_dim,
         gqa_a_low_rank_dim=gqa_a_low_rank_dim,
+        gqa_qk_norm=gqa_qk_norm,
+        gqa_rope=gqa_rope,
+        gqa_local_window=gqa_local_window,
+        gqa_sink_tokens=gqa_sink_tokens,
     )
+    frontend = config.gqa_frontend_kwargs()
     config.rwkv_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
     for layer_config in config.rwkv_layer_configs:
         if layer_config is not None:
@@ -1065,7 +1132,7 @@ def convert_qwen35(
                 "block_config": asdict(block_config) if block_config else block_steps,
                 "block_loss": "downstream_norm",
                 "mixed_precision": mixed_precision,
-            },
+            } | ({"gqa_frontend": frontend} if frontend else {}),
             sort_keys=True,
             default=str,
         ).encode()
@@ -1126,7 +1193,7 @@ def convert_qwen35(
                 if gdn
                 else GQA2RWKVSurgeon(
                     target_config=mixer_config, min_recall=min_gqa_recall,
-                    dynamic_init=not gqa_static_init,
+                    dynamic_init=not gqa_static_init, frontend_kwargs=frontend,
                 )
             )
             normalized = source_layer.input_layernorm(teacher_hidden)
@@ -1451,6 +1518,10 @@ def main():
     parser.add_argument("--gqa-gate-low-rank-dim", type=int)
     parser.add_argument("--gqa-decay-low-rank-dim", type=int)
     parser.add_argument("--gqa-a-low-rank-dim", type=int)
+    parser.add_argument("--gqa-qk-norm", action="store_true")
+    parser.add_argument("--gqa-rope", action="store_true")
+    parser.add_argument("--gqa-local-window", type=int, default=0)
+    parser.add_argument("--gqa-sink-tokens", type=int, default=0)
     parser.add_argument("--gqa-static-init", action="store_true",
                         help="Use static GQA decay and erase for the Stage 1 baseline")
     parser.add_argument("--decay-scale", type=float, default=8.0)
@@ -1529,6 +1600,10 @@ def main():
         "--global-kl-from", type=Path, help="Polish an existing checkpoint under torchrun or Python"
     )
     parser.add_argument(
+        "--global-kl-restore-source-gdn-precision", action="store_true",
+        help="Restore original FP32 values for frozen native GDN decay and gated norm weights",
+    )
+    parser.add_argument(
         "--global-kl-training-tokens", type=Path, action="append", default=[],
         help="Additional training packs for --global-kl-from (repeatable)",
     )
@@ -1539,6 +1614,11 @@ def main():
     parser.add_argument("--global-kl-validation-context-length", type=int)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+
+    if args.global_kl_restore_source_gdn_precision and (
+        not args.global_kl_from or args.global_kl_gdn_lr_scale
+    ):
+        parser.error("Restoring source GDN precision requires --global-kl-from with frozen GDN")
     if args.global_kl_logit_chunk_size < 1:
         parser.error("--global-kl-logit-chunk-size must be positive")
     if args.global_kl_grad_accum_steps < 1:
@@ -1606,7 +1686,12 @@ def _run_conversion(args, parser, rank):
     )
 
     dtype = torch.bfloat16 if "cuda" in args.device else torch.float32
-    source = load_source(args.source, dtype=dtype)
+    restore_gdn = args.global_kl_restore_source_gdn_precision
+    source = load_source(args.source, dtype=torch.float32 if restore_gdn else dtype)
+    if restore_gdn and dtype != torch.float32:
+        for name, param in source.named_parameters():
+            if name.partition(".linear_attn.")[2] not in _GDN_FP32_PARAMETERS:
+                param.data = param.data.to(dtype)
     if not args.offload_source_layers:
         source.to(args.device)
     tokenizer = AutoTokenizer.from_pretrained(args.source)
@@ -1635,6 +1720,8 @@ def _run_conversion(args, parser, rank):
         )
         target = Qwen35RWKVForCausalLM.from_pretrained(args.global_kl_from, dtype=None)
         target.to(args.device)
+        if restore_gdn:
+            _restore_source_gdn_precision(source, target)
         if dtype == torch.bfloat16:
             apply_mixed_precision(target)
         else:
@@ -1694,6 +1781,10 @@ def _run_conversion(args, parser, rank):
         gqa_gate_low_rank_dim=args.gqa_gate_low_rank_dim,
         gqa_decay_low_rank_dim=args.gqa_decay_low_rank_dim,
         gqa_a_low_rank_dim=args.gqa_a_low_rank_dim,
+        gqa_qk_norm=args.gqa_qk_norm,
+        gqa_rope=args.gqa_rope,
+        gqa_local_window=args.gqa_local_window,
+        gqa_sink_tokens=args.gqa_sink_tokens,
         gqa_static_init=args.gqa_static_init,
         global_kl_steps=args.global_kl_steps,
         global_kl_lr=args.global_kl_lr,

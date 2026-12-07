@@ -366,6 +366,34 @@ def _gqa():
     ).eval()
 
 
+@torch.no_grad()
+def test_gqa_frontend_preserves_exact_prefix_and_shared_projections():
+    torch.manual_seed(29)
+    source = _gqa()
+    source.q_norm.weight.uniform_(-0.1, 0.1)
+    source.k_norm.weight.uniform_(-0.1, 0.1)
+    hidden = torch.randn(3, 33, source.config.hidden_size)
+    surgeon = GQA2RWKVSurgeon(frontend_kwargs={
+        "local_window": 16, "sink_tokens": 4, "qk_norm": True,
+        "rope_config": source.config.to_dict(),
+    })
+    spec = surgeon.step0_load_architecture(source)
+    state = surgeon.step1_math_init(source, spec, hidden)
+    target = spec.target
+
+    positions = torch.arange(hidden.shape[1])[None].expand(len(hidden), -1)
+    expected = exact_gqa_attention(source, hidden[:, :16], position_ids=positions[:, :16])
+    actual, _ = rwkv_forward(target, hidden, position_ids=positions)
+    torch.testing.assert_close(actual[:, :16], expected, atol=1e-5, rtol=0)
+    for name in ("r", "k", "v", "g"):
+        assert getattr(target, f"x_{name}").count_nonzero() == 0
+    for name in ("q_norm", "k_norm"):
+        assert torch.equal(getattr(target, name).weight, getattr(source, name).weight)
+    assert torch.equal(target.o_proj.weight, source.o_proj.weight)
+    assert state.reports[0].metrics["frontend_far_fit_tokens"] > 0
+    assert target.far_router.weight.count_nonzero() > 0
+
+
 @pytest.mark.parametrize("head_size", [128, 256])
 @torch.no_grad()
 def test_gqa_value_split_exact_gate_and_recall(head_size):

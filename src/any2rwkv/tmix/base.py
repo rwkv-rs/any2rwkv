@@ -1,9 +1,17 @@
 """Shared surgery operations on the canonical RWKV-7 TimeMix."""
 
 from dataclasses import asdict
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
+from torch import nn
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5RMSNorm,
+    Qwen3_5TextRotaryEmbedding,
+    apply_rotary_pos_emb,
+)
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention, load_flash_rwkv2
 
 from ..utils.math_ops import (
@@ -24,28 +32,35 @@ class GaugeRwkvAttention(RwkvAttention):
         super().__init__(config, layer_idx)
         self.register_buffer("r_scale", torch.ones(self.num_heads, 1))
 
-    def _prepare_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
-        dtype = xr.dtype
+    def _project_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
         r = self.r_proj(xr.to(self.r_proj.weight.dtype))
-        k = self.k_proj(xk.to(self.k_proj.weight.dtype)).float()
+        k = self.k_proj(xk.to(self.k_proj.weight.dtype))
         v = self.v_proj(xv.to(self.v_proj.weight.dtype))
         decay = (xw.to(self.w1.dtype) @ self.w1).tanh() @ self.w2
         rate = self.a0.flatten().float() + (xa.to(self.a1.dtype) @ self.a1 @ self.a2).float()
         rate = rate.sigmoid().to(self.a0.dtype).float()
         gate = (xg.to(self.g1.dtype) @ self.g1).sigmoid() @ self.g2
+        local_value = v
         if self.layer_idx == 0 or v_first is None:
             v_first = v
         else:
             value_projection = xv.to(self.v1.dtype) @ self.v1 @ self.v2
             value_gate = self.v0.flatten().float() + value_projection.float()
             v = v.float() + (v_first.float() - v.float()) * value_gate.sigmoid()
+        return r, decay, k, v, rate, gate, v_first, local_value
+
+    def _prepare_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
+        r, decay, k, v, rate, gate, v_first, _ = self._project_wkv(
+            xr, xw, xk, xv, xa, xg, v_first,
+        )
+        k = k.float()
         direction = F.normalize(
             (k * self.k_k.flatten().float()).unflatten(-1, (self.num_heads, self.head_size)),
             dim=-1,
         ).flatten(-2)
         k = k * (1.0 + (rate - 1.0) * self.k_a.flatten().float())
         tensors = (r, decay, k, v, -direction, direction * rate, gate, v_first)
-        return tuple(t.to(dtype) for t in tensors)
+        return tuple(t.to(xr.dtype) for t in tensors)
 
     def _flash_shifts(self, hidden_states, attention_shift=None, cu_seqlens=None):
         dtype = hidden_states.dtype
@@ -97,9 +112,232 @@ class GaugeRwkvAttention(RwkvAttention):
         return output.to(dtype), first, next_shift, next_state
 
 
+class HybridFrontendState(NamedTuple):
+    row_pos: torch.Tensor
+    sink_k: torch.Tensor
+    sink_v: torch.Tensor
+    sink_pos: torch.Tensor
+    win_k: torch.Tensor
+    win_v: torch.Tensor
+    win_pos: torch.Tensor
+
+
+class HybridFrontendRwkvAttention(GaugeRwkvAttention):
+    """Qwen-style Q/K preprocessing and bounded softmax with an RWKV-7 far field."""
+
+    def __init__(
+        self, config, layer_idx, *, qk_norm: bool = False, rope_config: dict | None = None,
+        local_window: int = 0, sink_tokens: int = 0, attn_scaling: float | None = None,
+        norm_eps: float = 1e-6,
+    ):
+        super().__init__(config, layer_idx)
+        self.q_norm = Qwen3_5RMSNorm(self.head_size, eps=norm_eps) if qk_norm else None
+        self.k_norm = Qwen3_5RMSNorm(self.head_size, eps=norm_eps) if qk_norm else None
+        self.rotary = (
+            Qwen3_5TextRotaryEmbedding(Qwen3_5TextConfig.from_dict(rope_config))
+            if rope_config is not None else None
+        )
+        self.local_window = local_window
+        self.sink_tokens = sink_tokens
+        self.attn_scaling = self.head_size ** -0.5 if attn_scaling is None else attn_scaling
+        self.far_router = nn.Linear(self.hidden_size, self.num_heads) if local_window else None
+
+    def _apply(self, fn, recurse=True):
+        if self.rotary is None or self.rotary.inv_freq.is_meta:
+            return super()._apply(fn, recurse)
+        inv_freq, original = self.rotary.inv_freq, self.rotary.original_inv_freq
+        super()._apply(fn, recurse)
+        self.rotary.inv_freq = inv_freq.to(device=self.rotary.inv_freq.device)
+        self.rotary.original_inv_freq = original.to(device=self.rotary.original_inv_freq.device)
+        return self
+
+    def _frontend_inputs(self, hidden, pos, v_first, shift=None):
+        shifted = _shift_inputs(self, hidden, shift)
+        q, decay, key, value, rate, gate, first, local_value = self._project_wkv(
+            *shifted, v_first,
+        )
+        shape = (self.num_heads, self.head_size)
+        q, key = q.unflatten(-1, shape), key.unflatten(-1, shape)
+        if self.q_norm is not None:
+            q, key = self.q_norm(q), self.k_norm(key)
+        if self.rotary is not None:
+            q, key = apply_rotary_pos_emb(q, key, *self.rotary(hidden, pos), unsqueeze_dim=2)
+        direction = F.normalize(key.float() * self.k_k.float().reshape(shape), dim=-1)
+        rate = rate.unflatten(-1, shape)
+        write = key.float() * (1 + (rate - 1) * self.k_a.float().reshape(shape))
+        inputs = tuple(t.to(hidden.dtype) for t in (
+            q.flatten(-2), decay, write.flatten(-2), value, -direction.flatten(-2),
+            (direction * rate).flatten(-2),
+        ))
+        return inputs, gate, first, q, key, local_value.unflatten(-1, shape)
+
+    def _scan(self, inputs, hidden, state=None, cache=None, mask=None):
+        flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
+        training = torch.is_grad_enabled()
+        if mask is not None:
+            # Compacted inactive tokens are identity transitions with no write.
+            active = mask.unsqueeze(-1)
+            inputs = tuple(
+                tensor.masked_fill(~active, -torch.inf if index == 1 else 0)
+                for index, tensor in enumerate(inputs)
+            )
+        if flash:
+            backend = load_flash_rwkv2()
+            if cache is not None and not training:
+                shape = (-1, self.num_heads, self.head_size)
+                raw = cache.recurrent_forward(
+                    backend, *(t.reshape(shape).contiguous() for t in inputs), state,
+                    self.w0.flatten(),
+                    cache.recurrent_metadata(backend, *hidden.shape[:2], hidden.device),
+                )
+                return raw, None
+            result = backend.pretrain_tmix_wkv7_recurrent_bf16(
+                *(t.contiguous() for t in inputs), head_size=self.head_size,
+                initial_state=state, return_final_state=state is not None,
+                decay_bias=self.w0.flatten(), decay_scale=self.config.decay_scale,
+            )
+            return result if state is not None else (result, None)
+        r, decay, k, v, left, right = inputs
+        decay = -self.config.decay_scale * (decay.float() + self.w0.flatten().float()).sigmoid()
+        shape = (self.num_heads, self.head_size)
+        raw, next_state = dplr_scan(
+            *(t.unflatten(-1, shape) for t in (r, k, v, left, right, decay)),
+            None if state is None else state.transpose(-1, -2),
+        )
+        return raw, next_state.transpose(-1, -2).contiguous()
+
+    def _local_attention(self, q, k, v, pos, mask, previous):
+        q, k, v = (tensor.transpose(1, 2).float() for tensor in (q, k, v))
+        window, sink = self.local_window, self.sink_tokens
+        if previous is not None:
+            # A sink still in the old window has a single copy in the attention.
+            old_sink = previous.sink_pos.masked_fill(
+                previous.sink_pos >= previous.row_pos[:, None] - window, -1,
+            )
+        key_pos = pos if mask is None else pos.masked_fill(~mask, -1)
+        indices = torch.arange(q.shape[2], device=q.device)
+        chunks = []
+        size = min(256, window)
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            for start in range(0, q.shape[2], size):
+                end = min(start + size, q.shape[2])
+                begin = max(0, start - window + 1)
+                early = slice(0, min(sink, begin))
+                recent = slice(begin, end)
+                keys = [k[:, :, early], k[:, :, recent]]
+                values = [v[:, :, early], v[:, :, recent]]
+                positions = [key_pos[:, early], key_pos[:, recent]]
+                order = [indices[early], indices[recent]]
+                if previous is not None:
+                    keys.extend((previous.sink_k.float(), previous.win_k.float()))
+                    values.extend((previous.sink_v.float(), previous.win_v.float()))
+                    positions.extend((old_sink, previous.win_pos))
+                    order.append(indices.new_full((sink + window,), -1))
+                positions = torch.cat(positions, dim=1)[:, None, :]
+                delta = pos[:, start:end, None] - positions
+                valid = (positions >= 0) & (delta >= 0) & ((delta < window) | (positions < sink))
+                valid = valid & (indices[start:end, None] >= torch.cat(order))
+                score = q[:, :, start:end] @ torch.cat(keys, dim=2).transpose(-1, -2)
+                score = (score * self.attn_scaling).masked_fill(~valid[:, None], -torch.inf)
+                if mask is not None:
+                    score = score.masked_fill(~mask[:, None, start:end, None], 0)
+                chunks.append(score.softmax(-1) @ torch.cat(values, dim=2))
+        return torch.cat(chunks, dim=2).transpose(1, 2)
+
+    def _next_frontend_state(self, k, v, row_pos, count, previous):
+        end = row_pos + count
+        k, v = k.transpose(1, 2), v.transpose(1, 2)
+
+        def update(slots, old_k, old_v, old_pos):
+            index = slots - row_pos[:, None]
+            write = (index >= 0) & (slots < end[:, None])
+            index = index.clamp(0, k.shape[2] - 1)[:, None, :, None]
+            index = index.expand(-1, k.shape[1], -1, k.shape[3])
+            return (
+                torch.where(write[:, None, :, None], k.gather(2, index), old_k),
+                torch.where(write[:, None, :, None], v.gather(2, index), old_v),
+                torch.where(write, slots, old_pos),
+            )
+
+        old = (0, 0, -1, 0, 0, -1) if previous is None else previous[1:]
+        sink = torch.arange(self.sink_tokens if self.local_window else 0, device=k.device)
+        sinks = update(sink.expand(len(row_pos), -1), *old[:3])
+        ring = torch.arange(self.local_window, device=k.device)
+        slots = end[:, None] - 1
+        windows = update(slots - (slots - ring) % max(1, self.local_window), *old[3:])
+        return HybridFrontendState(end, *sinks, *windows)
+
+    def forward(self, hidden, v_first=None, *, cache=None, position_ids=None, attention_mask=None):
+        batch, length = hidden.shape[:2]
+        steps = torch.arange(length, device=hidden.device).expand(batch, -1)
+        mask = attention_mask if attention_mask is None else attention_mask.bool()
+        order = None
+        if mask is not None:
+            # Compact valid tokens so shifts, window indices and cache positions agree.
+            count = mask.sum(1)
+            destination = torch.where(
+                mask, mask.cumsum(1) - 1, count[:, None] + (~mask).cumsum(1) - 1,
+            )
+            order = torch.empty_like(steps).scatter_(1, destination, steps)
+            rows = torch.arange(batch, device=hidden.device)[:, None]
+            hidden = hidden[rows, order]
+            if v_first is not None:
+                v_first = v_first[rows, order]
+            if position_ids is not None:
+                position_ids = position_ids.expand_as(steps).gather(1, order)
+            mask = steps < count[:, None]
+        else:
+            count = steps.new_full((batch,), length)
+        shift = state = previous = None
+        row_pos = steps.new_zeros(batch)
+        if cache is not None:
+            cache = cache.for_layer(self.layer_idx)
+            previous = cache.frontend_states.get(self.layer_idx)
+            if previous is not None:
+                row_pos = previous.row_pos
+            training = torch.is_grad_enabled()
+            shift, state, _ = cache.layer_states(
+                self.layer_idx, hidden, training=training,
+                materialize=training or not (hidden.is_cuda and hidden.dtype == torch.bfloat16),
+            )
+        pos = row_pos[:, None] + steps
+        if cache is None and position_ids is not None:
+            pos = position_ids.expand_as(steps)
+        inputs, gate, first, q, k, v = self._frontend_inputs(hidden, pos, v_first, shift)
+        raw, next_state = self._scan(inputs, hidden, state, cache, mask)
+        r, _, write, value, _, _ = inputs
+        far = _readout_boundary(self, raw, r, write, value).unflatten(
+            -1, (self.num_heads, self.head_size),
+        )
+        if self.local_window:
+            local = self._local_attention(q, k, v, pos, mask, previous)
+            alpha = self.far_router(hidden.to(self.far_router.weight)).float().sigmoid()
+            alpha = (alpha * (pos >= self.local_window).unsqueeze(-1)).unsqueeze(-1)
+            far = (1 - alpha) * local + alpha * far
+        out = self.o_proj((far.flatten(-2) * gate.float()).to(self.o_proj.weight))
+        if cache is not None:
+            if mask is None:
+                next_shift = hidden[:, -1]
+            else:
+                last = hidden[rows.squeeze(1), (count - 1).clamp_min(0)]
+                next_shift = torch.where(count[:, None] > 0, last, shift)
+            cache.update_layer(
+                self.layer_idx, next_shift, next_state, training=torch.is_grad_enabled(),
+            )
+            cache.frontend_states[self.layer_idx] = self._next_frontend_state(
+                k, v, row_pos, count, previous,
+            )
+        if order is not None:
+            out = out.masked_fill(~mask.unsqueeze(-1), 0)[rows, destination]
+            first = first.masked_fill(~mask.unsqueeze(-1), 0)[rows, destination]
+        return out, first
+
+
 @torch.no_grad()
 def rebalance_rwkv_gauge(attn: GaugeRwkvAttention, target_rms=0.02):
     """Condition each receptance head while preserving GroupNorm and the RKV shortcut."""
+    if isinstance(attn, HybridFrontendRwkvAttention):
+        return
     weights = attn.r_proj.weight.unflatten(0, (attn.num_heads, attn.head_size))
     rms = weights.float().square().mean((1, 2)).sqrt().unsqueeze(-1)
     scale = torch.where(rms > 0, target_rms / rms, 1.0)
@@ -220,7 +458,7 @@ def prepare_wkv(attn, hidden, first, shift=None):
     return attn._prepare_wkv(*shifted, first)
 
 
-def readout(attn, raw, r, k, v, gate):
+def _readout_boundary(attn, raw, r, k, v):
     shape = (attn.num_heads, attn.head_size)
     raw = _unscale_raw(attn, raw)
     raw = raw.reshape(-1, attn.tmix_hidden_size)
@@ -232,8 +470,11 @@ def readout(attn, raw, r, k, v, gate):
         normalized = norm(raw.to(norm.weight.dtype))
     shortcut = (r.float() * k.float()).unflatten(-1, shape) * attn.r_k.float()
     shortcut = shortcut.sum(-1, keepdim=True) * v.float().unflatten(-1, shape)
-    boundary = normalized.reshape_as(r).float() + shortcut.flatten(-2)
-    features = boundary * gate.float()
+    return normalized.reshape_as(r).float() + shortcut.flatten(-2)
+
+
+def readout(attn, raw, r, k, v, gate):
+    features = _readout_boundary(attn, raw, r, k, v) * gate.float()
     return attn.o_proj(features.to(attn.o_proj.weight)), features
 
 
@@ -275,8 +516,15 @@ def rwkv_reference(attn: RwkvAttention, hidden, v_first=None, shift=None, state=
     return output, first, hidden[:, -1], next_state.transpose(-1, -2).contiguous()
 
 
-def rwkv_forward(attn: RwkvAttention, hidden, v_first=None, *, cache=None):
+def rwkv_forward(
+    attn: RwkvAttention, hidden, v_first=None, *,
+    cache=None, position_ids=None, attention_mask=None,
+):
     """Dispatch to the pinned FlashRWKV2 path or the PyTorch reference."""
+    if isinstance(attn, HybridFrontendRwkvAttention):
+        return attn(
+            hidden, v_first, cache=cache, position_ids=position_ids, attention_mask=attention_mask,
+        )
     flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
     shift = state = None
     if cache is not None:

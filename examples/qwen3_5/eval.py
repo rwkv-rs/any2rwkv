@@ -41,6 +41,7 @@ def _flash_prefill(model, context, attention_mask):
         index = torch.tensor(rows, device=context.device)
         tokens = context.index_select(0, index)[:, start:-1].contiguous()
         prefix = model.model(input_ids=tokens, use_cache=True).cache
+        cache.copy_frontend_rows(prefix, index, batch)
         for layer in range(model.config.num_hidden_layers):
             if not model.config.is_rwkv_layer(layer):
                 conv = prefix.get_conv_state(layer)
