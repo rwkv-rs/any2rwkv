@@ -903,7 +903,10 @@ def test_global_kl_frontend_native_weights_use_projection_lr_scale(monkeypatch):
         projection_lr_scale=0.0, hidden_weight=0.0, min_gqa_recall=0.90,
     )
     assert result["accepted"]
-    for name in ("g1", "g2", "q_norm.weight", "k_norm.weight", "r_proj.weight", "o_proj.weight"):
+    for name in (
+        "g1", "g2", "q_norm.weight", "k_norm.weight", "r_proj.weight", "o_proj.weight",
+        "x_r", "x_k", "x_v", "x_g",
+    ):
         assert torch.equal(mixer.get_parameter(name), before[name]), name
     assert not torch.equal(mixer.far_router.weight, before["far_router.weight"])
 

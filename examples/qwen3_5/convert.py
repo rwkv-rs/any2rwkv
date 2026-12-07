@@ -468,7 +468,7 @@ def global_kl_polish(
     frontend_native_names = {
         f"{index}.{name}"
         for index in frontend_gqa
-        for name in ("g1", "q_norm.weight", "k_norm.weight")
+        for name in ("g1", "q_norm.weight", "k_norm.weight", "x_r", "x_k", "x_v", "x_g")
     }
     named_masters = [(name, master) for (name, _), master in zip(named, masters, strict=True)]
     excluded_from_default = gqa_decay_names | frontend_native_names | lora_names | gdn_names
