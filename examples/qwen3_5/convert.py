@@ -414,7 +414,7 @@ def global_kl_polish(
     recall_parameters = recall_inputs | recall_rows | recall_channels | {"r_k"}
     named, bank_0_masks = [], {}
     for index, mixer in mixers.items():
-        frozen = set()
+        frozen = {"g2"} if index in frontend_gqa else set()
         if freeze_gqa_recall and index in gqa:
             bank_width = gqa_bank_widths[index]
             frozen = recall_parameters
@@ -468,7 +468,7 @@ def global_kl_polish(
     frontend_native_names = {
         f"{index}.{name}"
         for index in frontend_gqa
-        for name in ("g1", "g2", "q_norm.weight", "k_norm.weight")
+        for name in ("g1", "q_norm.weight", "k_norm.weight")
     }
     named_masters = [(name, master) for (name, _), master in zip(named, masters, strict=True)]
     excluded_from_default = gqa_decay_names | frontend_native_names | lora_names | gdn_names

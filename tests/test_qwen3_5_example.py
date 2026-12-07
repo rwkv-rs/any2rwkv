@@ -855,7 +855,7 @@ def test_global_kl_frontend_trains_only_tmix_with_recall_floor(recall, accepted,
         gqa_qk_norm=True, gqa_rope=True, gqa_local_window=8, gqa_sink_tokens=2,
     )
     mixer = target.model.layers[1].tmix
-    mixer_params = set(mixer.parameters())
+    mixer_params = {param for name, param in mixer.named_parameters() if name != "g2"}
     before = {name: param.detach().clone() for name, param in target.named_parameters()}
     recalls = iter([1.0, recall])
 
