@@ -25,7 +25,7 @@ from transformers.utils import logging as transformers_logging
 
 from any2rwkv.cmix import IdentityCmixSurgeon
 from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, evaluate_gqa_recall
-from any2rwkv.tmix.base import GaugeRwkvAttention, rebalance_rwkv_gauge
+from any2rwkv.tmix.base import GaugeRwkvAttention, HybridFrontendRwkvAttention, rebalance_rwkv_gauge
 from any2rwkv.tmix.gqa2rwkv import require_gqa_acceptance
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.datasets import build_packed_sequences
@@ -355,6 +355,10 @@ def global_kl_polish(
     gqa_bank_widths = {
         index: source.model.layers[index].self_attn.o_proj.in_features for index in gqa
     }
+    frontend_gqa = {
+        index for index, mixer in gqa.items() if isinstance(mixer, HybridFrontendRwkvAttention)
+    }
+    recall_at_1024 = "recall_1024_hit_at_1"
     for index, mixer in mixers.items():
         if not (freeze_gqa_recall and index in gqa):
             rebalance_rwkv_gauge(mixer)
@@ -660,6 +664,10 @@ def global_kl_polish(
         for layer, _, mlp in modules:
             layer.mlp = mlp
         recall_before = recall_metrics()
+        for index in frontend_gqa.intersection(recall_before):
+            require_gqa_acceptance(
+                {recall_at_1024: recall_before[index][recall_at_1024]}, min_gqa_recall,
+            )
         before, before_bands, before_hidden = validation_losses()
         best_kl, best_bands, best_hidden = before, before_bands, before_hidden
         best_recall = recall_candidate = recall_before
@@ -679,6 +687,9 @@ def global_kl_polish(
                 flush=True,
             )
             print(f"Global KL initial GQA w0 {json.dumps(decay_before)}", flush=True)
+            if frontend_gqa and recall_before:
+                scores = {i: recall_before[i][recall_at_1024] for i in sorted(frontend_gqa)}
+                print(f"Global KL initial frontend Recall@1024 {json.dumps(scores)}", flush=True)
         target.requires_grad_(False)
         for param in params:
             param.requires_grad_(True)
@@ -742,6 +753,11 @@ def global_kl_polish(
             failures = {}
             for index, metrics in recall_candidate.items():
                 try:
+                    if index in frontend_gqa:
+                        require_gqa_acceptance(
+                            {recall_at_1024: metrics[recall_at_1024]}, min_gqa_recall,
+                        )
+                        continue
                     require_gqa_acceptance(metrics, min_gqa_recall)
                     previous = recall_before[index]
                     prefix = "bank_0_recall_" if any(
@@ -756,12 +772,17 @@ def global_kl_polish(
                 except ValueError as error:
                     failures[index] = str(error)
             decay_stats = gqa_decay_stats()
+            frontend_recall = {
+                i: metrics[recall_at_1024]
+                for i, metrics in recall_candidate.items() if i in frontend_gqa
+            }
             history.append({
                 "step": step,
                 "kl": candidate,
                 "kl_by_position": candidate_bands,
                 "hidden_nmse": candidate_hidden,
                 "gqa_w0": decay_stats,
+                **({"frontend_recall_at_1024": frontend_recall} if frontend_recall else {}),
                 "recall_failures": failures,
             })
             if candidate < best_kl and not failures:
@@ -779,6 +800,12 @@ def global_kl_polish(
                     flush=True,
                 )
                 print(f"Global KL step {step}/{steps} GQA w0 {json.dumps(decay_stats)}", flush=True)
+                if frontend_recall:
+                    print(
+                        f"Global KL step {step}/{steps} frontend Recall@1024 "
+                        f"{json.dumps(frontend_recall)}",
+                        flush=True,
+                    )
             if abort_on_regression and candidate > before:
                 stop_reason = "validation_regression"
             elif target_validation_kl is not None and best_kl < target_validation_kl:

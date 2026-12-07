@@ -822,6 +822,46 @@ def test_global_kl_rejects_recall_regression_above_threshold(prefix, monkeypatch
     assert result["recall_failures"] == {1: "recall regressed against the pre-polish model"}
 
 
+@pytest.mark.parametrize("recall, accepted", [(0.9375, True), (0.875, False)])
+def test_global_kl_frontend_trains_only_tmix_with_recall_floor(recall, accepted, monkeypatch):
+    torch.manual_seed(42)
+    source = tiny_qwen("2b")
+    ids = torch.randint(3, 31, (4, 16))
+    target, _ = convert_qwen35(
+        source, calibration_ids=ids[:2], keep_gdn=True,
+        gqa_qk_norm=True, gqa_rope=True, gqa_local_window=8, gqa_sink_tokens=2,
+    )
+    mixer = target.model.layers[1].tmix
+    mixer_params = set(mixer.parameters())
+    before = {name: param.detach().clone() for name, param in target.named_parameters()}
+    recalls = iter([1.0, recall])
+
+    def measure_recall(attn, *, bank_width):
+        assert attn is mixer
+        assert bank_width == source.model.layers[1].self_attn.o_proj.in_features
+        return {"recall_512_hit_at_1": 0.875, "recall_1024_hit_at_1": next(recalls)}
+
+    def check_trainable_parameters(*_):
+        if torch.is_grad_enabled():
+            assert {param for param in target.parameters() if param.requires_grad} == mixer_params
+
+    monkeypatch.setattr("examples.qwen3_5.convert._gqa_recall", measure_recall)
+    with target.model.register_forward_pre_hook(check_trainable_parameters):
+        result = global_kl_polish(
+            source, target, ids[:2], validation_ids=ids[:2], steps=1, lr=3e-6,
+            hidden_weight=0.0, min_gqa_recall=0.90,
+        )
+    assert result["validation_history"][0]["frontend_recall_at_1024"] == {1: recall}
+    assert result["accepted"] == accepted
+    assert bool(result["recall_failures"]) != accepted
+    for name, param in target.named_parameters():
+        if param not in mixer_params:
+            assert torch.equal(param, before[name]), name
+    if accepted:
+        for name in ("q_norm.weight", "k_norm.weight", "far_router.weight", "r_proj.weight"):
+            assert not torch.equal(mixer.get_parameter(name), before[f"model.layers.1.tmix.{name}"])
+
+
 def _distributed_worker(rank, rendezvous):
     torch.set_num_threads(1)
     torch.manual_seed(42)
