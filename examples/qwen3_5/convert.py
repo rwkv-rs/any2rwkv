@@ -465,14 +465,24 @@ def global_kl_polish(
         if scale is not None:
             master.mul_(scale)
     gqa_decay_names = {f"{index}.{name}" for index in gqa for name in ("w0", "w1", "w2")}
+    frontend_native_names = {
+        f"{index}.{name}"
+        for index in frontend_gqa
+        for name in ("g1", "g2", "q_norm.weight", "k_norm.weight")
+    }
     named_masters = [(name, master) for (name, _), master in zip(named, masters, strict=True)]
+    excluded_from_default = gqa_decay_names | frontend_native_names | lora_names | gdn_names
     groups = distill_parameter_groups(
-        ((name, master) for name, master in named_masters
-         if name not in gqa_decay_names and name not in lora_names and name not in gdn_names),
+        ((name, master) for name, master in named_masters if name not in excluded_from_default),
         lr,
         decay_lr_scale,
         projection_lr_scale=projection_lr_scale,
     )
+    frontend_native_masters = [
+        master for name, master in named_masters if name in frontend_native_names
+    ]
+    if frontend_native_masters:
+        groups.append({"params": frontend_native_masters, "lr": lr * projection_lr_scale})
     gqa_decay_masters = [master for name, master in named_masters if name in gqa_decay_names]
     if gqa_decay_masters:
         groups.append({"params": gqa_decay_masters, "lr": lr * gqa_decay_lr_scale})

@@ -885,6 +885,29 @@ def test_global_kl_frontend_trains_only_tmix_with_recall_floor(recall, accepted,
             assert not torch.equal(mixer.get_parameter(name), before[f"model.layers.1.tmix.{name}"])
 
 
+def test_global_kl_frontend_native_weights_use_projection_lr_scale(monkeypatch):
+    torch.manual_seed(42)
+    source = tiny_qwen("2b")
+    ids = torch.randint(3, 31, (4, 16))
+    target, _ = convert_qwen35(
+        source, calibration_ids=ids[:2], keep_gdn=True,
+        gqa_qk_norm=True, gqa_rope=True, gqa_local_window=8, gqa_sink_tokens=2,
+    )
+    mixer = target.model.layers[1].tmix
+    before = {name: param.detach().clone() for name, param in mixer.named_parameters()}
+    monkeypatch.setattr(
+        "examples.qwen3_5.convert._gqa_recall", lambda *_, **__: {"recall_1024_hit_at_1": 1.0},
+    )
+    result = global_kl_polish(
+        source, target, ids[:2], validation_ids=ids[:2], steps=1, lr=1e-3,
+        projection_lr_scale=0.0, hidden_weight=0.0, min_gqa_recall=0.90,
+    )
+    assert result["accepted"]
+    for name in ("g1", "g2", "q_norm.weight", "k_norm.weight", "r_proj.weight", "o_proj.weight"):
+        assert torch.equal(mixer.get_parameter(name), before[name]), name
+    assert not torch.equal(mixer.far_router.weight, before["far_router.weight"])
+
+
 def _distributed_worker(rank, rendezvous):
     torch.set_num_threads(1)
     torch.manual_seed(42)
