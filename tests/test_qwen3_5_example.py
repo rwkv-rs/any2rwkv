@@ -770,10 +770,9 @@ def test_mixed_precision_checkpoint_and_cache(device, tmp_path):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("FlashRWKV2 requires CUDA")
     torch.manual_seed(47)
-    source = tiny_qwen("2b")
+    config = Qwen35RWKVConfig(tiny_qwen("2b").config, keep_gdn=True)
     ids = torch.tensor([[3, 4, 5, 6]], device=device)
-    model, _ = convert_qwen35(source, calibration_ids=ids.cpu(), keep_gdn=True)
-    apply_mixed_precision(model.to(device))
+    model = apply_mixed_precision(Qwen35RWKVForCausalLM(config).to(device))
     mixer = model.model.layers[1].tmix
     with torch.no_grad():
         mixer.w0.fill_(-4.001)
