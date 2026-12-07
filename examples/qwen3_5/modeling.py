@@ -5,8 +5,10 @@ from re import escape
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedConfig, PreTrainedModel
 from transformers.generation import GenerationMixin
+from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
@@ -230,7 +232,7 @@ class Qwen35RWKVCache(RwkvCache):
         return RwkvCache.layer_states(self.for_layer(layer_idx), layer_idx, hidden_states, **kwargs)
 
 
-class Qwen35RWKVDecoderLayer(nn.Module):
+class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config, rwkv_config, layer_idx):
         super().__init__()
         if isinstance(config, Qwen3_5MoeTextConfig):
@@ -248,12 +250,40 @@ class Qwen35RWKVDecoderLayer(nn.Module):
         self.input_layernorm = norm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = norm(config.hidden_size, eps=config.rms_norm_eps)
 
+    def _mix_contiguous_spans(self, inputs, v_first, mask):
+        width = inputs.shape[1]
+        positions = torch.arange(width, device=mask.device)
+        starts = torch.where(mask, positions, width).amin(dim=1)
+        ends = torch.where(mask, positions + 1, 0).amax(dim=1)
+        spans = torch.stack((starts, ends, mask.sum(dim=1)), dim=1).tolist()
+        if any(count and count != end - start for start, end, count in spans):
+            return None
+
+        value_width = self.tmix.tmix_hidden_size if v_first is None else v_first.shape[-1]
+        outputs, values = [], []
+        for row, (start, end, count) in enumerate(spans):
+            if not count:
+                outputs.append(inputs.new_zeros(1, width, inputs.shape[-1]))
+                values.append(inputs.new_zeros(1, width, value_width))
+                continue
+            active = (slice(row, row + 1), slice(start, end))
+            first = None if v_first is None else v_first[active]
+            output, first = rwkv_forward(self.tmix, inputs[active], first, cache=None)
+            padding = (0, 0, start, width - end)
+            outputs.append(F.pad(output, padding))
+            values.append(F.pad(first, padding))
+        return torch.cat(outputs, dim=0), torch.cat(values, dim=0)
+
     def forward(self, hidden, v_first=None, cache=None, mask=None):
         inputs = self.input_layernorm(hidden)
         if not isinstance(self.tmix, RwkvAttention):
             mixed = self.tmix(inputs, cache=cache, attention_mask=mask)
         elif mask is None:
             mixed, v_first = rwkv_forward(self.tmix, inputs, v_first, cache=cache)
+        elif cache is None and (
+            contiguous := self._mix_contiguous_spans(inputs, v_first, mask)
+        ) is not None:
+            mixed, v_first = contiguous
         else:
             shift = state = None
             if cache is not None:
@@ -285,20 +315,28 @@ class Qwen35RWKVDecoderLayer(nn.Module):
 class _Qwen35RWKVPreTrainedModel(PreTrainedModel):
     config_class = Qwen35RWKVConfig
     base_model_prefix = "model"
+    supports_gradient_checkpointing = True
     _no_split_modules = ["Qwen35RWKVDecoderLayer"]
     _keys_to_ignore_on_load_missing = [r"\.tmix\.r_scale$"]
 
+    def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
+        # SkyRL's unpacked HF wrapper requests SDPA. TimeMix selects its own kernels.
+        if attn_implementation == "sdpa":
+            attn_implementation = "eager"
+        return super()._check_and_adjust_attn_implementation(attn_implementation, **kwargs)
+
     def _get_dtype_plan(self, dtype):
+        buffers = {r"\.tmix\.r_scale$": torch.float32}
         compute_dtype = getattr(self.config, "mixed_precision_dtype", None)
         if compute_dtype is None:
-            return super()._get_dtype_plan(dtype)
+            return super()._get_dtype_plan(dtype) | buffers
         compute_dtype = getattr(torch, compute_dtype)
         # Transformers resolves dtype=None to its default dtype before loading tensors.
         # Declare the checkpoint's mixed policy so the loader does not cast every weight alike.
         return {
             rf"^{escape(name)}$": _mixed_precision_dtype(name, compute_dtype)
             for name, _ in self.named_parameters(remove_duplicate=False)
-        } | {r"\.tmix\.r_scale$": torch.float32}
+        } | buffers
 
     @torch.no_grad()
     def _init_weights(self, module):
@@ -310,6 +348,8 @@ class _Qwen35RWKVPreTrainedModel(PreTrainedModel):
 
 
 class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
+    gradient_checkpointing = False
+
     def __init__(self, config):
         super().__init__(config)
         source = config.get_source_config()
@@ -346,6 +386,9 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
                 mask = None
         if use_cache is None:
             use_cache = cache is not None or (self.config.use_cache and not self.training)
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            cache = None
+            use_cache = False
         if cache is None and use_cache:
             cache = Qwen35RWKVCache(self.config)
         if output_hidden_states is None:
@@ -360,7 +403,7 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
                 if isinstance(cache, Qwen35RWKVCache)
                 else cache
             )
-            hidden, first = layer(hidden, first, layer_cache, mask)
+            hidden, first = layer(hidden, first, cache=layer_cache, mask=mask)
         if cache is not None:
             cache.advance(hidden.shape[1], hidden.shape[0], hidden.device)
         hidden = self.norm(hidden)
@@ -438,5 +481,9 @@ class Qwen35RWKVForCausalLM(_Qwen35RWKVPreTrainedModel, GenerationMixin):
         return result if return_dict else result.to_tuple()
 
 
-AutoConfig.register(Qwen35RWKVConfig.model_type, Qwen35RWKVConfig)
-AutoModelForCausalLM.register(Qwen35RWKVConfig, Qwen35RWKVForCausalLM)
+def register_qwen35_rwkv():
+    AutoConfig.register(Qwen35RWKVConfig.model_type, Qwen35RWKVConfig, exist_ok=True)
+    AutoModelForCausalLM.register(Qwen35RWKVConfig, Qwen35RWKVForCausalLM, exist_ok=True)
+
+
+register_qwen35_rwkv()
