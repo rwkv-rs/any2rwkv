@@ -341,6 +341,8 @@ class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
         spans = torch.stack((starts, ends, mask.sum(dim=1)), dim=1).tolist()
         if any(count and count != end - start for start, end, count in spans):
             return None
+        if position_ids is not None:
+            position_ids = position_ids.expand_as(mask)
 
         value_width = self.tmix.tmix_hidden_size if v_first is None else v_first.shape[-1]
         outputs, values = [], []
@@ -351,8 +353,8 @@ class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
                 continue
             active = (slice(row, row + 1), slice(start, end))
             first = None if v_first is None else v_first[active]
-            pos = None if position_ids is None else position_ids.expand_as(mask)[active]
-            output, first = rwkv_forward(self.tmix, inputs[active], first, position_ids=pos)
+            kwargs = {} if position_ids is None else {"position_ids": position_ids[active]}
+            output, first = rwkv_forward(self.tmix, inputs[active], first, cache=None, **kwargs)
             padding = (0, 0, start, width - end)
             outputs.append(F.pad(output, padding))
             values.append(F.pad(first, padding))
@@ -360,17 +362,19 @@ class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
 
     def forward(self, hidden, v_first=None, cache=None, mask=None, position_ids=None):
         inputs = self.input_layernorm(hidden)
+        hybrid = isinstance(self.tmix, HybridFrontendRwkvAttention)
+        if not hybrid:
+            position_ids = None
         if not isinstance(self.tmix, RwkvAttention):
             mixed = self.tmix(inputs, cache=cache, attention_mask=mask)
         elif mask is None:
-            mixed, v_first = rwkv_forward(
-                self.tmix, inputs, v_first, cache=cache, position_ids=position_ids,
-            )
+            positions = {} if position_ids is None else {"position_ids": position_ids}
+            mixed, v_first = rwkv_forward(self.tmix, inputs, v_first, cache=cache, **positions)
         elif cache is None and (
             contiguous := self._mix_contiguous_spans(inputs, v_first, mask, position_ids)
         ) is not None:
             mixed, v_first = contiguous
-        elif isinstance(self.tmix, HybridFrontendRwkvAttention):
+        elif hybrid:
             mixed, v_first = rwkv_forward(
                 self.tmix, inputs, v_first, cache=cache, attention_mask=mask,
                 position_ids=position_ids,
