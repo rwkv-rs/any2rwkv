@@ -1,12 +1,19 @@
-"""Run SkyRL on-policy distillation with a Qwen3.5 teacher and recurrent rollouts."""
+"""Distill a Qwen3.5 teacher on recurrent student rollouts."""
 
 import argparse
 import asyncio
+import importlib
 import json
+import math
+import os
+import random
 import time
 from collections.abc import Mapping
-from copy import deepcopy
+from copy import copy, deepcopy
+from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,6 +21,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import ray
 import torch
+import torch.distributed as dist
+from ray._private import ray_constants
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from safetensors import safe_open
 from skyrl.backends.skyrl_train.distributed.fsdp_utils import PrecisionType
@@ -33,12 +42,16 @@ from skyrl.train.entrypoints.main_base import BasePPOExp
 from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils import initialize_ray, validate_cfg
 from skyrl.utils.tok import get_tokenizer
+from torch.nn import functional as F
 from transformers import AutoConfig
+from transformers.models.rwkv.generation_rwkv import _capture_graph
+from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
 from any2rwkv.utils.eval import STANDARD_BENCHMARKS
+from any2rwkv.utils.protocols import distill_lr_schedule
 
-from .convert import load_source
+from .convert import _gqa_recall, _on_primary, load_source
 from .eval import _flash_prefill, evaluate_qwen35
 from .modeling import Qwen35RWKVForCausalLM, apply_mixed_precision, register_qwen35_rwkv
 
@@ -154,6 +167,45 @@ def _encode_ground_truth(table):
     return table.set_column(column, "reward_spec", pa.chunked_array(chunks, type=reward_type))
 
 
+def _checkpoint_shards(path):
+    index = path / SAFE_WEIGHTS_INDEX_NAME
+    if index.is_file():
+        return sorted(set(json.loads(index.read_text())["weight_map"].values()))
+    return [SAFE_WEIGHTS_NAME]
+
+
+class _Qwen35DecodeGraph:
+    def __init__(self, model, inputs, cache):
+        self.inputs = torch.empty_like(inputs)
+        self.cache = cache.clone()
+        self.inputs.copy_(inputs)
+
+        def forward():
+            # Single-token decode uses the layer states without reading the sequence counters.
+            self.logits = model(
+                input_ids=self.inputs, cache=self.cache, use_cache=True, logits_to_keep=1
+            ).logits
+
+        device = inputs.device
+        self.graph = _capture_graph(
+            device, torch.cuda.Stream(device=device), None, forward, lambda: self.restore(cache)
+        )
+
+    def restore(self, cache):
+        for source, target in zip(cache.layers, self.cache.layers, strict=True):
+            # FP32 FlashRWKV2 handles update these tensors directly. Keep the handles alive.
+            for state in ("conv_states", "_recurrent_states"):
+                source_states = getattr(source, state)
+                for index, value in getattr(target, state).items():
+                    if value is not None:
+                        value.copy_(source_states[index])
+
+    def __call__(self, inputs):
+        self.inputs.copy_(inputs)
+        self.graph.replay()
+        return self.logits
+
+
 class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
     """Serve token-in/token-out rollouts locally or across one Ray replica per GPU."""
 
@@ -178,6 +230,7 @@ class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
         self._replicas = tuple(replicas)
         self._next_replica = 0
         self._sleeping = start_asleep
+        self._decode_graph = None
         self._ready = asyncio.Event()
         self._ready.set()
         if isinstance(model, (str, Path)):
@@ -273,35 +326,45 @@ class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
             )
             cache = _flash_prefill(self.model, context, mask)
             inputs = context if cache is None else context[:, -1:].contiguous()
-            for step in range(max_tokens):
-                output = self.model(input_ids=inputs, cache=cache, use_cache=True, logits_to_keep=1)
-                cache = output.cache
-                logits = output.logits[:, -1].float()
-                sampling_logits = logits
-                if step + 1 < min_tokens and stops:
-                    sampling_logits = logits.clone()
-                    sampling_logits[:, sorted(stops)] = -torch.inf
-                inputs = _sample(sampling_logits, temperature, top_k, top_p, min_p)
-                # Score the sampled token under the full model distribution.
-                logprobs = logits.log_softmax(-1).gather(-1, inputs)
-                for row, (token, logprob) in enumerate(
-                    zip(inputs.flatten().tolist(), logprobs.flatten().tolist(), strict=True)
-                ):
-                    if reasons[row] == "stop":
-                        continue
-                    response_ids[row].append(token)
-                    response_logprobs[row].append(logprob)
-                    text = (
-                        self.tokenizer.decode(response_ids[row], skip_special_tokens=True)
-                        if stop_strings and token not in stops
-                        else ""
+            sample = partial(
+                _sample, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p
+            )
+            if not stop_strings:
+                response_ids, response_logprobs, reasons = self._generate_tokens(
+                    inputs, cache, sample, stops, min_tokens, max_tokens
+                )
+            else:
+                for step in range(max_tokens):
+                    output = self.model(
+                        input_ids=inputs, cache=cache, use_cache=True, logits_to_keep=1
                     )
-                    if step + 1 >= min_tokens and (
-                        token in stops or any(stop in text for stop in stop_strings)
+                    cache = output.cache
+                    logits = output.logits[:, -1].float()
+                    sampling_logits = logits
+                    if step + 1 < min_tokens and stops:
+                        sampling_logits = logits.clone()
+                        sampling_logits[:, sorted(stops)] = -torch.inf
+                    inputs = sample(sampling_logits)
+                    # Score the sampled token under the full model distribution.
+                    logprobs = logits.log_softmax(-1).gather(-1, inputs)
+                    for row, (token, logprob) in enumerate(
+                        zip(inputs.flatten().tolist(), logprobs.flatten().tolist(), strict=True)
                     ):
-                        reasons[row] = "stop"
-                if all(reason == "stop" for reason in reasons):
-                    break
+                        if reasons[row] == "stop":
+                            continue
+                        response_ids[row].append(token)
+                        response_logprobs[row].append(logprob)
+                        text = (
+                            self.tokenizer.decode(response_ids[row], skip_special_tokens=True)
+                            if token not in stops
+                            else ""
+                        )
+                        if step + 1 >= min_tokens and (
+                            token in stops or any(stop in text for stop in stop_strings)
+                        ):
+                            reasons[row] = "stop"
+                    if all(reason == "stop" for reason in reasons):
+                        break
         return InferenceEngineOutput(
             responses=self.tokenizer.batch_decode(response_ids, skip_special_tokens=True),
             response_ids=response_ids,
@@ -310,6 +373,129 @@ class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
             prompt_logprobs=None,
             rollout_expert_indices=None,
             rollout_sample_support=None,
+        )
+
+    def _generate_tokens(
+        self,
+        inputs,
+        cache,
+        sample,
+        stops,
+        min_tokens,
+        max_tokens,
+        *,
+        repeat_block_size=32,
+        repeat_max_count=2,
+        repeat_check_interval=256,
+    ):
+        batch, device = inputs.shape[0], inputs.device
+        sampled_ids = torch.empty((batch, max_tokens), dtype=torch.long, device=device)
+        sampled_logprobs = torch.empty((batch, max_tokens), dtype=torch.float32, device=device)
+        eos_stopped = torch.zeros(batch, dtype=torch.bool, device=device)
+        finished = torch.zeros(batch, dtype=torch.bool, device=device)
+        lengths = torch.full((batch,), max_tokens, dtype=torch.long, device=device)
+        stop_ids = torch.tensor(sorted(stops), dtype=torch.long, device=device)
+        check_interval = 64 if inputs.is_cuda else 1
+        detect_loops = (
+            repeat_block_size > 0
+            and max_tokens >= repeat_block_size * (repeat_max_count + 1)
+        )
+        loop_stride = max(1, repeat_block_size // 2)
+        seen_blocks = [{} for _ in range(batch)] if detect_loops else None
+        checked_pos = [0] * batch if detect_loops else None
+        graph = None
+        if self._decode_graph is not None and self._decode_graph.inputs.shape[0] != batch:
+            self._decode_graph = None
+
+        for step in range(1, max_tokens + 1):
+            if step == 2 and inputs.is_cuda:
+                # FP16 FlashRWKV2 handles can retain private state outside the cache tensors.
+                if all(
+                    not handle.memory_layout["private_bytes_per_slot"]
+                    for handle in cache._inference_recurrent_states.values()
+                ):
+                    graph = self._decode_graph
+                    if graph is None:
+                        graph = self._decode_graph = _Qwen35DecodeGraph(self.model, inputs, cache)
+                    else:
+                        graph.restore(cache)
+                    cache = None
+            if graph is None:
+                output = self.model(input_ids=inputs, cache=cache, use_cache=True, logits_to_keep=1)
+                cache = output.cache
+                logits = output.logits[:, -1].float()
+            else:
+                logits = graph(inputs)[:, -1].float()
+
+            sampling_logits = logits
+            if step < min_tokens and stops:
+                sampling_logits = logits.clone().index_fill_(1, stop_ids, -torch.inf)
+            inputs = sample(sampling_logits)
+            logprobs = logits.log_softmax(-1).gather(-1, inputs)
+            sampled_ids[:, step - 1] = inputs[:, 0]
+            sampled_logprobs[:, step - 1] = logprobs[:, 0]
+            if step >= min_tokens and stops:
+                newly_stopped = (inputs == stop_ids).any(dim=1) & ~finished
+                lengths.masked_fill_(newly_stopped, step)
+                eos_stopped |= newly_stopped
+                finished |= newly_stopped
+            if (
+                detect_loops
+                and step >= max(min_tokens, repeat_block_size * (repeat_max_count + 1))
+                and (step % repeat_check_interval == 0 or step == max_tokens)
+            ):
+                active_done = finished.tolist()
+                start_col = min(
+                    (checked_pos[row] for row in range(batch) if not active_done[row]),
+                    default=step,
+                )
+                if start_col + repeat_block_size <= step:
+                    window = sampled_ids[:, start_col:step].tolist()
+                    newly_looped = []
+                    for row in range(batch):
+                        if active_done[row]:
+                            continue
+                        row_tokens = window[row]
+                        pos = checked_pos[row]
+                        counts = seen_blocks[row]
+                        cutoff = None
+                        while pos + repeat_block_size <= step:
+                            offset = pos - start_col
+                            key = tuple(row_tokens[offset : offset + repeat_block_size])
+                            count = counts.get(key, 0) + 1
+                            counts[key] = count
+                            if count > repeat_max_count:
+                                cutoff = pos
+                                break
+                            pos += loop_stride
+                        checked_pos[row] = pos
+                        if cutoff is not None:
+                            newly_looped.append((row, max(min_tokens, cutoff)))
+                    if newly_looped:
+                        for row, cutoff in newly_looped:
+                            lengths[row] = cutoff
+                            finished[row] = True
+            if (
+                step < max_tokens
+                and (
+                    (step >= min_tokens and stops and step % check_interval == 0)
+                    or (detect_loops and step % repeat_check_interval == 0)
+                )
+                and finished.all().item()
+            ):
+                break
+
+        rows, scores, ends, stopped = (
+            tensor.to("cpu", non_blocking=inputs.is_cuda)
+            for tensor in (sampled_ids[:, :step], sampled_logprobs[:, :step], lengths, eos_stopped)
+        )
+        if inputs.is_cuda:
+            torch.cuda.current_stream(device).synchronize()
+        ends = ends.tolist()
+        return (
+            [row[:end] for row, end in zip(rows.tolist(), ends, strict=True)],
+            [row[:end] for row, end in zip(scores.tolist(), ends, strict=True)],
+            ["stop" if value else "length" for value in stopped.tolist()],
         )
 
     async def _call_replicas(self, method, *args):
@@ -324,6 +510,7 @@ class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
     async def sleep(self):
         await self._call_replicas("sleep")
         if self.model is not None and not self._sleeping and self.device.type == "cuda":
+            self._decode_graph = None
             self.model.to("cpu")
             with torch.cuda.device(self.device):
                 torch.cuda.empty_cache()
@@ -347,11 +534,7 @@ class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
 
     @torch.no_grad()
     def _load_checkpoint(self, path):
-        index = path / SAFE_WEIGHTS_INDEX_NAME
-        if index.is_file():
-            filenames = sorted(set(json.loads(index.read_text())["weight_map"].values()))
-        else:
-            filenames = [SAFE_WEIGHTS_NAME]
+        filenames = _checkpoint_shards(path)
         targets = self.model.state_dict()
         shapes = {}
         for filename in filenames:
@@ -466,9 +649,13 @@ def _sample(logits, temperature, top_k, top_p, min_p):
     return selected if indices is None else indices.gather(-1, selected)
 
 
-@register_advantage_estimator("no_op")
 def compute_no_op_advantage(token_level_rewards, **kwargs):
     return token_level_rewards, token_level_rewards
+
+
+# The -m launcher imports this module by name before starting Ray.
+if __name__ != "__main__":
+    compute_no_op_advantage = register_advantage_estimator("no_op")(compute_no_op_advantage)
 
 
 class _OPDWorkerDispatch(WorkerDispatch):
@@ -505,19 +692,95 @@ class _OPDPolicyWorker(FSDPPolicyWorkerBase):
         return super().init_model(*args, **kwargs)
 
 
+def _set_rwkv_trainable(model):
+    model.requires_grad_(False)
+    model.model.norm.requires_grad_(True)
+    for layer in model.model.layers:
+        layer.input_layernorm.requires_grad_(True)
+        layer.post_attention_layernorm.requires_grad_(True)
+        if isinstance(layer.tmix, RwkvAttention):
+            layer.tmix.requires_grad_(True)
+
+
+class _OPDRwkvPolicyWorker(_OPDPolicyWorker):
+    def init_model(self, *args, **kwargs):
+        # Preserve parameter identity through SkyRL's move to meta and sharded reload.
+        swap = torch.__future__.get_swap_module_params_on_conversion()
+        torch.__future__.set_swap_module_params_on_conversion(True)
+        try:
+            super().init_model(*args, **kwargs)
+        finally:
+            torch.__future__.set_swap_module_params_on_conversion(swap)
+        model = self.model.model
+        tied = model.lm_head.weight is model.model.embed_tokens.weight
+        if model.config.tie_word_embeddings and not tied:
+            raise RuntimeError("OPD FSDP initialization broke the embedding and LM head tie")
+
+    def _seq_parallel_monkey_patch(self, model, use_parent_class=False):
+        # SkyRL invokes this hook after HF loading and before FSDP2 and AdamW setup.
+        _set_rwkv_trainable(model)
+
+        # SkyRL loads full-parameter policies in FP32. Keep frozen tensors in their
+        # original storage dtype so the FSDP2 export preserves their checkpoint bytes.
+        frozen = {
+            name: param for name, param in model.named_parameters() if not param.requires_grad
+        }
+        path = Path(model.name_or_path)
+        for filename in _checkpoint_shards(path):
+            with safe_open(path / filename, framework="pt") as shard:
+                for name in frozen.keys() & shard.keys():
+                    frozen[name].data = shard.get_tensor(name)
+        return super()._seq_parallel_monkey_patch(model, use_parent_class)
+
+
+def _rollout_metrics(lengths, max_length, natural_stop=None):
+    lengths = lengths.double()
+    at_cap = lengths >= max_length
+    p50, p90 = torch.quantile(lengths, lengths.new_tensor([0.5, 0.9])).tolist()
+    metrics = {
+        "opd/response_len_p50": p50,
+        "opd/response_len_p90": p90,
+        "opd/response_len_max": lengths.max().item(),
+        "opd/length_hit_rate": at_cap.double().mean().item(),
+    }
+    if natural_stop is None:
+        metrics["opd/natural_stop_rate"] = (~at_cap).double().mean().item()
+    else:
+        metrics["opd/natural_stop_rate"] = natural_stop.double().mean().item()
+        early_loop = (lengths > 0) & ~at_cap & ~natural_stop
+        metrics["opd/early_loop_stop_rate"] = early_loop.double().mean().item()
+    return metrics
+
+
 class Qwen35OnPolicyDistillationTrainer(RayPPOTrainer):
+    def __init__(self, *args, train_scope="all", **kwargs):
+        self.train_scope = train_scope
+        super().__init__(*args, **kwargs)
+
     @torch.no_grad()
     def apply_reward_kl_penalty(self, data: TrainingInputBatch) -> TrainingInputBatch:
         mask = data["loss_mask"]
         reverse_kl = (data["action_log_probs"] - data["base_action_log_probs"]) * mask
-        rewards = -reverse_kl
-        data["rewards"] = rewards
+        data["rewards"] = -reverse_kl
         mean = (reverse_kl.sum() / mask.sum().clamp_min(1)).item()
-        self.all_metrics.update({"opd/reverse_kl_mean": mean, "opd/reward_mean": -mean})
+        metrics = {"opd/reverse_kl_mean": mean, "opd/reward_mean": -mean}
+        lengths = data.get("response_mask", mask).sum(dim=-1)
+        if lengths.numel():
+            natural_stop = None
+            eos = getattr(getattr(self, "tokenizer", None), "eos_token_id", None)
+            if "sequences" in data and eos is not None:
+                # SkyRL left-pads full trajectories and right-aligns the responses.
+                last_tokens = data["sequences"][:, -1]
+                eos_ids = last_tokens.new_tensor([eos] if isinstance(eos, int) else eos)
+                natural_stop = (lengths > 0) & torch.isin(last_tokens, eos_ids)
+            max_length = self.cfg.generator.sampling_params.max_generate_length
+            metrics.update(_rollout_metrics(lengths, max_length, natural_stop))
+        self.all_metrics.update(metrics)
         return data
 
     def build_models(self, PolicyWorker, CriticWorker, RefWorker):
-        super().build_models(ray.remote(num_gpus=1)(_OPDPolicyWorker), CriticWorker, RefWorker)
+        worker = _OPDRwkvPolicyWorker if self.train_scope == "rwkv" else _OPDPolicyWorker
+        super().build_models(ray.remote(num_gpus=1)(worker), CriticWorker, RefWorker)
         self.dispatch = _OPDWorkerDispatch(
             self.cfg,
             self.policy_model,
@@ -530,9 +793,12 @@ class Qwen35OnPolicyDistillationTrainer(RayPPOTrainer):
 
 
 class Qwen35OnPolicyDistillationExp(BasePPOExp):
-    def __init__(self, cfg, *, rollout_device="cuda"):
+    def __init__(self, cfg, *, rollout_device="cuda", train_scope="all"):
+        if train_scope not in ("all", "rwkv"):
+            raise ValueError(f"Unknown OPD train scope {train_scope!r}")
         self.cfg = cfg
         self.rollout_device = rollout_device
+        self.train_scope = train_scope
         self.tokenizer = get_tokenizer(
             cfg.trainer.ref.model.path, trust_remote_code=True, use_fast=True, padding_side="left"
         )
@@ -565,10 +831,17 @@ class Qwen35OnPolicyDistillationExp(BasePPOExp):
         if unknown := selectors - erwkv.registry.keys() - gym.registry.keys():
             raise ValueError(f"Unknown environment selectors: {sorted(unknown)}")
         register_erwkv_envs(selectors & erwkv.registry.keys())
+        if cfg.generator.batched and cfg.generator.chat_template_kwargs:
+            # SkyRL's batched path tokenizes directly and rejects kwargs in its config.
+            tokenizer = copy(tokenizer)
+            tokenizer.apply_chat_template = partial(
+                tokenizer.apply_chat_template, **cfg.generator.chat_template_kwargs
+            )
+            cfg = replace(cfg, generator=replace(cfg.generator, chat_template_kwargs={}))
         return super().get_generator(cfg, tokenizer, inference_engine_client)
 
     def get_trainer(self, **kwargs):
-        return Qwen35OnPolicyDistillationTrainer(**kwargs)
+        return Qwen35OnPolicyDistillationTrainer(train_scope=self.train_scope, **kwargs)
 
     def get_inference_client(self):
         cfg = self.cfg
@@ -668,9 +941,363 @@ def check_downstream_gate(comparison_report, max_degradation=0.05):
     return True
 
 
-def _run_experiment(cfg):
-    exp = Qwen35OnPolicyDistillationExp(cfg)
+def _run_experiment(cfg, train_scope="all"):
+    exp = Qwen35OnPolicyDistillationExp(cfg, train_scope=train_scope)
     exp.run()
+
+
+@torch.no_grad()
+def _gkd_token_kl(t_hidden, s_hidden, t_weight, s_weight, chunk_size, *, backward=False):
+    """Score every vocabulary entry and optionally differentiate the student LM head."""
+    token_kl = s_hidden.new_empty(len(s_hidden), dtype=torch.float32)
+    entropy = s_hidden.new_zeros(2, dtype=torch.float64)
+    hidden_grad = torch.empty_like(s_hidden) if backward else None
+    head_grad = torch.zeros_like(s_weight) if backward and s_weight.requires_grad else None
+    for start in range(0, len(s_hidden), chunk_size):
+        part = slice(start, start + chunk_size)
+        t_chunk = t_hidden[part].to(t_weight.dtype)
+        s_chunk = s_hidden[part].to(s_weight.dtype)
+        t_logp = F.linear(t_chunk, t_weight).float().log_softmax(-1)
+        s_logp = F.linear(s_chunk, s_weight).float().log_softmax(-1)
+        t_prob = t_logp.exp()
+        token_kl[part] = t_logp.sub(s_logp).mul_(t_prob).sum(dim=-1)
+        if backward:
+            s_prob = s_logp.exp()
+            entropy[0] -= s_logp.mul_(s_prob).sum(dim=-1).sum(dtype=torch.float64)
+            entropy[1] -= t_logp.mul_(t_prob).sum(dim=-1).sum(dtype=torch.float64)
+            grad_logits = s_prob.sub_(t_prob).to(s_weight.dtype)
+            hidden_grad[part] = F.linear(grad_logits, s_weight.t()).to(s_hidden.dtype)
+            if head_grad is not None:
+                head_grad.addmm_(grad_logits.t(), s_chunk)
+            del s_prob, grad_logits
+        del t_logp, s_logp, t_prob
+    return token_kl, entropy, hidden_grad, head_grad
+
+
+def _gkd_rollout_metrics(responses, eos, max_length, rank, world_size, device):
+    # Each rank fills its own slice so the reduction preserves exact global order statistics.
+    stats = torch.zeros((world_size, len(responses), 2), dtype=torch.long, device=device)
+    stats[rank] = torch.tensor(
+        [(len(ids), bool(ids) and ids[-1] in eos) for ids in responses], device=device
+    )
+    if world_size > 1:
+        dist.all_reduce(stats)
+    lengths, natural_stop = stats.cpu().reshape(-1, 2).T
+    return _rollout_metrics(lengths, max_length, natural_stop.bool())
+
+
+def _gkd_train_batch(
+    teacher, student, prompts, responses, params, masters, chunk_size, world_size, device,
+    *, anchors=(), anchor_weight=0.0,
+):
+    counts = torch.tensor(
+        [sum(map(len, responses)), sum(len(ids) - 1 for ids in anchors)], device=device,
+    )
+    if world_size > 1:
+        dist.all_reduce(counts)
+    weights = (1.0 - anchor_weight, anchor_weight)
+    batches = (zip(prompts, responses, strict=True), ((ids[:1], ids[1:]) for ids in anchors))
+    totals = torch.zeros((2, 3), device=device, dtype=torch.float64)
+    counts = counts.tolist()
+    for batch, stats, count, weight in zip(batches, totals, counts, weights, strict=True):
+        if not count:
+            continue
+        # Apply each objective's global token mean before adding its gradients to the mix.
+        scale = weight / count
+        for prompt, response in batch:
+            if not response:
+                continue
+            ids = torch.tensor([prompt + response[:-1]], device=device, dtype=torch.long)
+            start = len(prompt) - 1
+            with torch.no_grad():
+                t_hidden = teacher.model(input_ids=ids, use_cache=False).last_hidden_state
+            s_hidden = student.model(input_ids=ids, use_cache=False).last_hidden_state[0, start:]
+            kl, entropy, hidden_grad, head_grad = _gkd_token_kl(
+                t_hidden[0, start:], s_hidden.detach(), teacher.lm_head.weight,
+                student.lm_head.weight, chunk_size, backward=True,
+            )
+            if weight:
+                if head_grad is None:
+                    s_hidden.backward(hidden_grad)
+                else:
+                    # The LM-head contribution and the embedding path can share a parameter.
+                    torch.autograd.backward(
+                        (s_hidden, student.lm_head.weight), (hidden_grad, head_grad),
+                    )
+                for param, master in zip(params, masters, strict=True):
+                    if param.grad is None:
+                        continue
+                    if master.grad is None:
+                        master.grad = torch.zeros_like(master)
+                    master.grad.add_(param.grad, alpha=scale)
+                    param.grad = None
+            stats[0] += kl.sum(dtype=torch.float64)
+            stats[1:] += entropy
+            del t_hidden, s_hidden, hidden_grad, head_grad
+
+    if world_size > 1:
+        dist.all_reduce(totals)
+    names = ("gkd/on_policy_kl", "gkd/student_entropy", "gkd/teacher_entropy")
+    metrics = dict.fromkeys(names)
+    if counts[0]:
+        metrics.update(zip(names, (totals[0] / counts[0]).tolist(), strict=True))
+    if counts[1]:
+        metrics["gkd/anchor_kl"] = (totals[1, 0] / counts[1]).item()
+    if not all(math.isfinite(value) for value in metrics.values() if value is not None):
+        raise FloatingPointError(f"Non-finite GKD training metrics: {metrics}")
+    if not any(count and weight for count, weight in zip(counts, weights, strict=True)):
+        return metrics, None
+    if world_size > 1:
+        active = torch.tensor([p.grad is not None for p in masters], device=device, dtype=torch.int)
+        dist.all_reduce(active)
+        for master, used in zip(masters, active.tolist(), strict=True):
+            if used and master.grad is None:
+                master.grad = torch.zeros_like(master)
+    for master in masters:
+        if world_size > 1 and master.grad is not None:
+            dist.all_reduce(master.grad)
+    grad_norm = torch.nn.utils.clip_grad_norm_(masters, 1.0, error_if_nonfinite=True)
+    return metrics, grad_norm.item()
+
+
+@torch.no_grad()
+def _gkd_validate(teacher, student, validation, chunk_size, world_size, device):
+    metrics = {}
+    for length in (2048, 4096):
+        totals = torch.zeros((2, 4), device=device, dtype=torch.float64)
+        if len(validation):
+            ids = validation[:, :length].to(device=device, dtype=torch.long)
+            t_hidden = teacher.model(input_ids=ids, use_cache=False).last_hidden_state
+            s_hidden = student.model(input_ids=ids, use_cache=False).last_hidden_state
+            kl, _, _, _ = _gkd_token_kl(
+                t_hidden.flatten(0, 1), s_hidden.flatten(0, 1),
+                teacher.lm_head.weight, student.lm_head.weight, chunk_size,
+            )
+            totals[0] = kl.reshape(-1, 4, length // 4).sum((0, 2), dtype=torch.float64)
+            totals[1].fill_(ids.numel() // 4)
+        if world_size > 1:
+            dist.all_reduce(totals)
+        prefix = f"gkd/val_kl_{length}"
+        bands = (totals[0] / totals[1]).tolist()
+        if not all(map(math.isfinite, bands)):
+            raise FloatingPointError(f"Non-finite held-out KL at {length}: {bands}")
+        metrics[prefix] = sum(bands) / len(bands)
+        metrics.update({f"{prefix}_q{i}": value for i, value in enumerate(bands, start=1)})
+    metrics["gkd/val_kl_4096_tail"] = metrics["gkd/val_kl_4096_q4"]
+    return metrics
+
+
+@torch.no_grad()
+def _gkd_save(teacher, student, tokenizer, student_path, outputs, *, final=None):
+    recalls = {}
+    for i, layer in enumerate(student.model.layers):
+        attention = getattr(teacher.model.layers[i], "self_attn", None)
+        if isinstance(layer.tmix, RwkvAttention) and attention is not None:
+            recall = _gqa_recall(layer.tmix, bank_width=attention.o_proj.in_features)
+            key = "bank_0_recall_1024_hit_at_1"
+            recalls[i] = recall[key] if key in recall else recall["recall_1024_hit_at_1"]
+    accepted = all(recall >= 0.90 for recall in recalls.values())
+    paths = list(outputs) if accepted else []
+    if final is not None:
+        paths.append(final)
+    if not paths:
+        return recalls, accepted
+
+    state = student.state_dict()
+    frozen = {
+        name for name, param in student.named_parameters(remove_duplicate=False)
+        if not param.requires_grad
+    }
+    if frozen:
+        # Save the original tensors even when the runtime compute dtype differs from storage.
+        for filename in _checkpoint_shards(student_path):
+            with safe_open(student_path / filename, framework="pt") as shard:
+                for name in frozen.intersection(shard.keys()):
+                    state[name] = shard.get_tensor(name)
+                    if student.config.tie_word_embeddings and name in {
+                        "lm_head.weight", "model.embed_tokens.weight",
+                    }:
+                        state["lm_head.weight"] = state["model.embed_tokens.weight"] = state[name]
+    for output in paths:
+        student.save_pretrained(output, state_dict=state.copy())
+        tokenizer.save_pretrained(output)
+    return recalls, accepted
+
+
+def run_on_policy_gkd(
+    student_path, teacher_path, train_data, output, *, val_bin=None, steps=16, batch_per_gpu=32,
+    max_input_length=2048, max_generate_length=16384, temperature=1.0, lr=5e-5, warmup_steps=2,
+    logit_chunk_size=1024, train_scope="rwkv", save_interval=4, seed=42, enable_thinking=True,
+    anchor_bin=None, anchor_seqs_per_gpu=16, anchor_seq_len=4096, anchor_weight=0.5, device=None,
+):
+    """Train on sampled student prefixes using the full teacher distribution at each position."""
+    sizes = (steps, batch_per_gpu, max_input_length, max_generate_length, logit_chunk_size,
+             save_interval)
+    if (
+        min(sizes) < 1 or warmup_steps < 0
+        or not (0 <= temperature < math.inf and 0 < lr < math.inf)
+    ):
+        raise ValueError("Invalid GKD batch, length, schedule, or sampling arguments")
+    if train_scope not in {"rwkv", "all"}:
+        raise ValueError(f"Unknown GKD train scope: {train_scope}")
+    if anchor_bin is not None and (
+        anchor_seqs_per_gpu < 1 or anchor_seq_len < 2 or not (0 <= anchor_weight <= 1)
+    ):
+        raise ValueError("Invalid GKD anchor batch, length, or weight")
+    student_path, output = Path(student_path), Path(output)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if device is None:
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        device = f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device)
+    cuda = device.type == "cuda"
+    if cuda:
+        torch.cuda.set_device(device)
+    initialize_dist = world_size > 1 and not dist.is_initialized()
+    if initialize_dist:
+        dist.init_process_group("nccl" if cuda else "gloo", timeout=timedelta(minutes=30))
+    if dist.is_initialized():
+        rank, world_size = dist.get_rank(), dist.get_world_size()
+    else:
+        rank = 0
+
+    try:
+        prompts = pq.read_table(train_data, columns=["prompt"])["prompt"]
+        if len(prompts) < batch_per_gpu * world_size:
+            raise ValueError("GKD requires at least batch_per_gpu × world_size prompt rows")
+        shard = range(rank, len(prompts), world_size)
+        rng = random.Random(seed + rank)
+        torch.manual_seed(seed + rank)
+        validation = None
+        if val_bin is not None:
+            validation = torch.from_file(str(val_bin), size=16 * 4096, dtype=torch.int32)
+            validation = validation.reshape(16, 4096)[rank::world_size]
+        anchor = None
+        if anchor_bin is not None:
+            anchor_bin = Path(anchor_bin).expanduser()
+            rows = anchor_bin.stat().st_size // (4 * anchor_seq_len)
+            requested = steps * world_size * anchor_seqs_per_gpu
+            if rows < requested:
+                raise ValueError(
+                    f"GKD anchor requires {requested} distinct sequences, found {rows}"
+                )
+            anchor = torch.from_file(str(anchor_bin), size=rows * anchor_seq_len, dtype=torch.int32)
+            anchor = anchor.reshape(rows, anchor_seq_len)
+            indices = torch.tensor(random.Random(seed).sample(range(rows), requested))
+            anchor_batches = indices.reshape(steps, world_size, anchor_seqs_per_gpu)[:, rank]
+
+        teacher = load_source(teacher_path, dtype=torch.bfloat16 if cuda else torch.float32)
+        teacher.to(device).eval().requires_grad_(False)
+        student = Qwen35RWKVForCausalLM.from_pretrained(student_path, dtype=None).to(device)
+        if cuda:
+            apply_mixed_precision(student)
+        else:
+            student.float()
+        if student.config.tie_word_embeddings and (
+            student.model.embed_tokens.weight is not student.lm_head.weight
+        ):
+            student.tie_weights()
+        if train_scope == "rwkv":
+            _set_rwkv_trainable(student)
+        student.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False},
+        )
+
+        params = [param for param in student.parameters() if param.requires_grad]
+        masters = [param.detach().to(dtype=torch.float32, copy=True) for param in params]
+        optimizer = torch.optim.AdamW(masters, lr=lr, weight_decay=0.0, fused=cuda)
+        scheduler = distill_lr_schedule(optimizer, steps, warmup_steps / steps)
+        tokenizer = get_tokenizer(student_path, trust_remote_code=True, padding_side="left")
+        engine = Qwen35RWKVInferenceEngine(
+            student, tokenizer, device=device,
+            chat_template_kwargs={"enable_thinking": enable_thinking},
+        )
+        eos = student.generation_config.eos_token_id
+        if eos is None:
+            eos = tokenizer.eos_token_id
+        eos = {eos} if isinstance(eos, int) else set(eos or ())
+
+        best_kl = math.inf
+        history = []
+        if validation is not None:
+            baseline = _gkd_validate(
+                teacher, student, validation, logit_chunk_size, world_size, device,
+            )
+            best_kl = baseline["gkd/val_kl_4096"]
+            if rank == 0:
+                print(f"GKD_BASELINE {json.dumps(baseline)}", flush=True)
+        for step in range(1, steps + 1):
+            start = time.perf_counter()
+            student.eval()
+            prompt_ids = [
+                engine._render(prompts[i].as_py())[-max_input_length:]
+                for i in rng.sample(shard, batch_per_gpu)
+            ]
+            responses = engine._generate(
+                prompt_ids, {"max_tokens": max_generate_length, "temperature": temperature},
+            )["response_ids"]
+            engine._decode_graph = None
+            if cuda:
+                torch.cuda.empty_cache()
+            metrics = _gkd_rollout_metrics(
+                responses, eos, max_generate_length, rank, world_size, device,
+            )
+            generated = time.perf_counter()
+
+            student.train()
+            anchors = () if anchor is None else anchor[anchor_batches[step - 1]].tolist()
+            train_metrics, grad_norm = _gkd_train_batch(
+                teacher, student, prompt_ids, responses, params, masters, logit_chunk_size,
+                world_size, device, anchors=anchors,
+                anchor_weight=anchor_weight if anchor is not None else 0.0,
+            )
+            if grad_norm is not None:
+                optimizer.step()
+                scheduler.step()
+                with torch.no_grad():
+                    for param, master in zip(params, masters, strict=True):
+                        param.copy_(master)
+                optimizer.zero_grad(set_to_none=True)
+            trained = time.perf_counter()
+
+            student.eval()
+            val_metrics = {} if validation is None else _gkd_validate(
+                teacher, student, validation, logit_chunk_size, world_size, device,
+            )
+            val_kl = val_metrics.get("gkd/val_kl_4096", math.inf)
+            improved = val_kl < best_kl
+            outputs = [output / "best"] if improved else []
+            if step % save_interval == 0 or step == steps:
+                outputs.append(output / f"step_{step}")
+            final = output / "final" if step == steps else None
+
+            recalls = {}
+            if outputs or anchor is not None:
+                save = partial(
+                    _gkd_save, teacher, student, tokenizer, student_path, outputs, final=final,
+                )
+                recalls, accepted = _on_primary(
+                    save, rank=rank, distributed=world_size > 1, device=device,
+                )
+                if outputs:
+                    metrics["gkd/checkpoint_accepted"] = accepted
+                if improved and accepted:
+                    best_kl = val_kl
+
+            record = {
+                "step": step, **train_metrics, **val_metrics, **metrics,
+                **{f"gkd/bank_0_recall_1024_layer_{i}": value for i, value in recalls.items()},
+                "policy/grad_norm": grad_norm,
+                "timing/generate": generated - start, "timing/train": trained - generated,
+                "timing/step": time.perf_counter() - start,
+            }
+            if rank == 0:
+                print(f"GKD_STEP {json.dumps(record)}", flush=True)
+            history.append(record)
+        return history
+    finally:
+        if initialize_dist:
+            dist.destroy_process_group()
 
 
 def main():
@@ -682,7 +1309,31 @@ def main():
     train.add_argument("--train-data", nargs="+", required=True)
     train.add_argument("--val-data", nargs="*", default=[])
     train.add_argument("--gpus", type=int, default=1)
+    train.add_argument("--train-scope", choices=("all", "rwkv"), default="all")
     train.add_argument("overrides", nargs="*", metavar="key=value")
+
+    gkd = sub.add_parser("gkd", help="Distill with full-vocabulary forward KL on student rollouts")
+    gkd.add_argument("--student", dest="student_path", required=True)
+    gkd.add_argument("--teacher", dest="teacher_path", required=True)
+    gkd.add_argument("--train-data", type=Path, required=True)
+    gkd.add_argument("--val-bin", type=Path)
+    gkd.add_argument("--anchor-bin", type=Path)
+    gkd.add_argument("--anchor-seqs-per-gpu", type=int, default=16)
+    gkd.add_argument("--anchor-seq-len", type=int, default=4096)
+    gkd.add_argument("--anchor-weight", type=float, default=0.5)
+    gkd.add_argument("--output", type=Path, required=True)
+    gkd.add_argument("--steps", type=int, default=16)
+    gkd.add_argument("--batch-per-gpu", type=int, default=32)
+    gkd.add_argument("--max-input-length", type=int, default=2048)
+    gkd.add_argument("--max-generate-length", type=int, default=16384)
+    gkd.add_argument("--temperature", type=float, default=1.0)
+    gkd.add_argument("--lr", type=float, default=5e-5)
+    gkd.add_argument("--warmup-steps", type=int, default=2)
+    gkd.add_argument("--logit-chunk-size", type=int, default=1024)
+    gkd.add_argument("--train-scope", choices=("rwkv", "all"), default="rwkv")
+    gkd.add_argument("--save-interval", type=int, default=4)
+    gkd.add_argument("--seed", type=int, default=42)
+    gkd.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=True)
 
     prepare = sub.add_parser("prepare", help="Assemble prepared eRWKV Parquet files for a split")
     prepare.add_argument("output", type=Path)
@@ -704,6 +1355,10 @@ def main():
 
     if args.command == "prepare":
         prepare_opd_parquet(args.inputs, args.output)
+    elif args.command == "gkd":
+        options = vars(args)
+        del options["command"]
+        run_on_policy_gkd(**options)
     elif args.command == "evaluate":
         if not args.confirm_run_code:
             parser.error("The six-suite gate includes HumanEval and MBPP. Set --confirm-run-code.")
@@ -731,6 +1386,7 @@ def main():
         print(f"OPD downstream gate {'passed' if passed else 'failed'}")
         return 0 if passed else 1
     else:
+        run_experiment = importlib.import_module("examples.qwen3_5.opd")._run_experiment
         cfg = build_opd_config(
             args.student,
             args.teacher,
@@ -740,9 +1396,14 @@ def main():
             overrides=args.overrides,
         )
         validate_cfg(cfg)
+        os.environ.setdefault("RAY_ENABLE_UV_RUN_RUNTIME_ENV", "0")
+        # Ray reads this setting when it is imported, before main() runs.
+        ray_constants.RAY_ENABLE_UV_RUN_RUNTIME_ENV = ray_constants.env_bool(
+            "RAY_ENABLE_UV_RUN_RUNTIME_ENV", True
+        )
         initialize_ray(cfg)
         try:
-            ray.get(ray.remote(num_cpus=1)(_run_experiment).remote(cfg))
+            ray.get(ray.remote(num_cpus=1)(run_experiment).remote(cfg, args.train_scope))
         finally:
             ray.shutdown()
 

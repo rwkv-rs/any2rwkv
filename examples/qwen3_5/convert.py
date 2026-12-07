@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import os
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -240,6 +240,7 @@ def global_kl_polish(
     decay_lr_scale=0.075,
     projection_lr_scale=1.0,
     gqa_decay_lr_scale=None,
+    gdn_lr_scale: float = 0.0,
     init_gqa_decay=False,
     train_norms=False,
     cmix_lora_rank=0,
@@ -248,8 +249,10 @@ def global_kl_polish(
     cmix_lora_layers="all",
     hidden_weight=DEFAULT_GLOBAL_KL_HIDDEN_WEIGHT,
     logit_weight=1.0,
+    logit_chunk_size: int = 1024,
     final_hidden_weight=0.0,
     batch_size=2,
+    grad_accum_steps: int = 1,
     grad_clip=1.0,
     warmup_ratio=0.1,
     validation_interval=None,
@@ -261,7 +264,11 @@ def global_kl_polish(
     freeze_gqa_recall=False,
     checkpoint=None,
 ):
-    """Fit RWKV TimeMix and optional decoder norms and Cmix LoRA to the teacher."""
+    """Fit TimeMix and optional decoder norms and Cmix LoRA to the teacher."""
+    if logit_chunk_size < 1 or grad_accum_steps < 1:
+        raise ValueError("Global KL chunk size and gradient accumulation steps must be positive")
+    if not math.isfinite(gdn_lr_scale) or gdn_lr_scale < 0:
+        raise ValueError("Global KL GDN LR scale must be finite and nonnegative")
     if steps <= 0:
         return {}
     if validation_ids is None:
@@ -293,7 +300,8 @@ def global_kl_polish(
         raise ValueError("Cmix LoRA alpha and LR scale must be finite and positive")
     world_size = dist.get_world_size() if dist.is_initialized() else 1
     rank = dist.get_rank() if dist.is_initialized() else 0
-    global_batch = batch_size * world_size
+    effective_batch_size = batch_size * grad_accum_steps
+    global_batch = effective_batch_size * world_size
     if validation_interval is None:
         validation_interval = max(1, (training_count + global_batch - 1) // global_batch)
     if validation_interval < 1:
@@ -317,10 +325,35 @@ def global_kl_polish(
         for index, layer in enumerate(target.model.layers)
         if isinstance(layer.tmix, RwkvAttention)
     }
+    gdn_parameters, norm_parameters = [], []
+    if gdn_lr_scale or train_norms:
+        source_modules = set(source.modules())
+        source_parameters = set(source.parameters())
+
+        def trainable_module(parent, name, prefix):
+            module = getattr(parent, name)
+            if (not source_modules.isdisjoint(module.modules())
+                    or not source_parameters.isdisjoint(module.parameters())):
+                module = deepcopy(module)
+                setattr(parent, name, module)
+            return [(f"{prefix}.{key}", param) for key, param in module.named_parameters()]
+
+        for index, layer in enumerate(target.model.layers):
+            prefix = f"model.layers.{index}"
+            if gdn_lr_scale and index not in mixers:
+                gdn_parameters.extend(trainable_module(layer, "tmix", f"{prefix}.tmix"))
+            if train_norms:
+                for name in ("input_layernorm", "post_attention_layernorm"):
+                    norm_parameters.extend(trainable_module(layer, name, f"{prefix}.{name}"))
+        if train_norms:
+            norm_parameters.extend(trainable_module(target.model, "norm", "model.norm"))
     gqa = {
         index: mixer
         for index, mixer in mixers.items()
         if source.config.layer_types[index] == "full_attention"
+    }
+    gqa_bank_widths = {
+        index: source.model.layers[index].self_attn.o_proj.in_features for index in gqa
     }
     for index, mixer in mixers.items():
         if not (freeze_gqa_recall and index in gqa):
@@ -349,29 +382,33 @@ def global_kl_polish(
             }
         return stats
 
-    # These are the TimeMix parameters read by the feature-space recall probe.
-    recall_parameters = {
-        "r_proj.weight", "k_proj.weight", "x_w", "x_g", "w0", "w1", "w2", "a0", "a1", "a2",
-        "k_k", "k_a", "r_k", "g1", "g2", "g_norm.weight", "g_norm.bias",
-    }
-    named = [
-        (f"{index}.{name}", param)
-        for index, mixer in mixers.items()
-        for name, param in mixer.named_parameters()
-        if not (freeze_gqa_recall and index in gqa and name in recall_parameters)
-    ]
-    norm_parameters = []
-    if train_norms:
-        norm_parameters = [
-            (f"model.layers.{index}.{name}.{parameter_name}", param)
-            for index, layer in enumerate(target.model.layers)
-            for name in ("input_layernorm", "post_attention_layernorm")
-            for parameter_name, param in getattr(layer, name).named_parameters()
-        ]
-        norm_parameters.extend(
-            (f"model.norm.{name}", param) for name, param in target.model.norm.named_parameters()
+    # The feature-space recall probe reads shared inputs and independent per-bank outputs.
+    recall_inputs = {"x_w", "x_g", "w1", "a1", "g1"}
+    recall_rows = {"r_proj.weight", "k_proj.weight", "g_norm.weight", "g_norm.bias"}
+    recall_channels = {"w0", "a0", "k_k", "k_a", "w2", "a2", "g2"}
+    recall_parameters = recall_inputs | recall_rows | recall_channels | {"r_k"}
+    named, bank_0_masks = [], {}
+    for index, mixer in mixers.items():
+        frozen = set()
+        if freeze_gqa_recall and index in gqa:
+            bank_width = gqa_bank_widths[index]
+            frozen = recall_parameters
+            if mixer.tmix_hidden_size > bank_width:
+                frozen = recall_inputs
+                for names, dim, width in (
+                    (recall_rows, 0, bank_width),
+                    (recall_channels, -1, bank_width),
+                    (("r_k",), 0, bank_width // mixer.head_size),
+                ):
+                    bank_0_masks.update((f"{index}.{name}", (dim, width)) for name in names)
+        named.extend(
+            (f"{index}.{name}", param)
+            for name, param in mixer.named_parameters()
+            if name not in frozen
         )
-        named.extend(norm_parameters)
+    named.extend(norm_parameters)
+    named.extend(gdn_parameters)
+    gdn_names = {name for name, _ in gdn_parameters}
     modules, adapters = _cmix_adapters(
         target.model.layers, mixers, cmix_lora_rank, cmix_lora_alpha, cmix_lora_layers, seed,
     ) if cmix_lora_rank else ([], [])
@@ -394,6 +431,7 @@ def global_kl_polish(
             if 0 < rms < 0.005:
                 master_scales[f"{index}.{projection}.weight"] = 0.02 / rms
     scales = [master_scales.get(name) for name, _ in named]
+    masks = [bank_0_masks.get(name) for name, _ in named]
     masters = [
         nn.Parameter(spectra[name] if name in spectra else param.detach().float().clone())
         for name, param in named
@@ -405,7 +443,7 @@ def global_kl_polish(
     named_masters = [(name, master) for (name, _), master in zip(named, masters, strict=True)]
     groups = distill_parameter_groups(
         ((name, master) for name, master in named_masters
-         if name not in gqa_decay_names and name not in lora_names),
+         if name not in gqa_decay_names and name not in lora_names and name not in gdn_names),
         lr,
         decay_lr_scale,
         projection_lr_scale=projection_lr_scale,
@@ -413,6 +451,11 @@ def global_kl_polish(
     gqa_decay_masters = [master for name, master in named_masters if name in gqa_decay_names]
     if gqa_decay_masters:
         groups.append({"params": gqa_decay_masters, "lr": lr * gqa_decay_lr_scale})
+    if gdn_names:
+        groups.append({
+            "params": [master for name, master in named_masters if name in gdn_names],
+            "lr": lr * gdn_lr_scale,
+        })
     if lora_names:
         groups.append({
             "params": [master for name, master in named_masters if name in lora_names],
@@ -424,11 +467,13 @@ def global_kl_polish(
     def recall_metrics():
         if min_gqa_recall <= 0:
             return {}
-        local = {index: _gqa_recall(mixer) for index, mixer in gqa.items()} if rank == 0 else None
-        metrics = [local]
-        if world_size > 1:
-            dist.broadcast_object_list(metrics)
-        return metrics[0]
+        return _on_primary(
+            lambda: {
+                index: _gqa_recall(mixer, bank_width=gqa_bank_widths[index])
+                for index, mixer in gqa.items()
+            },
+            rank=rank, distributed=world_size > 1, device=device,
+        )
 
     def batch_losses(ids, *, training):
         ids = ids.to(device=device, dtype=torch.long)
@@ -475,24 +520,31 @@ def global_kl_polish(
                 )
         token_kl = None
         if not training or logit_weight > 0:
-            token_kl = torch.empty(ids.numel(), device=device, dtype=torch.float32)
-            logit_gradient = torch.empty_like(student) if training else None
-            # Bound peak vocabulary-projection memory independently of batch and sequence length.
-            for start in range(0, ids.numel(), 256):
-                tokens = slice(start, start + 256)
-                with torch.no_grad():
+            with torch.no_grad():
+                total_tokens = ids.numel()
+                token_kl = torch.empty(total_tokens, device=device, dtype=torch.float32)
+                logit_gradient = torch.empty_like(student) if training else None
+                head_weight = target.lm_head.weight
+                for start in range(0, total_tokens, logit_chunk_size):
+                    tokens = slice(start, start + logit_chunk_size)
                     teacher_log = source.lm_head(teacher[tokens]).float().log_softmax(-1)
-                hidden = student[tokens].detach().requires_grad_(training)
-                student_log = target.lm_head(hidden).float().log_softmax(-1)
-                part = (teacher_log.exp() * (teacher_log - student_log)).sum(-1)
+                    teacher_prob = teacher_log.exp()
+                    student_log = target.lm_head(student[tokens]).float().log_softmax(-1)
+                    token_kl[tokens] = teacher_log.sub_(student_log).mul_(teacher_prob).sum(-1)
+                    if training:
+                        # Linear bias contributes to the logits but not to their hidden gradient.
+                        grad_logits = student_log.exp_().sub_(teacher_prob).mul_(
+                            logit_weight / total_tokens
+                        )
+                        logit_gradient[tokens] = (
+                            grad_logits.to(head_weight.dtype) @ head_weight
+                        ).to(student.dtype)
+                        del grad_logits
+                    del teacher_log, teacher_prob, student_log
                 if training:
-                    loss = part.sum() * (logit_weight / ids.numel())
-                    logit_gradient[tokens] = torch.autograd.grad(loss, hidden)[0]
-                token_kl[tokens] = part.detach()
-            if training:
-                if final_gradient is not None:
-                    logit_gradient.add_(final_gradient)
-                final_gradient = logit_gradient
+                    if final_gradient is not None:
+                        logit_gradient.add_(final_gradient)
+                    final_gradient = logit_gradient
         if not training:
             return token_kl.view_as(ids), hidden_totals
         outputs = student_layers
@@ -508,36 +560,38 @@ def global_kl_polish(
         gradients = torch.autograd.grad(
             outputs, params, output_gradients, allow_unused=True
         )
+        sum_kl = token_kl.sum(dtype=torch.float64) if token_kl is not None else None
+        return (sum_kl, final_nmse, hidden_totals), gradients
+
+    def reduce_gradients(losses):
         if world_size > 1:
             # Reduce FP32 gradients before clipping and updating the FP32 master weights.
             used = torch.tensor(
-                [grad is not None for grad in gradients], device=device, dtype=torch.float32,
+                [master.grad is not None for master in masters], device=device, dtype=torch.float32,
             )
-            flat = torch.cat([used, *[
-                torch.zeros_like(master).flatten() if grad is None else grad.float().flatten()
-                for master, grad in zip(masters, gradients, strict=True)
+            metrics = [losses[0].view(1)] if losses[0] is not None else []
+            flat = torch.cat([used, *metrics, *[
+                (torch.zeros_like(master) if master.grad is None else master.grad).flatten()
+                for master in masters
             ]])
             dist.all_reduce(flat)
             flat.div_(world_size)
-            gradients = [
-                part.view_as(master) if active else None
-                for active, master, part in zip(
-                    flat[:len(masters)].tolist(), masters,
-                    flat[len(masters):].split([p.numel() for p in masters]), strict=True,
-                )
-            ]
-        for master, grad, scale in zip(masters, gradients, scales, strict=True):
-            master.grad = None if grad is None else grad.detach().float()
-            if master.grad is not None and scale is not None:
-                master.grad.div_(scale)
-        grad_norm = nn.utils.clip_grad_norm_(masters, grad_clip, error_if_nonfinite=True)
-        mean_kl = None
-        if token_kl is not None:
-            mean_kl = token_kl.mean()
-            if world_size > 1:
-                dist.all_reduce(mean_kl)
-                mean_kl.div_(world_size)
-        return (mean_kl, final_nmse, hidden_totals), grad_norm
+            if metrics:
+                losses[0].copy_(flat[len(masters)])
+            active_parameters = flat[:len(masters)].tolist()
+            parts = flat[len(masters) + len(metrics):].split([p.numel() for p in masters])
+            for active, master, part in zip(active_parameters, masters, parts, strict=True):
+                master.grad = part.view_as(master) if active else None
+        for master, scale, mask in zip(masters, scales, masks, strict=True):
+            if master.grad is not None:
+                if grad_accum_steps > 1:
+                    master.grad.div_(grad_accum_steps)
+                if scale is not None:
+                    master.grad.div_(scale)
+                if mask is not None:
+                    dim, width = mask
+                    master.grad.narrow(dim, 0, width).zero_()
+        return nn.utils.clip_grad_norm_(masters, grad_clip, error_if_nonfinite=True)
 
     def validation_losses():
         total = torch.zeros(len(band_slices), device=device, dtype=torch.float64)
@@ -576,6 +630,7 @@ def global_kl_polish(
                     for name, value in mixer.state_dict().items()
                 },
                 **dict(norm_parameters),
+                **dict(gdn_parameters),
                 **{f"{prefix}.weight": adapter.merged_weight().cpu()
                    for prefix, _, _, adapter in adapters},
             },
@@ -588,7 +643,7 @@ def global_kl_polish(
         )
 
     best_step = 0
-    batches = _training_batches(packs, batch_size, seed, rank=rank, world_size=world_size)
+    batches = _training_batches(packs, effective_batch_size, seed, rank=rank, world_size=world_size)
     training_kl = []
     training_final_hidden_nmse = []
     training_hidden_nmse = []
@@ -616,9 +671,11 @@ def global_kl_polish(
                 f"Global KL before polish validation_kl={before:.8g}, "
                 f"validation_hidden_nmse={before_hidden:.8g} across {world_size} ranks, "
                 f"bands {[round(band['kl'], 6) for band in before_bands]}, "
-                f"{len(params) - len(norm_parameters) - len(lora_names)} trainable TimeMix "
-                f"tensors across {len(mixers)} layers, {len(norm_parameters)} trainable decoder "
-                f"norm tensors, {len(lora_names)} trainable Cmix LoRA tensors",
+                f"{len(params) - len(norm_parameters) - len(gdn_parameters) - len(lora_names)} "
+                f"trainable RWKV TimeMix tensors across {len(mixers)} layers, "
+                f"{len(gdn_parameters)} trainable native GDN tensors, "
+                f"{len(norm_parameters)} trainable decoder norm tensors, "
+                f"{len(lora_names)} trainable Cmix LoRA tensors",
                 flush=True,
             )
             print(f"Global KL initial GQA w0 {json.dumps(decay_before)}", flush=True)
@@ -626,10 +683,31 @@ def global_kl_polish(
         for param in params:
             param.requires_grad_(True)
         for step in range(1, steps + 1):
-            ids = next(batches)
             optimizer.zero_grad(set_to_none=True)
-            with torch.enable_grad():
-                losses, grad_norm = batch_losses(ids, training=True)
+            losses = [None] * len(weights)
+            for ids in next(batches).split(batch_size):
+                with torch.enable_grad():
+                    micro_losses, gradients = batch_losses(ids, training=True)
+                for master, grad in zip(masters, gradients, strict=True):
+                    if grad is not None:
+                        if master.grad is None:
+                            master.grad = grad.detach().float()
+                        else:
+                            master.grad.add_(grad)
+                for index, loss in enumerate(micro_losses):
+                    if loss is not None:
+                        if losses[index] is None:
+                            losses[index] = loss
+                        else:
+                            losses[index].add_(loss)
+                del gradients
+            if losses[0] is not None:
+                losses[0] = (losses[0] / (effective_batch_size * input_ids.shape[1])).float()
+            if grad_accum_steps > 1:
+                for loss in losses[1:]:
+                    if loss is not None:
+                        loss.div_(grad_accum_steps)
+            grad_norm = reduce_gradients(losses)
             weighted_loss = 0.0
             log_metrics = []
             for loss, weight, (name, values) in zip(losses, weights, training_metrics, strict=True):
@@ -648,8 +726,15 @@ def global_kl_polish(
                 )
             optimizer.step()
             scheduler.step()
-            for param, master, scale in zip(params, masters, scales, strict=True):
-                param.copy_(master if scale is None else master / scale)
+            for param, master, scale, mask in zip(params, masters, scales, masks, strict=True):
+                value = master if scale is None else master / scale
+                if mask is None:
+                    param.copy_(value)
+                else:
+                    # Preserve frozen values exactly across the optimizer's gauge conversion.
+                    dim, width = mask
+                    size = param.size(dim) - width
+                    param.narrow(dim, width, size).copy_(value.narrow(dim, width, size))
             if step % validation_interval and step not in (first_validation_step, steps):
                 continue
             candidate, candidate_bands, candidate_hidden = validation_losses()
@@ -658,10 +743,14 @@ def global_kl_polish(
             for index, metrics in recall_candidate.items():
                 try:
                     require_gqa_acceptance(metrics, min_gqa_recall)
+                    previous = recall_before[index]
+                    prefix = "bank_0_recall_" if any(
+                        name.startswith("bank_0_recall_") for name in previous
+                    ) else "recall_"
                     if any(
                         metrics[name] < value
-                        for name, value in recall_before[index].items()
-                        if name.startswith("recall_")
+                        for name, value in previous.items()
+                        if name.startswith(prefix)
                     ):
                         raise ValueError("recall regressed against the pre-polish model")
                 except ValueError as error:
@@ -682,10 +771,11 @@ def global_kl_polish(
                 save_best()
             if rank == 0:
                 print(
-                    f"Global KL step {step}/{steps} validation_kl={candidate:.8g}, "
+                    f"Global KL step {step}/{steps} validation_kl={candidate}, "
                     f"validation_hidden_nmse={candidate_hidden:.8g}, "
                     f"bands {[round(band['kl'], 6) for band in candidate_bands]}, "
-                    f"best {best_kl:.8g} at step {best_step}, recall failures {sorted(failures)}",
+                    f"best {best_kl:.8g} at step {best_step}, "
+                    f"recall failures {json.dumps(failures)}",
                     flush=True,
                 )
                 print(f"Global KL step {step}/{steps} GQA w0 {json.dumps(decay_stats)}", flush=True)
@@ -722,6 +812,7 @@ def global_kl_polish(
         "validation_history": history,
         "world_size": world_size,
         "batch_size_per_rank": batch_size,
+        "grad_accum_steps": grad_accum_steps,
         "training_sequences": training_count,
         "validation_sequences": len(validation_ids),
         "training_context_length": input_ids.shape[1],
@@ -730,6 +821,7 @@ def global_kl_polish(
         "decay_lr_scale": decay_lr_scale,
         "projection_lr_scale": projection_lr_scale,
         "gqa_decay_lr_scale": gqa_decay_lr_scale,
+        "gdn_lr_scale": gdn_lr_scale,
         "init_gqa_decay": init_gqa_decay,
         "train_norms": train_norms,
         "cmix_lora_rank": cmix_lora_rank,
@@ -737,6 +829,7 @@ def global_kl_polish(
         "cmix_lora_lr_scale": cmix_lora_lr_scale,
         "cmix_lora_layers": cmix_lora_layers,
         "logit_weight": logit_weight,
+        "logit_chunk_size": logit_chunk_size,
         "final_hidden_weight": final_hidden_weight,
         "hidden_weight": hidden_weight,
         "warmup_ratio": warmup_ratio,
@@ -1387,6 +1480,8 @@ def main():
     parser.add_argument("--global-kl-lr", type=float, default=DEFAULT_GLOBAL_KL_LR)
     parser.add_argument("--global-kl-decay-lr-scale", type=float, default=0.075)
     parser.add_argument("--global-kl-projection-lr-scale", type=float, default=1.0)
+    parser.add_argument("--global-kl-gdn-lr-scale", type=float, default=0.0,
+                        help="LR multiplier for retained native GDN TimeMix (zero freezes it)")
     parser.add_argument(
         "--global-kl-gqa-decay-lr-scale", type=float,
         help="LR multiplier for GQA w0, w1, and w2; defaults to 1.0 when initialized in this run",
@@ -1399,6 +1494,8 @@ def main():
         "--global-kl-logit-weight", type=float, default=1.0,
         help="Weight of logit KL in training; zero skips both vocabulary projections in training",
     )
+    parser.add_argument("--global-kl-logit-chunk-size", type=int, default=1024,
+                        help="Maximum tokens per vocabulary projection chunk")
     parser.add_argument(
         "--global-kl-final-hidden-weight", type=float, default=0.0,
         help="Weight of the final normalized hidden-state NMSE in the training objective",
@@ -1416,6 +1513,8 @@ def main():
     parser.add_argument("--global-kl-cmix-lora-lr-scale", type=float, default=0.1)
     parser.add_argument("--global-kl-cmix-lora-layers", choices=("all", "rwkv"), default="all")
     parser.add_argument("--global-kl-batch-size", type=int, default=2, help="Sequences per GPU")
+    parser.add_argument("--global-kl-grad-accum-steps", type=int, default=1,
+                        help="Micro-batches per Global KL optimizer update")
     parser.add_argument("--global-kl-warmup-ratio", type=float, default=0.1)
     parser.add_argument("--global-kl-validation-interval", type=int)
     parser.add_argument("--global-kl-first-validation-step", type=int,
@@ -1440,6 +1539,12 @@ def main():
     parser.add_argument("--global-kl-validation-context-length", type=int)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    if args.global_kl_logit_chunk_size < 1:
+        parser.error("--global-kl-logit-chunk-size must be positive")
+    if args.global_kl_grad_accum_steps < 1:
+        parser.error("--global-kl-grad-accum-steps must be positive")
+    if not math.isfinite(args.global_kl_gdn_lr_scale) or args.global_kl_gdn_lr_scale < 0:
+        parser.error("--global-kl-gdn-lr-scale must be finite and nonnegative")
     initialized = dist.is_initialized()
     world_size = dist.get_world_size() if initialized else int(os.environ.get("WORLD_SIZE", "1"))
     launch_distributed = world_size > 1 and not initialized
@@ -1475,9 +1580,11 @@ def _run_conversion(args, parser, rank):
         transformers_logging.disable_progress_bar()
     global_options = dict(
         batch_size=args.global_kl_batch_size,
+        grad_accum_steps=args.global_kl_grad_accum_steps,
         decay_lr_scale=args.global_kl_decay_lr_scale,
         projection_lr_scale=args.global_kl_projection_lr_scale,
         gqa_decay_lr_scale=args.global_kl_gqa_decay_lr_scale,
+        gdn_lr_scale=args.global_kl_gdn_lr_scale,
         init_gqa_decay=args.global_kl_init_gqa_decay,
         train_norms=args.global_kl_train_norms,
         cmix_lora_rank=args.global_kl_cmix_lora_rank,
@@ -1485,6 +1592,7 @@ def _run_conversion(args, parser, rank):
         cmix_lora_lr_scale=args.global_kl_cmix_lora_lr_scale,
         cmix_lora_layers=args.global_kl_cmix_lora_layers,
         logit_weight=args.global_kl_logit_weight,
+        logit_chunk_size=args.global_kl_logit_chunk_size,
         final_hidden_weight=args.global_kl_final_hidden_weight,
         hidden_weight=args.global_kl_hidden_weight,
         warmup_ratio=args.global_kl_warmup_ratio,

@@ -524,6 +524,35 @@ def test_widened_gqa_dynamic_controls_and_readout(gate_rank, monkeypatch):
 
 
 @torch.no_grad()
+def test_gqa_static_bias_damping_preserves_fast_bank(monkeypatch):
+    torch.manual_seed(37)
+    source = _gqa()
+    channels = source.o_proj.in_features
+    hidden = torch.randn(2, 8, 32)
+    hidden[..., 0] = 1
+    source.v_proj.weight.zero_()
+    source.v_proj.weight[0, 0] = 4
+    config = RwkvConfig(
+        hidden_size=32, tmix_hidden_size=2 * channels, head_size=256, gate_low_rank_dim=channels,
+    )
+
+    def evaluate(target, *, use_flash, bank_width):
+        hit = float(target.g_norm.bias[0].abs() <= 1.1)
+        return {"bank_0_recall_1024_hit_at_1": hit}
+
+    monkeypatch.setattr("any2rwkv.tmix.gqa2rwkv.evaluate_gqa_recall", evaluate)
+    surgeon = GQA2RWKVSurgeon(target_config=config, min_recall=0.9, dynamic_init=False)
+    spec = surgeon.step0_load_architecture(source)
+    surgeon.step1_math_init(source, spec, hidden)
+
+    bank_0, bank_1 = spec.target.g_norm.bias.split(channels)
+    expected = source.v_proj.weight[:, 0].repeat(2)
+    assert surgeon._accept_recall(spec.target)
+    torch.testing.assert_close(bank_0, expected * 0.25)
+    torch.testing.assert_close(bank_1, expected)
+
+
+@torch.no_grad()
 def test_gqa_step3_recovers_pre_projection_shortcut(monkeypatch):
     torch.manual_seed(48)
     source = _gqa()

@@ -1,5 +1,6 @@
 import json
 import math
+from copy import copy, deepcopy
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -469,6 +470,53 @@ def test_global_kl_initializes_gqa_spectrum_and_can_train_on_kl_alone():
     assert math.isfinite(result["validation_hidden_nmse_after"])
 
 
+@pytest.mark.parametrize(
+    ("chunk_size", "batch_size", "accum_steps"), [(1024, 4, 1), (7, 2, 2)],
+)
+def test_analytical_global_kl_matches_autograd(chunk_size, batch_size, accum_steps, monkeypatch):
+    torch.manual_seed(42)
+    source = tiny_qwen("2b", layers=1)
+    ids = torch.randint(3, 31, (6, 6))
+    target, _ = convert_qwen35(source, calibration_ids=ids[:2], keep_gdn=True)
+    layer = target.model.layers[0]
+    layer.tmix = deepcopy(layer.tmix).requires_grad_(True)
+    head = torch.nn.Linear(source.config.hidden_size, source.config.vocab_size, bias=True)
+    with torch.no_grad():
+        head.weight.copy_(source.lm_head.weight)
+    target.lm_head = head.requires_grad_(False)
+    batch = next(_training_batches((ids[:4],), 4, 42, rank=0, world_size=1))
+    with torch.no_grad():
+        teacher_log = source(batch, use_cache=False).logits.flatten(0, 1).log_softmax(-1)
+    student_log = target(batch, use_cache=False).logits.flatten(0, 1).log_softmax(-1)
+    expected_kl = torch.nn.functional.kl_div(
+        student_log, teacher_log, log_target=True, reduction="batchmean",
+    )
+    logit_weight = 0.7
+    expected_grads = torch.autograd.grad(logit_weight * expected_kl, tuple(layer.tmix.parameters()))
+    actual_grads = []
+    step = torch.optim.AdamW.step
+
+    def capture_gradients(optimizer, *args, **kwargs):
+        actual_grads.append([
+            param.grad.clone() for group in optimizer.param_groups for param in group["params"]
+        ])
+        return step(optimizer, *args, **kwargs)
+
+    def check_head(*_):
+        assert not torch.is_grad_enabled()
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", capture_gradients)
+    with head.register_forward_pre_hook(check_head):
+        result = global_kl_polish(
+            source, target, ids[:4], validation_ids=ids[4:], steps=1, hidden_weight=0.0,
+            logit_weight=logit_weight, logit_chunk_size=chunk_size, batch_size=batch_size,
+            grad_accum_steps=accum_steps, gdn_lr_scale=0.05,
+        )
+    assert result["training_kl"] == pytest.approx([expected_kl.item()], abs=2e-8)
+    assert len(actual_grads) == 1
+    torch.testing.assert_close(actual_grads[0], list(expected_grads), atol=1e-8, rtol=2e-5)
+
+
 @pytest.mark.parametrize(("variant", "selection"), [("2b", "all"), ("35b", "rwkv")])
 def test_hybrid_global_kl_cmix_lora_merges_and_reloads(variant, selection, tmp_path):
     torch.manual_seed(42)
@@ -476,6 +524,7 @@ def test_hybrid_global_kl_cmix_lora_merges_and_reloads(variant, selection, tmp_p
     ids = torch.randint(3, 31, (6, 8))
     model, _ = convert_qwen35(source, calibration_ids=ids[:2], keep_gdn=True)
     gdn = model.model.layers[0].tmix
+    assert gdn is source.model.layers[0].linear_attn
     before_gdn = {name: value.clone() for name, value in gdn.state_dict().items()}
     cmix = [
         layer.mlp.shared_expert if variant == "35b" else layer.mlp
@@ -492,31 +541,58 @@ def test_hybrid_global_kl_cmix_lora_merges_and_reloads(variant, selection, tmp_p
     grad_a, grad_b = torch.autograd.grad(adapter(inputs).sum(), (adapter.lora_A, adapter.lora_B))
     assert grad_a.count_nonzero() == 0 and grad_b.count_nonzero() > 0
     assert first.count_nonzero() > 0
-    before_mlp = {name: value.detach().clone() for name, value in cmix[1].state_dict().items()}
+    before_mlp = [
+        {name: value.detach().clone() for name, value in mlp.state_dict().items()} for mlp in cmix
+    ]
+    train_gdn = selection == "all"
+    if train_gdn:
+        # Exercise both a shared module and a distinct module with a shared parameter.
+        model.model.norm = copy(source.model.norm)
+        assert model.model.norm.weight is source.model.norm.weight
     path = tmp_path / "global_kl_best.safetensors"
     model.requires_grad_(False)
+    source_state = {name: value.clone() for name, value in source.state_dict().items()}
+    model_keys = model.state_dict().keys()
     result = global_kl_polish(
         source, model, ids[2:5], validation_ids=ids[5:], steps=3, lr=5e-5,
         hidden_weight=float(selection == "rwkv"), cmix_lora_rank=4, cmix_lora_alpha=2,
         cmix_lora_lr_scale=4.0,
-        cmix_lora_layers=selection, checkpoint=path,
+        cmix_lora_layers=selection, checkpoint=path, train_norms=train_gdn,
+        gdn_lr_scale=0.05 if train_gdn else 0.0,
     )
     assert result["best_step"] > 0
     assert result["validation_kl_after"] < result["validation_kl_before"]
     assert not any(isinstance(module, _CmixLoRALinear) for module in model.modules())
     assert not any(parameter.requires_grad for parameter in model.parameters())
-    assert all(torch.equal(gdn.state_dict()[name], value) for name, value in before_gdn.items())
-    assert all(torch.equal(cmix[1].state_dict()[name], value) for name, value in before_mlp.items())
+    torch.testing.assert_close(source.state_dict(), source_state, rtol=0, atol=0)
     saved = load_file(path)
     merged = model.state_dict()
-    prefix = "model.layers.1.mlp"
-    if variant == "35b":
-        prefix += ".shared_expert"
-    for name in ("gate_proj", "up_proj", "down_proj"):
-        key = f"{prefix}.{name}.weight"
-        torch.testing.assert_close(saved[key], merged[key], atol=0, rtol=0)
-        assert not torch.equal(merged[key], before_mlp[f"{name}.weight"])
-    assert any(key.startswith("model.layers.0.mlp.") for key in saved) == (selection == "all")
+    assert model_keys == merged.keys()
+    trained_gdn = model.model.layers[0].tmix
+    assert type(trained_gdn) is type(gdn)
+    assert (trained_gdn is not gdn) == train_gdn
+    assert result["gdn_lr_scale"] == (0.05 if train_gdn else 0.0)
+    assert any(not torch.equal(trained_gdn.state_dict()[name], value)
+               for name, value in before_gdn.items()) == train_gdn
+    for name in before_gdn:
+        key = f"model.layers.0.tmix.{name}"
+        assert (key in saved) == train_gdn
+        if train_gdn:
+            torch.testing.assert_close(saved[key], merged[key], atol=0, rtol=0)
+    if train_gdn:
+        assert model.model.norm.weight is not source.model.norm.weight
+        assert not torch.equal(model.model.norm.weight, source.model.norm.weight)
+    for index, weights in enumerate(before_mlp):
+        prefix = f"model.layers.{index}.mlp"
+        if variant == "35b":
+            prefix += ".shared_expert"
+        for name in ("gate_proj.weight", "up_proj.weight", "down_proj.weight"):
+            key = f"{prefix}.{name}"
+            selected = train_gdn or index == 1
+            assert (key in saved) == selected
+            assert torch.equal(merged[key], weights[name]) != selected
+            if selected:
+                torch.testing.assert_close(saved[key], merged[key], atol=0, rtol=0)
     assert not any("lora_" in key for key in saved)
     model.save_pretrained(tmp_path)
     reloaded = Qwen35RWKVForCausalLM.from_pretrained(tmp_path)
@@ -592,6 +668,63 @@ def test_global_kl_stops_at_validation_check(regression):
         assert result["validation_kl_after"] < 0.15
 
 
+def test_global_kl_freezes_bank_0_recall_in_widened_hybrid():
+    torch.manual_seed(42)
+    source = tiny_qwen("2b")
+    ids = torch.randint(3, 31, (8, 8))
+    width = source.model.layers[1].self_attn.o_proj.in_features
+    target, _ = convert_qwen35(
+        source, calibration_ids=ids[:2], keep_gdn=True, gqa_tmix_hidden_size=2 * width,
+    )
+    mixer = target.model.layers[1].tmix
+    before = {name: value.clone() for name, value in mixer.state_dict().items()}
+    result = global_kl_polish(
+        source, target, ids[2:6], validation_ids=ids[6:], steps=3, lr=5e-5,
+        validation_interval=1, gqa_decay_lr_scale=1.0, hidden_weight=0.0, freeze_gqa_recall=True,
+    )
+    assert result["best_step"] > 0
+    after = mixer.state_dict()
+    for name in ("x_w", "x_g", "w1", "a1", "g1"):
+        torch.testing.assert_close(after[name], before[name], atol=0, rtol=0)
+    for names, dim, split in (
+        (("r_proj.weight", "k_proj.weight", "g_norm.weight", "g_norm.bias"), 0, width),
+        (("w0", "a0", "k_k", "k_a", "w2", "a2", "g2"), -1, width),
+        (("r_k",), 0, width // mixer.head_size),
+    ):
+        for name in names:
+            old_bank_0, old_bank_1 = before[name].split(split, dim=dim)
+            bank_0, bank_1 = after[name].split(split, dim=dim)
+            torch.testing.assert_close(bank_0, old_bank_0, atol=0, rtol=0)
+            assert not torch.equal(bank_1, old_bank_1), name
+    assert not torch.equal(after["v_proj.weight"][:width], before["v_proj.weight"][:width])
+    assert not torch.equal(after["o_proj.weight"][:, :width], before["o_proj.weight"][:, :width])
+
+
+@pytest.mark.parametrize("prefix", ["recall_", "bank_0_recall_"])
+def test_global_kl_rejects_recall_regression_above_threshold(prefix, monkeypatch):
+    torch.manual_seed(42)
+    source = tiny_qwen("2b")
+    ids = torch.randint(3, 31, (4, 6))
+    bank_width = source.model.layers[1].self_attn.o_proj.in_features
+    target, _ = convert_qwen35(
+        source, calibration_ids=ids[:2], keep_gdn=True, gqa_tmix_hidden_size=2 * bank_width,
+    )
+    key = f"{prefix}1024_hit_at_1"
+    recalls = iter([0.95, 0.9])
+
+    def recall(mixer, *, bank_width):
+        assert mixer is target.model.layers[1].tmix
+        assert bank_width == source.model.layers[1].self_attn.o_proj.in_features
+        return {"recall_1024_hit_at_1": 1.0, key: next(recalls)}
+
+    monkeypatch.setattr("examples.qwen3_5.convert._gqa_recall", recall)
+    result = global_kl_polish(
+        source, target, ids[:2], validation_ids=ids[2:], steps=1, min_gqa_recall=0.85,
+    )
+    assert result["best_step"] == 0
+    assert result["recall_failures"] == {1: "recall regressed against the pre-polish model"}
+
+
 def _distributed_worker(rank, rendezvous):
     torch.set_num_threads(1)
     torch.manual_seed(42)
@@ -604,7 +737,7 @@ def _distributed_worker(rank, rendezvous):
     try:
         polish = global_kl_polish(
             source, target, ids[:4], validation_ids=ids[4:], steps=2, validation_interval=1,
-            lr=5e-5, cmix_lora_rank=4,
+            lr=5e-5, cmix_lora_rank=4, batch_size=1, grad_accum_steps=2,
         )
         assert polish["world_size"] == 2
         assert polish["validation_sequences"] == 3

@@ -19,8 +19,10 @@ from ..utils.math_ops import (
     default_calibration,
     geometric_mean,
     least_squares,
+    solve_normal_equations,
     streaming_channel_affine,
     streaming_least_squares,
+    streaming_normal_equations,
 )
 from ..utils.metrics import ErrorReport, nmse
 from ..utils.protocols import ArchitectureSpec, DistillConfig, SurgeryState
@@ -383,7 +385,16 @@ def _fit_shortcut(target, batches):
                 (gated_value * residual).sum(-1, keepdim=True) / rows
             )
 
-    return target.r_k.float() + streaming_least_squares(equations()).squeeze(1)
+    gram, cross = streaming_normal_equations(equations())
+    if gram.device.type == "cpu":
+        # MKL's batched LU can fail on rank-deficient designs after ridge regularization.
+        fit = torch.stack([
+            solve_normal_equations(head_gram, head_cross)
+            for head_gram, head_cross in zip(gram, cross, strict=True)
+        ])
+    else:
+        fit = solve_normal_equations(gram, cross)
+    return target.r_k.float() + fit.squeeze(1)
 
 
 def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
@@ -553,6 +564,16 @@ def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
         assign_maps((index,) * banks)
         target.r_k.zero_()
         fit_affine(0)
+        if accept is not None and not accept(target):
+            # A large static mean can overwhelm the retrieval probe in Bank 0.
+            bias = target.g_norm.bias[:channels]
+            original = bias.clone()
+            for scale in (0.5, 0.25, 0.125, 0.0):
+                bias.copy_(original * scale)
+                if accept(target):
+                    break
+            else:
+                bias.copy_(original)
         error = fit_shortcut(score(), 0, 1, protect_recall=True)
         if static is None or (error < static_error and (accept is None or accept(target))):
             static, static_error, static_index = checkpoint(), error, index
