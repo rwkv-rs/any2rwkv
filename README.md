@@ -37,6 +37,25 @@ Load a converted checkpoint with `Qwen35RWKVForCausalLM.from_pretrained` from
 `examples.qwen3_5.modeling`. Importing that module also registers the checkpoint type with
 `AutoConfig` and `AutoModelForCausalLM`.
 
+For reproducible multi-stage conversion (`step1_3` 4096-token `11823`/router init + Global KL
+alignment) and full 6-benchmark Thinking Mode evaluation across `2b`, `35b-a3b`, and `27b`, use
+the canonical launch scripts under `examples/qwen3_5/scripts/`:
+
+```sh
+examples/qwen3_5/scripts/convert_qwen35.sh \
+  --model 27b \
+  --source ~/Weights/Qwen/Qwen3.5-27B \
+  --output ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512 \
+  --train-tokens ~/Datasets/any2rwkv/hybrid-2b-sub5/true_long_4096.bin \
+  --val-tokens ~/Datasets/any2rwkv/hybrid-2b-sub5/validation_4096.bin
+
+examples/qwen3_5/scripts/eval_qwen35.sh \
+  --model 27b \
+  --source ~/Weights/Qwen/Qwen3.5-27B \
+  --converted ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512/final \
+  --output ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512/eval-full-thinking16k
+```
+
 ## Evaluation
 
 ```sh

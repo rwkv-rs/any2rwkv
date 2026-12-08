@@ -1592,3 +1592,90 @@ def test_evaluation_requires_room_for_prompt_and_generation():
         run_lm_eval("checkpoint", max_length=4096, max_gen_toks=4096)
     with pytest.raises(ValueError, match="max_gen_toks must be positive"):
         run_lm_eval("checkpoint", max_gen_toks=0)
+
+
+@pytest.mark.parametrize(
+    ("model", "agqa_rank", "grad_ckpt", "purefar_steps"),
+    [("2b", "0", False, "500"), ("35b-a3b", "0", True, "450"), ("27b", "64", True, "300")],
+)
+def test_canonical_conversion_launch_script_enforces_invariants(
+    model, agqa_rank, grad_ckpt, purefar_steps
+):
+    import shlex
+    import subprocess
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "examples/qwen3_5/scripts/convert_qwen35.sh"
+    output = subprocess.check_output(
+        [
+            "bash", str(script),
+            "--model", model,
+            "--source", "/src",
+            "--output", "/out",
+            "--train-tokens", "/train.bin",
+            "--val-tokens", "/val.bin",
+            "--dry-run",
+        ],
+        text=True,
+    )
+    commands = [shlex.split(line) for line in output.strip().splitlines()]
+    assert len(commands) == 5
+
+    init_cmd = commands[0]
+    assert "--mode" in init_cmd and init_cmd[init_cmd.index("--mode") + 1] == "init_only"
+    assert init_cmd[init_cmd.index("--context-length") + 1] == "4096"
+    assert init_cmd[init_cmd.index("--gqa-local-window") + 1] == "512"
+    assert init_cmd[init_cmd.index("--gqa-sink-tokens") + 1] == "4"
+    assert init_cmd[init_cmd.index("--gqa-far-agqa-rank") + 1] == agqa_rank
+    assert "--gqa-static-init" not in init_cmd
+
+    expected_stages = [
+        (purefar_steps, "0.0", "0.3"),
+        ("250", "0.08", "0.2"),
+        ("250" if model == "27b" else "350", "0.12", "0.2"),
+        ("150", "0.25", "0.2"),
+    ]
+    for cmd, (steps, proj_scale, gqa_decay) in zip(commands[1:], expected_stages, strict=True):
+        assert "--global-kl-freeze-gqa-recall" not in cmd
+        assert cmd[cmd.index("--global-kl-hidden-weight") + 1] == "0.25"
+        assert cmd[cmd.index("--global-kl-decay-lr-scale") + 1] == "0.075"
+        assert cmd[cmd.index("--global-kl-gqa-decay-lr-scale") + 1] == gqa_decay
+        assert cmd[cmd.index("--global-kl-gdn-lr-scale") + 1] == "0.0"
+        assert cmd[cmd.index("--global-kl-steps") + 1] == steps
+        assert cmd[cmd.index("--global-kl-projection-lr-scale") + 1] == proj_scale
+        assert ("--global-kl-gradient-checkpointing" in cmd) is grad_ckpt
+        nproc = int(next(a.split("=")[1] for a in cmd if a.startswith("--nproc_per_node=")))
+        bs = int(cmd[cmd.index("--global-kl-batch-size") + 1])
+        accum = int(cmd[cmd.index("--global-kl-grad-accum-steps") + 1])
+        assert nproc * bs * accum == 16
+
+
+@pytest.mark.parametrize(("model", "batch_size"), [("2b", "32"), ("35b-a3b", "16"), ("27b", "16")])
+def test_canonical_eval_launch_script_enforces_thinking_16k_protocol(model, batch_size):
+    import shlex
+    import subprocess
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "examples/qwen3_5/scripts/eval_qwen35.sh"
+    output = subprocess.check_output(
+        [
+            "bash", str(script),
+            "--model", model,
+            "--source", "/src",
+            "--converted", "/conv",
+            "--output", "/eval",
+            "--dry-run",
+        ],
+        text=True,
+    )
+    cmd = shlex.split(output.strip())
+    assert cmd[cmd.index("--batch-size") + 1] == batch_size
+    assert cmd[cmd.index("--samples-per-suite") + 1] == "0"
+    assert cmd[cmd.index("--context-length") + 1] == "20480"
+    assert cmd[cmd.index("--max-gen-toks") + 1] == "16384"
+    assert "--apply-chat-template" in cmd and "--enable-thinking" in cmd
+    assert "--confirm-run-code" in cmd
+    bench_idx = cmd.index("--benchmarks")
+    assert cmd[bench_idx + 1 : bench_idx + 7] == [
+        "MMLU", "MMLU-Pro", "GSM8K", "MATH-500", "HumanEval", "MBPP"
+    ]
