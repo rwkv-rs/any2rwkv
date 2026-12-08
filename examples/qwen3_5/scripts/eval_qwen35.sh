@@ -22,7 +22,7 @@ Usage:
 
 Options:
   --nproc <N>                 GPUs for distributed eval (default: 8)
-  --batch-size <B>            Per-GPU batch size (default: 64 for 2b, 32 for 35b-a3b, 24 for 27b)
+  --batch-size <B>            Per-GPU batch size (default: 256 for 2b, 64 for 35b-a3b, 48 for 27b)
   --samples <N>               Questions per suite; 0 evaluates every question (default: 0)
   --context-length <L>        Context window (default: 20480)
   --max-gen-toks <G>          Max generation tokens in Thinking Mode (default: 16384)
@@ -81,9 +81,9 @@ if [[ -z "$MODEL" || -z "$SOURCE" || -z "$CONVERTED" || -z "$OUTPUT" ]]; then
 fi
 
 case "$MODEL" in
-  2b) DEFAULT_BATCH_SIZE=64 ;;
-  35b-a3b) DEFAULT_BATCH_SIZE=32 ;;
-  27b) DEFAULT_BATCH_SIZE=24 ;;
+  2b) DEFAULT_BATCH_SIZE=256 ;;
+  35b-a3b) DEFAULT_BATCH_SIZE=64 ;;
+  27b) DEFAULT_BATCH_SIZE=48 ;;
   *)
     echo "Error: --model must be one of: 2b, 35b-a3b, 27b (got '$MODEL')" >&2
     exit 2

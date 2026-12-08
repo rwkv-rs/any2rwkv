@@ -316,10 +316,10 @@ def _thinking_task_manager(manager, wrapper, *, qwen_sampling=False):
                 if qwen_sampling:
                     task.set_config("generation_kwargs", {
                         "do_sample": True,
-                        "temperature": 0.6 if code_task else 1.0,
+                        "temperature": 0.6,
                         "top_p": 0.95,
                         "top_k": 20,
-                        "presence_penalty": 0.0 if code_task else 1.5,
+                        "presence_penalty": 1.5,
                         "repetition_penalty": 1.0,
                     }, update=True)
                 if code_task:

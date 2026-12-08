@@ -1650,7 +1650,7 @@ def test_canonical_conversion_launch_script_enforces_invariants(
         assert nproc * bs * accum == 16
 
 
-@pytest.mark.parametrize(("model", "batch_size"), [("2b", "64"), ("35b-a3b", "32"), ("27b", "24")])
+@pytest.mark.parametrize(("model", "batch_size"), [("2b", "256"), ("35b-a3b", "64"), ("27b", "48")])
 def test_canonical_eval_launch_script_enforces_thinking_16k_protocol(model, batch_size):
     import shlex
     import subprocess
