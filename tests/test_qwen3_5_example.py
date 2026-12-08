@@ -1679,3 +1679,19 @@ def test_canonical_eval_launch_script_enforces_thinking_16k_protocol(model, batc
     assert cmd[bench_idx + 1 : bench_idx + 7] == [
         "MMLU", "MMLU-Pro", "GSM8K", "MATH-500", "HumanEval", "MBPP"
     ]
+
+
+def test_assign_optimizer_owners_balances_memory_and_keeps_group_zero_on_rank_zero():
+    from examples.qwen3_5.convert import _assign_optimizer_owners
+
+    small = torch.nn.Parameter(torch.empty(64))
+    big = [torch.nn.Parameter(torch.empty(1024, 1024)) for _ in range(16)]
+    params = [big[0], small, *big[1:]]
+    groups = [{"params": [small], "lr": 1e-4}, {"params": big, "lr": 1e-5}]
+    owners = _assign_optimizer_owners(params, groups, world_size=8)
+    assert owners[1] == 0
+    loads = [0] * 8
+    for param, owner in zip(params, owners, strict=True):
+        loads[owner] += param.numel()
+    assert max(loads) - min(loads) == small.numel()
+    assert _assign_optimizer_owners(params, groups, world_size=1) == [0] * len(params)

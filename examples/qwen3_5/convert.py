@@ -364,6 +364,27 @@ def _cmix_adapters(layers, mixers, rank, alpha, selection, seed):
     return modules, adapters
 
 
+def _assign_optimizer_owners(params, groups, world_size):
+    """Balance FP32 master and AdamW state across DDP ranks while keeping group 0 on rank 0."""
+    if world_size <= 1:
+        return [0] * len(params)
+    owners = [-1] * len(params)
+    loads = [0] * world_size
+    index_by_param = {param: idx for idx, param in enumerate(params)}
+    if groups and groups[0]["params"]:
+        first = index_by_param[groups[0]["params"][0]]
+        owners[first] = 0
+        loads[0] += params[first].numel()
+    for idx in sorted(
+        (idx for idx, owner in enumerate(owners) if owner < 0),
+        key=lambda idx: -params[idx].numel(),
+    ):
+        owner = min(range(world_size), key=loads.__getitem__)
+        owners[idx] = owner
+        loads[owner] += params[idx].numel()
+    return owners
+
+
 @torch.no_grad()
 def global_kl_polish(
     source,
@@ -598,20 +619,33 @@ def global_kl_polish(
                 master_scales[name] = 0.02 / rms
     scales = [master_scales.get(name) for name, _ in named]
     masks = [bank_0_masks.get(name) for name, _ in named]
+    owners = _assign_optimizer_owners(params, groups, world_size)
     masters = [
         nn.Parameter(
             spectra[name] if name in spectra else param.detach().to(torch.float32, copy=True)
         )
-        for name, param in named
+        if owner == rank else None
+        for (name, param), owner in zip(named, owners, strict=True)
     ]
     for master, scale in zip(masters, scales, strict=True):
-        if scale is not None:
+        if master is not None and scale is not None:
             master.mul_(scale)
-    master_by_param = dict(zip(params, masters, strict=True))
-    for group in groups:
-        group["params"] = [master_by_param[param] for param in group["params"]]
-    optimizer = torch.optim.AdamW(groups, weight_decay=0.0, fused=device.type == "cuda")
-    scheduler = distill_lr_schedule(optimizer, steps, warmup_ratio)
+    master_by_param = {
+        param: master for param, master in zip(params, masters, strict=True) if master is not None
+    }
+    owned_groups = [
+        {**group, "params": [master_by_param[p] for p in group["params"] if p in master_by_param]}
+        for group in groups
+    ]
+    owned_groups = [group for group in owned_groups if group["params"]]
+    owned_masters = [master for master in masters if master is not None]
+    optimizer = (
+        torch.optim.AdamW(owned_groups, weight_decay=0.0, fused=device.type == "cuda")
+        if owned_groups else None
+    )
+    scheduler = (
+        distill_lr_schedule(optimizer, steps, warmup_ratio) if optimizer is not None else None
+    )
 
     def recall_metrics():
         if min_gqa_recall <= 0:
@@ -712,33 +746,54 @@ def global_kl_polish(
         sum_kl = token_kl.sum(dtype=torch.float64) if token_kl is not None else None
         return (sum_kl, final_nmse, hidden_totals), gradients
 
-    def reduce_gradients(losses):
+    def reduce_gradients(losses, step_grads):
+        flags = torch.tensor(
+            [grad is not None for grad in step_grads], device=device, dtype=torch.float32,
+        )
         if world_size > 1:
-            # Reduce FP32 gradients before clipping and updating the FP32 master weights.
-            flags = torch.tensor(
-                [master.grad is not None for master in masters], device=device, dtype=torch.float32,
-            )
             if losses[0] is not None:
                 flags = torch.cat((flags, losses[0].view(1)))
             dist.all_reduce(flags)
             if losses[0] is not None:
                 losses[0].copy_(flags[-1] / world_size)
-            for used, master in zip(flags[:len(masters)].tolist(), masters, strict=True):
-                if used:
-                    if master.grad is None:
-                        master.grad = torch.zeros_like(master)
-                    dist.all_reduce(master.grad)
-                    master.grad.div_(world_size)
-        for master, scale, mask in zip(masters, scales, masks, strict=True):
-            if master.grad is not None:
+        for idx, (used, owner, master, scale, mask) in enumerate(
+            zip(flags[:len(params)].tolist(), owners, masters, scales, masks, strict=True)
+        ):
+            grad = step_grads[idx]
+            step_grads[idx] = None
+            if not used:
+                continue
+            if world_size > 1:
+                if grad is None:
+                    grad = torch.zeros_like(params[idx], dtype=torch.float32)
+                dist.reduce(grad, dst=owner)
+            if owner == rank:
+                if world_size > 1:
+                    grad.div_(world_size)
                 if grad_accum_steps > 1:
-                    master.grad.div_(grad_accum_steps)
+                    grad.div_(grad_accum_steps)
                 if scale is not None:
-                    master.grad.div_(scale)
+                    grad.div_(scale)
                 if mask is not None:
                     dim, width = mask
-                    master.grad.narrow(dim, 0, width).zero_()
-        return nn.utils.clip_grad_norm_(masters, grad_clip, error_if_nonfinite=True)
+                    grad.narrow(dim, 0, width).zero_()
+                master.grad = grad
+            del grad
+        local_sq = torch.zeros(1, device=device, dtype=torch.float64)
+        for master in owned_masters:
+            if master.grad is not None:
+                local_sq += master.grad.detach().float().square().sum(dtype=torch.float64)
+        if world_size > 1:
+            dist.all_reduce(local_sq)
+        total_norm = local_sq.sqrt().to(torch.float32)
+        if not torch.isfinite(total_norm):
+            raise RuntimeError("non-finite global KL gradient norm")
+        clip_coef = (grad_clip / (total_norm + 1e-6)).clamp(max=1.0)
+        if clip_coef.item() < 1.0:
+            for master in owned_masters:
+                if master.grad is not None:
+                    master.grad.mul_(clip_coef)
+        return total_norm
 
     def validation_losses():
         prefix_length = min(512, validation_length)
@@ -854,6 +909,7 @@ def global_kl_polish(
             target.disable_input_require_grads()
         for step in range(1, steps + 1):
             losses = [None] * len(weights)
+            step_grads = [None] * len(params)
             for ids in next(batches).split(batch_size):
                 if gradient_checkpointing:
                     target.train()
@@ -864,14 +920,14 @@ def global_kl_polish(
                 finally:
                     if gradient_checkpointing:
                         target.eval()
-                for master, grad in zip(masters, gradients, strict=True):
+                for idx, grad in enumerate(gradients):
                     if grad is not None:
-                        if master.grad is None:
-                            master.grad = grad.detach().to(
+                        if step_grads[idx] is None:
+                            step_grads[idx] = grad.detach().to(
                                 dtype=torch.float32, memory_format=torch.contiguous_format,
                             )
                         else:
-                            master.grad.add_(grad)
+                            step_grads[idx].add_(grad)
                 for index, loss in enumerate(micro_losses):
                     if loss is not None:
                         if losses[index] is None:
@@ -885,7 +941,7 @@ def global_kl_polish(
                 for loss in losses[1:]:
                     if loss is not None:
                         loss.div_(grad_accum_steps)
-            grad_norm = reduce_gradients(losses)
+            grad_norm = reduce_gradients(losses, step_grads)
             weighted_loss = 0.0
             log_metrics = []
             for loss, weight, (name, values) in zip(losses, weights, training_metrics, strict=True):
@@ -902,18 +958,24 @@ def global_kl_polish(
                     f"grad norm {grad_norm.item():.6g}, lr {scheduler.get_last_lr()[0]:.6g}",
                     flush=True,
                 )
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-            scheduler.step()
-            for param, master, scale, mask in zip(params, masters, scales, masks, strict=True):
-                value = master if scale is None else master / scale
-                if mask is None:
-                    param.copy_(value)
-                else:
-                    # Preserve frozen values exactly across the optimizer's gauge conversion.
-                    dim, width = mask
-                    size = param.size(dim) - width
-                    param.narrow(dim, width, size).copy_(value.narrow(dim, width, size))
+            if optimizer is not None:
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
+            for param, master, owner, scale, mask in zip(
+                params, masters, owners, scales, masks, strict=True
+            ):
+                if owner == rank:
+                    value = master if scale is None else master / scale
+                    if mask is None:
+                        param.copy_(value)
+                    else:
+                        # Preserve frozen values exactly across the optimizer's gauge conversion.
+                        dim, width = mask
+                        size = param.size(dim) - width
+                        param.narrow(dim, width, size).copy_(value.narrow(dim, width, size))
+                if world_size > 1:
+                    dist.broadcast(param.data, src=owner)
             if step % validation_interval and step not in (first_validation_step, steps):
                 continue
             candidate, candidate_bands, candidate_hidden, candidate_prefix_kl = validation_losses()
