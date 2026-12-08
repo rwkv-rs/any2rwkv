@@ -1128,6 +1128,7 @@ def convert_qwen35(
     resume=False,
     min_gqa_recall=None,
     keep_gdn: bool = False,
+    preserve_native_gdn_precision: bool = False,
     gqa_tmix_hidden_size: int | None = None,
     gqa_head_size: int | None = None,
     gqa_gate_low_rank_dim: int | None = None,
@@ -1164,6 +1165,7 @@ def convert_qwen35(
     config = Qwen35RWKVConfig(
         source.config,
         keep_gdn=keep_gdn,
+        preserve_native_gdn_precision=preserve_native_gdn_precision,
         gqa_tmix_hidden_size=gqa_tmix_hidden_size,
         gqa_head_size=gqa_head_size,
         gqa_gate_low_rank_dim=gqa_gate_low_rank_dim,
@@ -1808,7 +1810,7 @@ def _run_conversion(args, parser, rank):
     dtype = torch.bfloat16 if "cuda" in args.device else torch.float32
     restore_gdn = args.global_kl_restore_source_gdn_precision
     source = load_source(
-        args.source, dtype=dtype, preserve_gdn_precision=restore_gdn,
+        args.source, dtype=dtype, preserve_gdn_precision=restore_gdn or args.keep_gdn,
         device=None if args.offload_source_layers else args.device,
     )
     if not args.offload_source_layers:
@@ -1891,6 +1893,7 @@ def _run_conversion(args, parser, rank):
         min_gqa_recall=0.9 if args.mode == "full" and args.min_gqa_recall is None
         else args.min_gqa_recall,
         keep_gdn=args.keep_gdn,
+        preserve_native_gdn_precision=args.keep_gdn,
         gqa_tmix_hidden_size=args.gqa_tmix_hidden_size,
         gqa_head_size=args.gqa_head_size,
         gqa_gate_low_rank_dim=args.gqa_gate_low_rank_dim,
