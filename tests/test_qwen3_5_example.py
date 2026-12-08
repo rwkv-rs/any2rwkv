@@ -24,6 +24,7 @@ from transformers.models.rwkv.modeling_rwkv import RwkvAttention, RwkvCache
 
 from any2rwkv.tmix import GQA2RWKVSurgeon
 from any2rwkv.tmix.base import rwkv_reference
+from any2rwkv.tmix.gqa2rwkv import exact_gqa_attention
 from any2rwkv.utils import DistillConfig
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.eval import (
@@ -270,8 +271,9 @@ def test_hybrid_roundtrip_and_cache(variant, device, tmp_path):
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("far_agqa_rank", [0, 8])
 @torch.no_grad()
-def test_gqa_frontend_cache_wrap_and_padded_prefill(device):
+def test_gqa_frontend_cache_wrap_and_padded_prefill(device, far_agqa_rank):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("FlashRWKV2 requires CUDA")
     torch.manual_seed(42)
@@ -282,7 +284,7 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device):
     ids = torch.randint(3, 32, (4, 36), device=device)
     model, report = convert_qwen35(
         source, calibration_ids=ids, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
-        gqa_local_window=16, gqa_sink_tokens=4,
+        gqa_local_window=16, gqa_sink_tokens=4, gqa_far_agqa_rank=far_agqa_rank,
     )
     for layer in (1, 3):
         assert report["layers"][layer]["gqa_recall"]["recall_1024_hit_at_1"] >= 0.90
@@ -292,6 +294,27 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device):
 
     def check(actual, expected):
         torch.testing.assert_close(actual.float(), expected.float(), atol=atol, rtol=rtol)
+
+    if far_agqa_rank:
+        initial = model(ids, use_cache=True)
+        for index in (1, 3):
+            mixer = model.model.layers[index].tmix
+            mixer.far_k_up.weight.normal_(std=0.25)
+            mixer.far_v_up.weight.normal_(std=0.25)
+        mixer = model.model.layers[1].tmix
+        hidden = torch.randn(3, 35, config.hidden_size, device=device, dtype=dtype)
+        actual, _ = mixer(hidden, None)
+        torch.testing.assert_close(
+            actual[:, :16], exact_gqa_attention(source.model.layers[1].self_attn, hidden[:, :16]),
+            atol=1e-3 if device == "cuda" else 1e-5, rtol=0.01 if device == "cuda" else 0,
+        )
+        updated = model(ids, use_cache=True)
+        assert torch.equal(updated.logits[:, :16], initial.logits[:, :16])
+        assert not torch.equal(updated.logits[:, 16:], initial.logits[:, 16:])
+        for before, after in zip(
+            initial.cache.frontend_states[1], updated.cache.frontend_states[1], strict=True,
+        ):
+            assert torch.equal(before, after)
 
     full = model(ids, use_cache=False).logits
     for prefix_length in (2, 6, 19):
@@ -343,7 +366,7 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
     torch.manual_seed(73)
     config = Qwen35RWKVConfig(
         tiny_qwen("27b").config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
-        gqa_local_window=16, gqa_sink_tokens=4,
+        gqa_local_window=16, gqa_sink_tokens=4, gqa_far_agqa_rank=8,
     )
     model = Qwen35RWKVForCausalLM(config).train()
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
@@ -352,9 +375,18 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
     assert outputs.cache is None
     mixer = model.model.layers[1].tmix
     params = (mixer.q_norm.weight, mixer.k_norm.weight, mixer.far_router.weight,
-              mixer.r_proj.weight, mixer.k_proj.weight, mixer.v_proj.weight, mixer.w0)
+              mixer.r_proj.weight, mixer.k_proj.weight, mixer.v_proj.weight, mixer.w0,
+              mixer.far_k_up.weight, mixer.far_v_up.weight)
     grads = torch.autograd.grad(outputs.logits.square().mean(), params)
     assert all(grad.isfinite().all() and grad.abs().max() > 0 for grad in grads)
+    with torch.no_grad():
+        for weight, grad in zip(params[-2:], grads[-2:], strict=True):
+            weight.add_(grad.sign(), alpha=-0.01)
+    down_grads = torch.autograd.grad(
+        model(ids, use_cache=False).logits.square().mean(),
+        (mixer.far_k_down.weight, mixer.far_v_down.weight),
+    )
+    assert all(grad.isfinite().all() and grad.abs().max() > 0 for grad in down_grads)
 
     model = apply_mixed_precision(model.eval())
     model.save_pretrained(tmp_path)
@@ -364,10 +396,15 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
     assert not info["missing_keys"] and not info["unexpected_keys"]
     assert restored.config.gqa_local_window == 16 and restored.config.gqa_sink_tokens == 4
     assert restored.config.gqa_qk_norm and restored.config.gqa_rope
+    assert restored.config.gqa_far_agqa_rank == 8
     mixer = restored.model.layers[1].tmix
     assert mixer.q_norm.weight.dtype == mixer.k_norm.weight.dtype == torch.float32
     assert mixer.far_router.weight.dtype == mixer.far_router.bias.dtype == torch.float32
     assert mixer.r_proj.weight.dtype == torch.bfloat16
+    for name in ("far_k_down", "far_k_up", "far_v_down", "far_v_up"):
+        weight = mixer.get_parameter(f"{name}.weight")
+        assert weight.dtype == torch.float32
+        assert torch.equal(weight, model.model.layers[1].tmix.get_parameter(f"{name}.weight"))
     assert not any("lora_" in name for name in restored.state_dict())
     with torch.no_grad():
         torch.testing.assert_close(
@@ -897,11 +934,15 @@ def test_global_kl_frontend_trains_only_tmix_with_recall_floor(recall, accepted,
 
 def test_global_kl_frontend_native_weights_use_projection_lr_scale(monkeypatch):
     torch.manual_seed(42)
-    source = tiny_qwen("2b")
+    source = tiny_qwen("27b")
+    with torch.no_grad():
+        source.model.layers[1].self_attn.k_proj.weight.mul_(0.1)
+        source.model.layers[1].self_attn.v_proj.weight.mul_(0.1)
     ids = torch.randint(3, 31, (4, 16))
     target, _ = convert_qwen35(
         source, calibration_ids=ids[:2], keep_gdn=True,
         gqa_qk_norm=True, gqa_rope=True, gqa_local_window=8, gqa_sink_tokens=2,
+        gqa_far_agqa_rank=8,
     )
     mixer = target.model.layers[1].tmix
     before = {name: param.detach().clone() for name, param in mixer.named_parameters()}
@@ -914,11 +955,13 @@ def test_global_kl_frontend_native_weights_use_projection_lr_scale(monkeypatch):
     )
     assert result["accepted"]
     for name in (
-        "g1", "g2", "q_norm.weight", "k_norm.weight", "r_proj.weight", "o_proj.weight",
+        "g1", "g2", "q_norm.weight", "k_norm.weight",
+        "r_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight",
         "x_r", "x_k", "x_v", "x_g",
     ):
         assert torch.equal(mixer.get_parameter(name), before[name]), name
-    assert not torch.equal(mixer.far_router.weight, before["far_router.weight"])
+    for name in ("far_router.weight", "far_k_up.weight", "far_v_up.weight"):
+        assert not torch.equal(mixer.get_parameter(name), before[name]), name
 
 
 def _distributed_worker(rank, rendezvous):
