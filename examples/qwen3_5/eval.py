@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
+from time import perf_counter
 
 import torch
 import torch.distributed as dist
@@ -16,6 +17,9 @@ from any2rwkv.utils.eval import (
     CHAT_BENCHMARKS,
     DEFAULT_UNCHEATABLE_PATH,
     STANDARD_BENCHMARKS,
+    THINKING_BENCHMARKS,
+    THINKING_CONTEXT_LENGTH,
+    THINKING_MAX_GEN_TOKS,
     compare_eval_reports,
     run_lm_eval,
     run_uncheatable_eval,
@@ -80,7 +84,7 @@ def _measure_model(
     num_fewshot=None,
     limit=None,
     batch_size=1,
-    context_length=2048,
+    context_length=None,
     stride=None,
     benchmarks=(),
     samples_per_suite=500,
@@ -88,9 +92,14 @@ def _measure_model(
     confirm_run_code=False,
     apply_chat_template=False,
     fewshot_as_multiturn=False,
-    enable_thinking=False,
+    enable_thinking=True,
     max_gen_toks=None,
 ):
+    thinking = apply_chat_template and enable_thinking
+    if context_length is None:
+        context_length = THINKING_CONTEXT_LENGTH if thinking else 2048
+    if thinking and max_gen_toks is None:
+        max_gen_toks = THINKING_MAX_GEN_TOKS
     report = {}
     if tasks or benchmarks:
         prefill = (
@@ -105,6 +114,7 @@ def _measure_model(
             )
         if confirm_run_code:
             benchmark_options["confirm_run_unsafe_code"] = True
+        start = perf_counter()
         results = run_lm_eval(
             model,
             tokenizer,
@@ -133,16 +143,21 @@ def _measure_model(
                 "sample_seed": sample_seed,
                 "samples_per_suite": samples_per_suite,
                 "context_length": context_length,
+                "batch_size": batch_size,
+                "wall_seconds": perf_counter() - start,
                 "num_fewshot_override": num_fewshot,
                 "workers": results.get("workers", []),
             }
             if apply_chat_template:
+                definitions = THINKING_BENCHMARKS if thinking else CHAT_BENCHMARKS
                 report["evaluation"].update(
                     apply_chat_template=True,
                     fewshot_as_multiturn=fewshot_as_multiturn,
                     enable_thinking=enable_thinking,
-                    tasks={suite: CHAT_BENCHMARKS[suite][0] for suite in benchmarks},
+                    tasks={suite: definitions[suite][0] for suite in benchmarks},
                 )
+            if "generation_batches" in results:
+                report["evaluation"]["generation_batches"] = results["generation_batches"]
             if max_gen_toks is not None:
                 report["evaluation"]["max_gen_toks"] = max_gen_toks
     if dataset_paths is not None:
@@ -169,7 +184,7 @@ def evaluate_qwen35(
     num_fewshot=None,
     limit=None,
     batch_size=1,
-    context_length=2048,
+    context_length=None,
     stride=None,
     benchmarks=(),
     samples_per_suite=500,
@@ -177,7 +192,7 @@ def evaluate_qwen35(
     confirm_run_code=False,
     apply_chat_template=False,
     fewshot_as_multiturn=False,
-    enable_thinking=False,
+    enable_thinking=True,
     max_gen_toks=None,
 ):
     options = dict(
@@ -222,22 +237,31 @@ def main():
     parser.add_argument("--num-fewshot", type=int)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--context-length", type=int, default=2048)
+    parser.add_argument(
+        "--context-length", type=int, help="Context length (8192 in Thinking Mode, otherwise 2048)",
+    )
     parser.add_argument(
         "--apply-chat-template", action="store_true",
         help="Format prompts as chat and select the instruct task variants",
     )
     parser.add_argument("--fewshot-as-multiturn", action="store_true")
     parser.add_argument(
-        "--enable-thinking", action=argparse.BooleanOptionalAction, default=False,
-        help="Enable reasoning in the Qwen chat template",
+        "--enable-thinking", action=argparse.BooleanOptionalAction, default=True,
+        help="Enable reasoning with --apply-chat-template (default)",
     )
     parser.add_argument(
-        "--max-gen-toks", type=int, help="Override the tasks' generation token budget",
+        "--max-gen-toks", type=int,
+        help="Override the tasks' generation token budget (4096 in Thinking Mode by default)",
     )
     parser.add_argument("--stride", type=int)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
+
+    thinking = args.apply_chat_template and args.enable_thinking
+    if args.context_length is None:
+        args.context_length = THINKING_CONTEXT_LENGTH if thinking else 2048
+    if thinking and args.max_gen_toks is None:
+        args.max_gen_toks = THINKING_MAX_GEN_TOKS
 
     paths = [DEFAULT_UNCHEATABLE_PATH] if args.uncheatable == [] else args.uncheatable
     benchmarks = tuple(STANDARD_BENCHMARKS) if args.benchmarks == [] else args.benchmarks

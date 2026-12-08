@@ -1500,8 +1500,8 @@ def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):
     assert comparison["metrics"]["lm_eval/hellaswag/acc,none"]["delta"] == -0.25
 
 
-@pytest.mark.parametrize("chat", [False, True])
-def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch, chat):
+@pytest.mark.parametrize(("chat", "thinking"), [(False, False), (True, False), (True, True)])
+def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch, chat, thinking):
     import sys
     from types import ModuleType
 
@@ -1512,22 +1512,35 @@ def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch, chat):
         if chat else ("leaderboard_mmlu_pro", "acc", "none")
     )
     name = "mmlu_pro_math" if chat else task_name
-    task = SimpleNamespace(eval_docs=range(7))
+    task = SimpleNamespace(eval_docs=range(7), OUTPUT_TYPE="generate_until")
     lm_eval = ModuleType("lm_eval")
     huggingface = ModuleType("lm_eval.models.huggingface")
+    model_utils = ModuleType("lm_eval.models.utils")
+    model_utils.normalize_gen_kwargs = lambda settings, _: settings
     tasks = ModuleType("lm_eval.tasks")
 
     class TaskManager:
         def load(self, names):
-            assert names == [task_name]
+            assert names in ([task_name], [task])
             return {"tasks": {name: task}}
 
     class HFLM:
         def __init__(self, *, pretrained, max_length, **kwargs):
             assert max_length == (8192 if chat else 2048)
-            template_args = {"enable_thinking": False} if chat else None
+            template_args = {"enable_thinking": thinking} if chat else None
             assert kwargs.get("chat_template_args") == template_args
             self.score = pretrained
+            self.eot_token_id = 1
+            self.model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=0))
+
+        def _model_generate(self, context, *, max_length, stop, eos_token_id):
+            assert max_length == 3 and stop == [] and eos_token_id == [0, 1]
+            return torch.tensor([[123, 199, 1], [123, 234, 985]])
+
+        def generate_until(self, requests):
+            assert [request.args[1] for request in requests] == [{"until": []}] * 2
+            self._model_generate(torch.tensor([[123], [123]]), max_length=3, stop=["</s>"])
+            return ["Reasoning with Q:</think>\nThe answer is A.", "Unclosed reasoning."]
 
     def simple_evaluate(*, model, tasks, samples, num_fewshot, **kwargs):
         assert tasks == [task]
@@ -1541,6 +1554,13 @@ def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch, chat):
             assert kwargs["gen_kwargs"] == {"max_gen_toks": 4096}
         else:
             assert "gen_kwargs" not in kwargs
+        if thinking:
+            kwargs["task_manager"].load(tasks)
+            requests = [
+                SimpleNamespace(args=("prompt", {"until": ["Q:"]}), task_name=name)
+                for _ in range(2)
+            ]
+            assert model.generate_until(requests) == ["The answer is A.", ""]
         return {
             "results": {},
             "samples": {name: [
@@ -1554,10 +1574,13 @@ def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch, chat):
     tasks.TaskManager = TaskManager
     monkeypatch.setitem(sys.modules, "lm_eval", lm_eval)
     monkeypatch.setitem(sys.modules, "lm_eval.models.huggingface", huggingface)
+    monkeypatch.setitem(sys.modules, "lm_eval.models.utils", model_utils)
     monkeypatch.setitem(sys.modules, "lm_eval.tasks", tasks)
     options = dict(
-        apply_chat_template=True, fewshot_as_multiturn=True, max_gen_toks=4096, context_length=8192,
-    ) if chat else {}
+        apply_chat_template=chat, fewshot_as_multiturn=chat, enable_thinking=thinking,
+    )
+    if chat and not thinking:
+        options.update(max_gen_toks=4096, context_length=8192)
     result = evaluate_qwen35(0.75, 0.5, benchmarks=("MMLU-Pro",), samples_per_suite=0, **options)
     score = result["benchmarks"]["MMLU-Pro"]
     assert score["count"] == len(task.eval_docs)

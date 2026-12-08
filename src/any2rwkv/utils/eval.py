@@ -3,6 +3,7 @@
 import json
 import math
 import random
+import re
 from collections import defaultdict
 from collections.abc import Mapping
 from functools import partial
@@ -18,6 +19,8 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 DEFAULT_UNCHEATABLE_PATH = Path.home() / "Projects/MachineLearning/uncheatable-eval"
+THINKING_CONTEXT_LENGTH = 8192
+THINKING_MAX_GEN_TOKS = 4096
 STANDARD_BENCHMARKS = {
     "MMLU": ("mmlu", "acc", "none"),
     "MMLU-Pro": ("leaderboard_mmlu_pro", "acc", "none"),
@@ -32,6 +35,69 @@ CHAT_BENCHMARKS = STANDARD_BENCHMARKS | {
     "HumanEval": ("humaneval_instruct", "pass@1", "create_test"),
     "MBPP": ("mbpp_instruct", "pass_at_1", "extract_code"),
 }
+THINKING_BENCHMARKS = CHAT_BENCHMARKS | {
+    "GSM8K": ("gsm8k_cot_zeroshot", "exact_match", "flexible-extract"),
+}
+
+
+def _thinking_code_predictions(responses, docs):
+    predictions = []
+    for candidates in responses:
+        code = []
+        for response in candidates:
+            block = re.search(
+                r"```(?:python)?[ \t]*\r?\n(.*?)(?:```|\Z)", response, re.DOTALL | re.I,
+            )
+            code.append(block[1] if block else response)
+        predictions.append(code)
+    return predictions
+
+
+def _build_likelihood_requests(build, wrapper, **options):
+    template_args = wrapper.chat_template_args
+    wrapper.chat_template_args = dict(template_args, enable_thinking=False)
+    try:
+        return build(**options)
+    finally:
+        wrapper.chat_template_args = template_args
+
+
+def _thinking_task_manager(manager, wrapper):
+    class ThinkingTaskManager(manager):
+        def load(self, task_list):
+            loaded = super().load(task_list)
+            for name, task in loaded["tasks"].items():
+                if task.OUTPUT_TYPE != "generate_until":
+                    task.build_all_requests = partial(
+                        _build_likelihood_requests, task.build_all_requests, wrapper,
+                    )
+                    continue
+                if name in {"humaneval_instruct", "mbpp_instruct"}:
+                    from lm_eval.filters import build_filter_ensemble
+
+                    task.set_config("gen_prefix", None)
+                    task.set_config(
+                        "doc_to_text",
+                        task.get_config("doc_to_text")
+                        + "\nReturn the complete Python solution in a fenced Python code block.",
+                    )
+                    task._filters = [build_filter_ensemble(
+                        "create_test" if name == "humaneval_instruct" else "extract_code",
+                        [("custom", {"filter_fn": _thinking_code_predictions})],
+                    )]
+                elif name == "minerva_math500":
+                    task.set_config(
+                        "doc_to_text",
+                        "{{ problem }}\nPut your final answer in \\boxed{...}.",
+                    )
+                elif name == "gsm8k_cot_zeroshot":
+                    task.set_config(
+                        "doc_to_text",
+                        '{{ question }}\nEnd your response with "The answer is <number>."',
+                    )
+            return loaded
+
+    return ThinkingTaskManager()
 
 
 def _suite_samples(tasks, size, seed):
@@ -69,7 +135,7 @@ def _benchmark_scores(results, plans, benchmarks=STANDARD_BENCHMARKS):
     return scores
 
 
-def _evaluate_distributed(wrapper, evaluate):
+def _evaluate_distributed(wrapper, evaluate, finish_generation=None, generation_batches=None):
     """Keep task aggregation on rank zero and shard inference across all replicas."""
     rank, size = dist.get_rank(), dist.get_world_size()
     names = ("loglikelihood", "loglikelihood_rolling", "generate_until")
@@ -86,8 +152,12 @@ def _evaluate_distributed(wrapper, evaluate):
         print(f"Rank {rank} started {method} ({len(requests)} requests)", flush=True)
         local = methods[method](requests) if requests else []
         print(f"Rank {rank} finished {method}", flush=True)
+        trace = method == "generate_until" and generation_batches is not None
+        payload = (local, list(generation_batches)) if trace else local
+        if trace:
+            generation_batches.clear()
         results = [None] * size if rank == 0 else None
-        dist.gather_object(local, results, dst=0)
+        dist.gather_object(payload, results, dst=0)
         return True, results
 
     def dispatch(method, requests):
@@ -104,15 +174,21 @@ def _evaluate_distributed(wrapper, evaluate):
             positions[worker].append(index)
         start = perf_counter()
         _, results = exchange([(method, part) for part in parts])
-        work.append({
+        stats = {
             "method": method,
             "requests_per_rank": [len(part) for part in parts],
             "seconds": perf_counter() - start,
-        })
+        }
+        work.append(stats)
+        if method == "generate_until" and generation_batches is not None:
+            results, batches = zip(*results, strict=True)
+            stats["generation_batches"] = batches
         responses = [None] * len(requests)
         for indices, values in zip(positions, results, strict=True):
             for index, value in zip(indices, values, strict=True):
                 responses[index] = value
+        if method == "generate_until" and finish_generation is not None:
+            return finish_generation(requests, responses)
         return responses
 
     if rank != 0:
@@ -204,7 +280,7 @@ def run_lm_eval(
     max_gen_toks=None,
     apply_chat_template=False,
     fewshot_as_multiturn=False,
-    enable_thinking=False,
+    enable_thinking=True,
     gen_kwargs=None,
     prefill=None,
     likelihood_forward=None,
@@ -214,6 +290,12 @@ def run_lm_eval(
     **kwargs,
 ):
     """Evaluate a checkpoint or live transformers model with EleutherAI HFLM."""
+    thinking = apply_chat_template and enable_thinking
+    if thinking:
+        if max_length is None:
+            max_length = THINKING_CONTEXT_LENGTH
+        if max_gen_toks is None:
+            max_gen_toks = THINKING_MAX_GEN_TOKS
     if samples_per_suite is not None and samples_per_suite < 0:
         raise ValueError("Benchmark sample size must be nonnegative")
     if max_gen_toks is not None:
@@ -281,6 +363,49 @@ def run_lm_eval(
 
         wrapper._model_generate = generate_with_prefill
 
+    generation_batches = [] if thinking else None
+    if thinking:
+        from lm_eval.models.utils import normalize_gen_kwargs
+
+        generate_until = wrapper.generate_until
+        generate_tokens = wrapper._model_generate
+        eos = wrapper.model.generation_config.eos_token_id
+        eos = eos if isinstance(eos, list) else [eos]
+        eos_ids = sorted({token for token in [wrapper.eot_token_id, *eos] if token is not None})
+
+        def generate_thinking_requests(requests, **options):
+            requests = [
+                SimpleNamespace(args=(
+                    prompt, normalize_gen_kwargs(dict(settings, until=[]), wrapper.max_gen_toks),
+                ))
+                for prompt, settings in (request.args for request in requests)
+            ]
+            return generate_until(requests, **options)
+
+        def generate_thinking_tokens(context, *, stop, max_length, **options):
+            start = perf_counter()
+            batch, width = context.shape
+            tokens = generate_tokens(
+                context, max_length=max_length, stop=[], **dict(options, eos_token_id=eos_ids),
+            )
+            completion = tokens[:, width:]
+            steps = completion.shape[1]
+            ended = torch.isin(completion, completion.new_tensor(eos_ids))
+            finished = ended.any(dim=1)
+            lengths = torch.where(finished, ended.int().argmax(dim=1) + 1, steps)
+            generation_batches.append({
+                "batch_size": batch,
+                "prompt_width": width,
+                "steps": steps,
+                "tokens": lengths.sum().item(),
+                "hit_cap": (~finished).sum().item() if tokens.shape[1] == max_length else 0,
+                "seconds": perf_counter() - start,
+            })
+            return tokens
+
+        wrapper.generate_until = generate_thinking_requests
+        wrapper._model_generate = generate_thinking_tokens
+
     if likelihood_forward is not None and dist.is_initialized():
         generate_batch = wrapper._model_generate
         rank = dist.get_rank()
@@ -299,8 +424,26 @@ def run_lm_eval(
 
         wrapper._model_generate = trace_generation
 
+    thinking_counts = defaultdict(lambda: {"count": 0, "closed": 0, "nonempty_final": 0})
+
+    def finish_generation(requests, responses):
+        finals = []
+        for request, response in zip(requests, responses, strict=True):
+            _, delimiter, answer = response.partition("</think>")
+            final = answer.lstrip()
+            counts = thinking_counts[request.task_name]
+            counts["count"] += 1
+            counts["closed"] += bool(delimiter)
+            counts["nonempty_final"] += bool(final)
+            finals.append(final)
+        return finals
+
     def evaluate():
         if not benchmarks:
+            if thinking:
+                from lm_eval.tasks import TaskManager
+
+                kwargs["task_manager"] = _thinking_task_manager(TaskManager, wrapper)
             return simple_evaluate(
                 model=wrapper, tasks=list(tasks), num_fewshot=num_fewshot, limit=limit, **kwargs
             )
@@ -309,12 +452,15 @@ def run_lm_eval(
         if tasks or limit is not None:
             raise ValueError("Benchmark suites require no explicit tasks or task limit")
         manager = TaskManager()
-        definitions = CHAT_BENCHMARKS if apply_chat_template else STANDARD_BENCHMARKS
+        definitions = (
+            THINKING_BENCHMARKS if thinking
+            else CHAT_BENCHMARKS if apply_chat_template else STANDARD_BENCHMARKS
+        )
         plans, selected_tasks = {}, {}
         for suite in benchmarks:
             name = definitions[suite][0]
             suite_tasks = manager.load([name])["tasks"]
-            if name == "humaneval_instruct":
+            if name == "humaneval_instruct" and not thinking:
                 # Its assistant prefix and code filter handle Markdown, but the
                 # inherited completion stops can cut off valid Python code.
                 suite_tasks[name].set_config("generation_kwargs", {"until": []}, update=True)
@@ -324,7 +470,7 @@ def run_lm_eval(
         result = simple_evaluate(
             model=wrapper,
             tasks=list(selected_tasks.values()),
-            task_manager=manager,
+            task_manager=_thinking_task_manager(TaskManager, wrapper) if thinking else manager,
             num_fewshot=num_fewshot,
             samples={name: indices for plan in plans.values() for name, indices in plan.items()},
             log_samples=True,
@@ -332,11 +478,30 @@ def run_lm_eval(
             **kwargs,
         )
         result["benchmarks"] = _benchmark_scores(result, plans, definitions)
+        if thinking:
+            for suite, plan in plans.items():
+                counts = [thinking_counts[name] for name in plan if name in thinking_counts]
+                if counts:
+                    result["benchmarks"][suite]["thinking"] = {
+                        key: sum(count[key] for count in counts) for key in counts[0]
+                    }
         return result
 
     if dist.is_initialized() and dist.get_world_size() > 1:
-        return _evaluate_distributed(wrapper, evaluate)
-    return evaluate()
+        return _evaluate_distributed(
+            wrapper, evaluate, finish_generation if thinking else None, generation_batches,
+        )
+    if thinking:
+        generate_requests = wrapper.generate_until
+
+        def generate_final_answers(requests, **options):
+            return finish_generation(requests, generate_requests(requests, **options))
+
+        wrapper.generate_until = generate_final_answers
+    result = evaluate()
+    if thinking:
+        result["generation_batches"] = generation_batches
+    return result
 
 
 def _rows(paths):
@@ -483,8 +648,13 @@ def compare_eval_reports(source_report, converted_report, output_dir=None):
         )
     result = {"metrics": metrics, "markdown": "\n".join(lines) + "\n"}
     if "benchmarks" in source_report:
-        before_options = {k: v for k, v in source_report["evaluation"].items() if k != "workers"}
-        after_options = {k: v for k, v in converted_report["evaluation"].items() if k != "workers"}
+        telemetry = {"workers", "wall_seconds", "generation_batches"}
+        before_options = {
+            k: v for k, v in source_report["evaluation"].items() if k not in telemetry
+        }
+        after_options = {
+            k: v for k, v in converted_report["evaluation"].items() if k not in telemetry
+        }
         if before_options != after_options:
             raise ValueError("Source and converted evaluations used different benchmark settings")
         rows = compare_benchmarks(source_report["benchmarks"], converted_report["benchmarks"])
