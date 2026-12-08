@@ -17,7 +17,6 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from transformers.generation.logits_process import LogitsProcessor, LogitsProcessorList
 
 DEFAULT_UNCHEATABLE_PATH = Path.home() / "Projects/MachineLearning/uncheatable-eval"
 THINKING_CONTEXT_LENGTH = 8192
@@ -39,19 +38,6 @@ CHAT_BENCHMARKS = STANDARD_BENCHMARKS | {
 THINKING_BENCHMARKS = CHAT_BENCHMARKS | {
     "GSM8K": ("gsm8k_cot_zeroshot", "exact_match", "flexible-extract"),
 }
-
-
-class _PresencePenalty(LogitsProcessor):
-    def __init__(self, penalty):
-        self.penalty = penalty
-        self.prompt_length = None
-
-    def __call__(self, input_ids, scores):
-        if self.prompt_length is None:
-            self.prompt_length = input_ids.shape[1]
-            return scores
-        generated = input_ids[:, self.prompt_length:]
-        return scores.scatter(1, generated, scores.gather(1, generated) - self.penalty)
 
 
 def _thinking_code_predictions(responses, docs):
@@ -84,19 +70,13 @@ def _build_mmlu_requests(build, **options):
     return build(**options)
 
 
-def _with_answer_format(doc, template, suffix):
-    return template(doc) + suffix
-
-
-def _thinking_task_manager(manager, wrapper, qwen_sampling=False):
+def _thinking_task_manager(manager, wrapper):
     class ThinkingTaskManager(manager):
         def load(self, task_list):
             loaded = super().load(task_list)
             for name, task in loaded["tasks"].items():
                 if task.OUTPUT_TYPE != "generate_until":
                     if name.startswith("mmlu_"):
-                        if task.get_config("num_fewshot") is None:
-                            task.set_config("num_fewshot", 5)
                         task.build_all_requests = partial(
                             _build_mmlu_requests, task.build_all_requests,
                         )
@@ -105,17 +85,7 @@ def _thinking_task_manager(manager, wrapper, qwen_sampling=False):
                             _build_likelihood_requests, task.build_all_requests, wrapper,
                         )
                     continue
-                code_task = name in {"humaneval_instruct", "mbpp_instruct"}
-                if qwen_sampling:
-                    task.set_config("generation_kwargs", {
-                        "do_sample": True,
-                        "temperature": 0.6 if code_task else 1.0,
-                        "top_p": 0.95,
-                        "top_k": 20,
-                        "presence_penalty": 0.0 if code_task else 1.5,
-                        "repetition_penalty": 1.0,
-                    }, update=True)
-                if code_task:
+                if name in {"humaneval_instruct", "mbpp_instruct"}:
                     from lm_eval.filters import build_filter_ensemble
 
                     task.set_config("gen_prefix", None)
@@ -138,11 +108,6 @@ def _thinking_task_manager(manager, wrapper, qwen_sampling=False):
                         "doc_to_text",
                         '{{ question }}\nEnd your response with "The answer is <number>."',
                     )
-                elif name.startswith("mmlu_pro_"):
-                    task.set_config("doc_to_text", partial(
-                        _with_answer_format, template=task.get_config("doc_to_text"),
-                        suffix='\nEnd with "The answer is X." using the option letter.',
-                    ))
             return loaded
 
     return ThinkingTaskManager()
@@ -329,7 +294,6 @@ def run_lm_eval(
     apply_chat_template=False,
     fewshot_as_multiturn=False,
     enable_thinking=True,
-    qwen_sampling=False,
     gen_kwargs=None,
     prefill=None,
     likelihood_forward=None,
@@ -423,8 +387,6 @@ def run_lm_eval(
         eos_ids = sorted({token for token in [wrapper.eot_token_id, *eos] if token is not None})
 
         def generate_thinking_requests(requests, **options):
-            if qwen_sampling and (seed := kwargs.get("torch_random_seed", 1234)) is not None:
-                torch.manual_seed(seed + (dist.get_rank() if dist.is_initialized() else 0))
             requests = [
                 SimpleNamespace(args=(
                     prompt, normalize_gen_kwargs(dict(settings, until=[]), wrapper.max_gen_toks),
@@ -436,10 +398,6 @@ def run_lm_eval(
         def generate_thinking_tokens(context, *, stop, max_length, **options):
             start = perf_counter()
             batch, width = context.shape
-            if penalty := options.pop("presence_penalty", 0):
-                options["logits_processor"] = LogitsProcessorList([
-                    *options.get("logits_processor", ()), _PresencePenalty(penalty),
-                ])
             tokens = generate_tokens(
                 context, max_length=max_length, stop=[], **dict(options, eos_token_id=eos_ids),
             )
@@ -498,9 +456,7 @@ def run_lm_eval(
             if thinking:
                 from lm_eval.tasks import TaskManager
 
-                kwargs["task_manager"] = _thinking_task_manager(
-                    TaskManager, wrapper, qwen_sampling,
-                )
+                kwargs["task_manager"] = _thinking_task_manager(TaskManager, wrapper)
             return simple_evaluate(
                 model=wrapper, tasks=list(tasks), num_fewshot=num_fewshot, limit=limit, **kwargs
             )
@@ -527,9 +483,7 @@ def run_lm_eval(
         result = simple_evaluate(
             model=wrapper,
             tasks=list(selected_tasks.values()),
-            task_manager=(
-                _thinking_task_manager(TaskManager, wrapper, qwen_sampling) if thinking else manager
-            ),
+            task_manager=_thinking_task_manager(TaskManager, wrapper) if thinking else manager,
             num_fewshot=num_fewshot,
             samples={name: indices for plan in plans.values() for name, indices in plan.items()},
             log_samples=True,
