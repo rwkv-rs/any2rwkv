@@ -661,7 +661,7 @@ def compare_eval_reports(source_report, converted_report, output_dir=None):
         )
     result = {"metrics": metrics, "markdown": "\n".join(lines) + "\n"}
     if "benchmarks" in source_report:
-        telemetry = {"workers", "wall_seconds", "generation_batches"}
+        telemetry = {"workers", "wall_seconds", "generation_batches", "batch_size"}
         before_options = {
             k: v for k, v in source_report["evaluation"].items() if k not in telemetry
         }
