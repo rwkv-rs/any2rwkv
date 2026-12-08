@@ -22,10 +22,11 @@ Usage:
 
 Options:
   --nproc <N>                 GPUs for distributed eval (default: 8)
-  --batch-size <B>            Per-GPU batch size (default: 32 for 2b, 16 for 35b-a3b/27b)
+  --batch-size <B>            Per-GPU batch size (default: 64 for 2b, 32 for 35b-a3b, 24 for 27b)
   --samples <N>               Questions per suite; 0 evaluates every question (default: 0)
   --context-length <L>        Context window (default: 20480)
   --max-gen-toks <G>          Max generation tokens in Thinking Mode (default: 16384)
+  --no-qwen-sampling          Disable Qwen3.5 official Thinking Mode sampling (use greedy)
   --repetition-penalty <R>    Optional generation repetition penalty
   --source-only               Evaluate only the source model and save source_eval.json
   --source-report <path>      Reuse an existing source_eval.json
@@ -44,6 +45,7 @@ BATCH_SIZE=""
 SAMPLES=0
 CONTEXT_LENGTH=20480
 MAX_GEN_TOKS=16384
+QWEN_SAMPLING=1
 REPETITION_PENALTY=""
 SOURCE_ONLY=0
 SOURCE_REPORT=""
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --samples) SAMPLES="$2"; shift 2 ;;
     --context-length) CONTEXT_LENGTH="$2"; shift 2 ;;
     --max-gen-toks) MAX_GEN_TOKS="$2"; shift 2 ;;
+    --no-qwen-sampling) QWEN_SAMPLING=0; shift ;;
     --repetition-penalty) REPETITION_PENALTY="$2"; shift 2 ;;
     --source-only) SOURCE_ONLY=1; shift ;;
     --source-report) SOURCE_REPORT="$2"; shift 2 ;;
@@ -78,9 +81,9 @@ if [[ -z "$MODEL" || -z "$SOURCE" || -z "$CONVERTED" || -z "$OUTPUT" ]]; then
 fi
 
 case "$MODEL" in
-  2b) DEFAULT_BATCH_SIZE=32 ;;
-  35b-a3b) DEFAULT_BATCH_SIZE=16 ;;
-  27b) DEFAULT_BATCH_SIZE=16 ;;
+  2b) DEFAULT_BATCH_SIZE=64 ;;
+  35b-a3b) DEFAULT_BATCH_SIZE=32 ;;
+  27b) DEFAULT_BATCH_SIZE=24 ;;
   *)
     echo "Error: --model must be one of: 2b, 35b-a3b, 27b (got '$MODEL')" >&2
     exit 2
@@ -124,6 +127,9 @@ cmd+=(
   --confirm-run-code
 )
 
+if (( QWEN_SAMPLING )); then
+  cmd+=(--qwen-sampling)
+fi
 if [[ -n "$REPETITION_PENALTY" ]]; then
   cmd+=(--repetition-penalty "$REPETITION_PENALTY")
 fi

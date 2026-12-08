@@ -1650,7 +1650,7 @@ def test_canonical_conversion_launch_script_enforces_invariants(
         assert nproc * bs * accum == 16
 
 
-@pytest.mark.parametrize(("model", "batch_size"), [("2b", "32"), ("35b-a3b", "16"), ("27b", "16")])
+@pytest.mark.parametrize(("model", "batch_size"), [("2b", "64"), ("35b-a3b", "32"), ("27b", "24")])
 def test_canonical_eval_launch_script_enforces_thinking_16k_protocol(model, batch_size):
     import shlex
     import subprocess
@@ -1674,6 +1674,7 @@ def test_canonical_eval_launch_script_enforces_thinking_16k_protocol(model, batc
     assert cmd[cmd.index("--context-length") + 1] == "20480"
     assert cmd[cmd.index("--max-gen-toks") + 1] == "16384"
     assert "--apply-chat-template" in cmd and "--enable-thinking" in cmd
+    assert "--qwen-sampling" in cmd
     assert "--confirm-run-code" in cmd
     bench_idx = cmd.index("--benchmarks")
     assert cmd[bench_idx + 1 : bench_idx + 7] == [
@@ -1695,3 +1696,65 @@ def test_assign_optimizer_owners_balances_memory_and_keeps_group_zero_on_rank_ze
         loads[owner] += param.numel()
     assert max(loads) - min(loads) == small.numel()
     assert _assign_optimizer_owners(params, groups, world_size=1) == [0] * len(params)
+
+
+def test_fast_thinking_generate_matches_hf_generate_with_compaction():
+    from any2rwkv.utils.eval import fast_thinking_generate
+
+    torch.manual_seed(7)
+    source = tiny_qwen("2b").eval()
+    converted, _ = convert_qwen35(
+        source, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True, gqa_local_window=4,
+    )
+    converted.eval()
+    vocab = source.config.vocab_size
+    context = torch.tensor(
+        [[0, 0, 3, 5, 7, 9], [2, 4, 6, 8, 10, 12], [0, 11, 13, 15, 17, 19]], dtype=torch.long,
+    )
+    mask = torch.tensor([[0, 0, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 1]])
+    for model in (source, converted):
+        eos_probe = model.generate(
+            context,
+            attention_mask=mask,
+            max_length=12,
+            do_sample=False,
+            eos_token_id=vocab - 1,
+            pad_token_id=0,
+        )
+        # Force the second row to finish early at its 2nd generated token to exercise compaction.
+        early_eos = int(eos_probe[1, 7].item())
+        ref = model.generate(
+            context,
+            attention_mask=mask,
+            max_length=12,
+            do_sample=False,
+            eos_token_id=[early_eos, vocab - 1],
+            pad_token_id=0,
+        )
+        fast = fast_thinking_generate(
+            model,
+            context,
+            attention_mask=mask,
+            max_length=12,
+            eos_token_id=[early_eos, vocab - 1],
+            pad_token_id=0,
+            compact_interval=2,
+        )
+        assert torch.equal(fast[:, :ref.shape[1]], ref)
+        gen = torch.Generator().manual_seed(123)
+        sampled = fast_thinking_generate(
+            model,
+            context,
+            attention_mask=mask,
+            max_length=14,
+            eos_token_id=[early_eos, vocab - 1],
+            pad_token_id=0,
+            do_sample=True,
+            temperature=1.0,
+            top_k=8,
+            top_p=0.95,
+            presence_penalty=1.5,
+            generator=gen,
+            compact_interval=2,
+        )
+        assert sampled.shape[0] == 3 and 6 < sampled.shape[1] <= 14

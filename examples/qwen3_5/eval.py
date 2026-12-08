@@ -93,6 +93,7 @@ def _measure_model(
     apply_chat_template=False,
     fewshot_as_multiturn=False,
     enable_thinking=True,
+    qwen_sampling=False,
     max_gen_toks=None,
     gen_kwargs=None,
 ):
@@ -131,6 +132,8 @@ def _measure_model(
             apply_chat_template=apply_chat_template,
             fewshot_as_multiturn=fewshot_as_multiturn,
             enable_thinking=enable_thinking,
+            qwen_sampling=qwen_sampling,
+            fast_generate=isinstance(model, torch.nn.Module),
             gen_kwargs=gen_kwargs,
             prefill=prefill,
             likelihood_forward=partial(_likelihood_forward, model) if benchmarks else None,
@@ -162,6 +165,8 @@ def _measure_model(
                 report["evaluation"]["generation_batches"] = results["generation_batches"]
             if max_gen_toks is not None:
                 report["evaluation"]["max_gen_toks"] = max_gen_toks
+            if qwen_sampling:
+                report["evaluation"]["qwen_sampling"] = True
             if gen_kwargs:
                 report["evaluation"]["gen_kwargs"] = gen_kwargs
     if dataset_paths is not None:
@@ -197,6 +202,7 @@ def evaluate_qwen35(
     apply_chat_template=False,
     fewshot_as_multiturn=False,
     enable_thinking=True,
+    qwen_sampling=False,
     max_gen_toks=None,
     gen_kwargs=None,
 ):
@@ -215,6 +221,7 @@ def evaluate_qwen35(
         apply_chat_template=apply_chat_template,
         fewshot_as_multiturn=fewshot_as_multiturn,
         enable_thinking=enable_thinking,
+        qwen_sampling=qwen_sampling,
         max_gen_toks=max_gen_toks,
         gen_kwargs=gen_kwargs,
     )
@@ -262,6 +269,10 @@ def main():
     parser.add_argument(
         "--repetition-penalty", type=float, help="Set the generation repetition penalty",
     )
+    parser.add_argument(
+        "--qwen-sampling", action="store_true",
+        help="Use Qwen3.5 official Thinking Mode sampling",
+    )
     parser.add_argument("--stride", type=int)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
@@ -284,6 +295,8 @@ def main():
         parser.error("--max-gen-toks must be positive and less than --context-length")
     if args.repetition_penalty is not None and not args.repetition_penalty > 0:
         parser.error("--repetition-penalty must be positive")
+    if args.qwen_sampling and not thinking:
+        parser.error("--qwen-sampling requires Thinking Mode with --apply-chat-template")
     if benchmarks and {"HumanEval", "MBPP"}.intersection(benchmarks) and not args.confirm_run_code:
         parser.error("HumanEval and MBPP require --confirm-run-code and HF_ALLOW_CODE_EVAL=1")
     if args.source_only and args.source_report:
@@ -311,6 +324,7 @@ def main():
         apply_chat_template=args.apply_chat_template,
         fewshot_as_multiturn=args.fewshot_as_multiturn,
         enable_thinking=args.enable_thinking,
+        qwen_sampling=args.qwen_sampling,
         max_gen_toks=args.max_gen_toks,
         gen_kwargs=(
             {"repetition_penalty": args.repetition_penalty}
