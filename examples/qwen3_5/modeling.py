@@ -226,6 +226,9 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             "local_window": self.gqa_local_window,
             "sink_tokens": self.gqa_sink_tokens,
             "norm_eps": self.source_config.get("rms_norm_eps", 1e-6),
+            "num_kv_heads": self.source_config.get(
+                "num_key_value_heads", self.source_config["num_attention_heads"],
+            ),
         }
 
     def get_source_config(self):

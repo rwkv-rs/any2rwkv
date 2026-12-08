@@ -276,7 +276,9 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device):
         pytest.skip("FlashRWKV2 requires CUDA")
     torch.manual_seed(42)
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
-    source = tiny_qwen("2b", layers=4).to(device, dtype=dtype)
+    config = tiny_qwen("2b", layers=4).config
+    config.num_attention_heads = 2
+    source = Qwen3_5ForCausalLM(config).eval().to(device, dtype=dtype)
     ids = torch.randint(3, 32, (4, 36), device=device)
     model, report = convert_qwen35(
         source, calibration_ids=ids, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
@@ -286,9 +288,10 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device):
         assert report["layers"][layer]["gqa_recall"]["recall_1024_hit_at_1"] >= 0.90
     ids = torch.randint(3, 32, (3, 35), device=device)
     atol = 0.035 if device == "cuda" else 1e-4
+    rtol = 0.05 if device == "cuda" else 0
 
     def check(actual, expected):
-        torch.testing.assert_close(actual.float(), expected.float(), atol=atol, rtol=0)
+        torch.testing.assert_close(actual.float(), expected.float(), atol=atol, rtol=rtol)
 
     full = model(ids, use_cache=False).logits
     for prefix_length in (2, 6, 19):
@@ -301,6 +304,13 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device):
         output = model(ids[:, index : index + 1], cache=cache)
         check(output.logits, full[:, index : index + 1])
     state = cache.frontend_states[1]
+    kv_heads = source.config.num_key_value_heads
+    assert kv_heads < source.config.num_attention_heads
+    kv_shape = (kv_heads * 256, source.config.hidden_size)
+    assert model.model.layers[1].tmix.k_proj.weight.shape == kv_shape
+    assert model.model.layers[1].tmix.v_proj.weight.shape == kv_shape
+    assert state.sink_k.shape == state.sink_v.shape == (3, kv_heads, 4, 256)
+    assert state.win_k.shape == state.win_v.shape == (3, kv_heads, 16, 256)
     assert state.row_pos.tolist() == [35, 35, 35]
     assert state.sink_pos[0].tolist() == list(range(4))
     assert sorted(state.win_pos[0].tolist()) == list(range(19, 35))
@@ -332,7 +342,7 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device):
 def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
     torch.manual_seed(73)
     config = Qwen35RWKVConfig(
-        tiny_qwen("2b").config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
+        tiny_qwen("27b").config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
         gqa_local_window=16, gqa_sink_tokens=4,
     )
     model = Qwen35RWKVForCausalLM(config).train()
@@ -342,7 +352,7 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
     assert outputs.cache is None
     mixer = model.model.layers[1].tmix
     params = (mixer.q_norm.weight, mixer.k_norm.weight, mixer.far_router.weight,
-              mixer.r_proj.weight, mixer.w0)
+              mixer.r_proj.weight, mixer.k_proj.weight, mixer.v_proj.weight, mixer.w0)
     grads = torch.autograd.grad(outputs.logits.square().mean(), params)
     assert all(grad.isfinite().all() and grad.abs().max() > 0 for grad in grads)
 

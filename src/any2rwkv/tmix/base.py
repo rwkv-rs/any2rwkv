@@ -128,9 +128,17 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
     def __init__(
         self, config, layer_idx, *, qk_norm: bool = False, rope_config: dict | None = None,
         local_window: int = 0, sink_tokens: int = 0, attn_scaling: float | None = None,
-        norm_eps: float = 1e-6,
+        norm_eps: float = 1e-6, num_kv_heads: int | None = None,
     ):
         super().__init__(config, layer_idx)
+        self.num_kv_heads = self.num_heads if num_kv_heads is None else num_kv_heads
+        if self.num_kv_heads <= 0 or self.num_heads % self.num_kv_heads:
+            raise ValueError("num_kv_heads must divide num_heads")
+        self.kv_groups = self.num_heads // self.num_kv_heads
+        if self.kv_groups > 1:
+            kv_width = self.num_kv_heads * self.head_size
+            self.k_proj = nn.Linear(self.hidden_size, kv_width, bias=False)
+            self.v_proj = nn.Linear(self.hidden_size, kv_width, bias=False)
         self.q_norm = Qwen3_5RMSNorm(self.head_size, eps=norm_eps) if qk_norm else None
         self.k_norm = Qwen3_5RMSNorm(self.head_size, eps=norm_eps) if qk_norm else None
         self.rotary = (
@@ -141,6 +149,43 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         self.sink_tokens = sink_tokens
         self.attn_scaling = self.head_size ** -0.5 if attn_scaling is None else attn_scaling
         self.far_router = nn.Linear(self.hidden_size, self.num_heads) if local_window else None
+
+    def _repeat_kv(self, tensor):
+        if self.kv_groups == 1:
+            return tensor
+        return tensor.unflatten(-1, (self.num_kv_heads, self.head_size)).repeat_interleave(
+            self.kv_groups, dim=-2,
+        ).flatten(-2)
+
+    def _project_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
+        r = self.r_proj(xr.to(self.r_proj.weight.dtype))
+        k = self.k_proj(xk.to(self.k_proj.weight.dtype))
+        local_value = self.v_proj(xv.to(self.v_proj.weight.dtype))
+        v = self._repeat_kv(local_value)
+        decay = (xw.to(self.w1.dtype) @ self.w1).tanh() @ self.w2
+        rate = self.a0.flatten().float() + (xa.to(self.a1.dtype) @ self.a1 @ self.a2).float()
+        rate = rate.sigmoid().to(self.a0.dtype).float()
+        gate = (xg.to(self.g1.dtype) @ self.g1).sigmoid() @ self.g2
+        if self.layer_idx == 0 or v_first is None:
+            v_first = v
+        else:
+            value_projection = xv.to(self.v1.dtype) @ self.v1 @ self.v2
+            value_gate = self.v0.flatten().float() + value_projection.float()
+            v = v.float() + (v_first.float() - v.float()) * value_gate.sigmoid()
+        return r, decay, k, v, rate, gate, v_first, local_value
+
+    def _prepare_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
+        r, decay, k, v, rate, gate, v_first, _ = self._project_wkv(
+            xr, xw, xk, xv, xa, xg, v_first,
+        )
+        k = self._repeat_kv(k).float()
+        direction = F.normalize(
+            (k * self.k_k.flatten().float()).unflatten(-1, (self.num_heads, self.head_size)),
+            dim=-1,
+        ).flatten(-2)
+        k = k * (1.0 + (rate - 1.0) * self.k_a.flatten().float())
+        tensors = (r, decay, k, v, -direction, direction * rate, gate, v_first)
+        return tuple(t.to(xr.dtype) for t in tensors)
 
     def _apply(self, fn, recurse=True):
         if self.rotary is None or self.rotary.inv_freq.is_meta:
@@ -157,19 +202,21 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             *shifted, v_first,
         )
         shape = (self.num_heads, self.head_size)
-        q, key = q.unflatten(-1, shape), key.unflatten(-1, shape)
+        kv_shape = (self.num_kv_heads, self.head_size)
+        q, key = q.unflatten(-1, shape), key.unflatten(-1, kv_shape)
         if self.q_norm is not None:
             q, key = self.q_norm(q), self.k_norm(key)
         if self.rotary is not None:
             q, key = apply_rotary_pos_emb(q, key, *self.rotary(hidden, pos), unsqueeze_dim=2)
-        direction = F.normalize(key.float() * self.k_k.float().reshape(shape), dim=-1)
+        key_rwkv = key.repeat_interleave(self.kv_groups, dim=-2) if self.kv_groups > 1 else key
+        direction = F.normalize(key_rwkv.float() * self.k_k.float().reshape(shape), dim=-1)
         rate = rate.unflatten(-1, shape)
-        write = key.float() * (1 + (rate - 1) * self.k_a.float().reshape(shape))
+        write = key_rwkv.float() * (1 + (rate - 1) * self.k_a.float().reshape(shape))
         inputs = tuple(t.to(hidden.dtype) for t in (
             q.flatten(-2), decay, write.flatten(-2), value, -direction.flatten(-2),
             (direction * rate).flatten(-2),
         ))
-        return inputs, gate, first, q, key, local_value.unflatten(-1, shape)
+        return inputs, gate, first, q, key, local_value.unflatten(-1, kv_shape)
 
     def _scan(self, inputs, hidden, state=None, cache=None, mask=None):
         flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
@@ -207,7 +254,9 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         return raw, next_state.transpose(-1, -2).contiguous()
 
     def _local_attention(self, q, k, v, pos, mask, previous):
-        q, k, v = (tensor.transpose(1, 2).float() for tensor in (q, k, v))
+        length = q.shape[1]
+        q = q.transpose(1, 2).float().unflatten(1, (self.num_kv_heads, self.kv_groups))
+        k, v = (tensor.transpose(1, 2).float() for tensor in (k, v))
         window, sink = self.local_window, self.sink_tokens
         if previous is not None:
             # A sink still in the old window has a single copy in the attention.
@@ -215,12 +264,12 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 previous.sink_pos >= previous.row_pos[:, None] - window, -1,
             )
         key_pos = pos if mask is None else pos.masked_fill(~mask, -1)
-        indices = torch.arange(q.shape[2], device=q.device)
+        indices = torch.arange(length, device=q.device)
         chunks = []
         size = min(256, window)
         with torch.autocast(device_type=q.device.type, enabled=False):
-            for start in range(0, q.shape[2], size):
-                end = min(start + size, q.shape[2])
+            for start in range(0, length, size):
+                end = min(start + size, length)
                 begin = max(0, start - window + 1)
                 early = slice(0, min(sink, begin))
                 recent = slice(begin, end)
@@ -237,12 +286,17 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 delta = pos[:, start:end, None] - positions
                 valid = (positions >= 0) & (delta >= 0) & ((delta < window) | (positions < sink))
                 valid = valid & (indices[start:end, None] >= torch.cat(order))
-                score = q[:, :, start:end] @ torch.cat(keys, dim=2).transpose(-1, -2)
-                score = (score * self.attn_scaling).masked_fill(~valid[:, None], -torch.inf)
+                score = (
+                    q[:, :, :, start:end].flatten(2, 3) @ torch.cat(keys, dim=2).transpose(-1, -2)
+                ).unflatten(2, (self.kv_groups, end - start))
+                score = (score * self.attn_scaling).masked_fill(~valid[:, None, None], -torch.inf)
                 if mask is not None:
-                    score = score.masked_fill(~mask[:, None, start:end, None], 0)
-                chunks.append(score.softmax(-1) @ torch.cat(values, dim=2))
-        return torch.cat(chunks, dim=2).transpose(1, 2)
+                    score = score.masked_fill(~mask[:, None, None, start:end, None], 0)
+                chunk = (
+                    score.softmax(-1).flatten(2, 3) @ torch.cat(values, dim=2)
+                ).unflatten(2, (self.kv_groups, end - start))
+                chunks.append(chunk)
+        return torch.cat(chunks, dim=3).flatten(1, 2).transpose(1, 2)
 
     def _next_frontend_state(self, k, v, row_pos, count, previous):
         end = row_pos + count
