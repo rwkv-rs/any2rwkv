@@ -1,9 +1,12 @@
 """Qwen3.5 text decoder with canonical RWKV-7 TimeMix."""
 
+import json
 from copy import copy
+from pathlib import Path
 from re import escape
 
 import torch
+from safetensors import safe_open
 from torch import nn
 from torch.nn import functional as F
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedConfig, PreTrainedModel
@@ -61,6 +64,7 @@ def _mixed_precision_dtype(name, compute_dtype, *, preserve_native_gdn_precision
     *_, parent, leaf = name.split(".") if "." in name else ("", name)
     if parent in (
         "input_layernorm", "post_attention_layernorm", "g_norm", "q_norm", "k_norm", "far_router",
+        "far_k_down", "far_k_up", "far_v_down", "far_v_up",
     ) or name in ("model.norm.weight", "norm.weight"):
         return torch.float32
     if leaf.startswith("x_") or leaf in {
@@ -109,6 +113,8 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         gqa_rope: bool = False,
         gqa_local_window: int = 0,
         gqa_sink_tokens: int = 0,
+        gqa_num_kv_heads: int | None = None,
+        gqa_far_agqa_rank: int = 0,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -122,8 +128,12 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.gqa_rope = gqa_rope
         self.gqa_local_window = gqa_local_window
         self.gqa_sink_tokens = gqa_sink_tokens
+        self.gqa_num_kv_heads = gqa_num_kv_heads
+        self.gqa_far_agqa_rank = gqa_far_agqa_rank
         if min(gqa_local_window, gqa_sink_tokens) < 0:
             raise ValueError("GQA window and sink sizes must be nonnegative")
+        if gqa_far_agqa_rank < 0:
+            raise ValueError("gqa_far_agqa_rank must be nonnegative")
         geometry = detect_variant(source_config)
         self.variant = geometry.kind if variant is None else variant
         self.vocab_size = source_config["vocab_size"]
@@ -235,18 +245,63 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             raise ValueError("The GQA frontend requires one bank with the source head geometry")
 
     def gqa_frontend_kwargs(self):
-        if not (self.gqa_qk_norm or self.gqa_rope or self.gqa_local_window or self.gqa_sink_tokens):
+        if not (
+            self.gqa_qk_norm or self.gqa_rope or self.gqa_local_window or self.gqa_sink_tokens
+            or self.gqa_far_agqa_rank
+        ):
             return {}
         return {
             "qk_norm": self.gqa_qk_norm,
             "rope_config": self.source_config if self.gqa_rope else None,
             "local_window": self.gqa_local_window,
             "sink_tokens": self.gqa_sink_tokens,
+            "far_agqa_rank": self.gqa_far_agqa_rank,
             "norm_eps": self.source_config.get("rms_norm_eps", 1e-6),
-            "num_kv_heads": self.source_config.get(
-                "num_key_value_heads", self.source_config["num_attention_heads"],
+            "num_kv_heads": (
+                self.gqa_num_kv_heads if self.gqa_num_kv_heads is not None
+                else self.source_config.get(
+                    "num_key_value_heads", self.source_config["num_attention_heads"],
+                )
             ),
         }
+
+    @classmethod
+    def get_config_dict(cls, pretrained_model_name_or_path, **kwargs):
+        config, unused = super().get_config_dict(pretrained_model_name_or_path, **kwargs)
+        if (
+            config.get("gqa_num_kv_heads") is not None or kwargs.get("gqa_num_kv_heads") is not None
+            or not any(
+                config.get(f"gqa_{name}")
+                for name in ("qk_norm", "rope", "local_window", "sink_tokens")
+            )
+        ):
+            return config, unused
+        directory = Path(pretrained_model_name_or_path) / kwargs.get("subfolder", "")
+        if not directory.is_dir():
+            return config, unused
+        source = config["source_config"]
+        heads = source["num_attention_heads"]
+        if source.get("num_key_value_heads", heads) == heads:
+            return config, unused
+        first_gqa = next(
+            (i for i, kind in enumerate(source["layer_types"]) if kind == "full_attention"), None,
+        )
+        if first_gqa is None:
+            return config, unused
+        # Older frontend checkpoints kept the teacher config with expanded K/V projections.
+        key = f"model.layers.{first_gqa}.tmix.k_proj.weight"
+        weights = directory / "model.safetensors"
+        index = directory / "model.safetensors.index.json"
+        if not weights.is_file() and index.is_file():
+            shard = json.loads(index.read_text())["weight_map"].get(key)
+            if shard is not None:
+                weights = directory / shard
+        if weights.is_file():
+            with safe_open(weights, framework="pt") as tensors:
+                expanded_rows = heads * source["head_dim"]
+                if key in tensors.keys() and tensors.get_slice(key).get_shape()[0] == expanded_rows:
+                    config["gqa_num_kv_heads"] = heads
+        return config, unused
 
     def get_source_config(self):
         cls = Qwen3_5MoeTextConfig if self.variant == "moe" else Qwen3_5TextConfig

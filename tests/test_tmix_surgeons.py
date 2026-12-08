@@ -5,7 +5,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Attention, Qwen3_5GatedDeltaNet
+from transformers.models.qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5Attention,
+    Qwen3_5GatedDeltaNet,
+    apply_rotary_pos_emb,
+)
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 
@@ -395,6 +399,62 @@ def test_gqa_frontend_preserves_exact_prefix_and_shared_projections():
     assert torch.equal(target.o_proj.weight, source.o_proj.weight)
     assert state.reports[0].metrics["frontend_far_fit_tokens"] > 0
     assert target.far_router.weight.count_nonzero() > 0
+
+
+@torch.no_grad()
+def test_gqa_frontend_far_agqa_zero_init_and_rotary_keys():
+    torch.manual_seed(29)
+    source = _gqa()
+    hidden = torch.randn(3, 33, source.config.hidden_size)
+    frontend = {
+        "local_window": 16, "sink_tokens": 4, "qk_norm": True,
+        "rope_config": source.config.to_dict(),
+    }
+    baseline_surgeon = GQA2RWKVSurgeon(frontend_kwargs=frontend)
+    baseline = baseline_surgeon.step0_load_architecture(source)
+    baseline_surgeon.step1_math_init(source, baseline, hidden)
+    surgeon = GQA2RWKVSurgeon(frontend_kwargs=frontend | {"far_agqa_rank": 8})
+    spec = surgeon.step0_load_architecture(source)
+    target = spec.target
+    down_weights = (target.far_k_down.weight, target.far_v_down.weight)
+    up_weights = (target.far_k_up.weight, target.far_v_up.weight)
+    initial_down = tuple(weight.clone() for weight in down_weights)
+    mixed_target = surgeon.step0_load_architecture(_gqa().to(torch.bfloat16)).target
+    assert mixed_target.k_proj.weight.dtype == torch.bfloat16
+    for name in ("far_k_down", "far_k_up", "far_v_down", "far_v_up"):
+        assert mixed_target.get_parameter(f"{name}.weight").dtype == torch.float32
+    for down, up in zip(down_weights, up_weights, strict=True):
+        assert down.shape == (8, 256) and up.shape == (512, 8)
+        assert down.count_nonzero() > 0 and up.count_nonzero() == 0
+        down.zero_()
+        up.fill_(1)
+    surgeon.step1_math_init(source, spec, hidden)
+    for weight, initial in zip(down_weights, initial_down, strict=True):
+        assert torch.equal(weight, initial)
+    assert all(weight.count_nonzero() == 0 for weight in up_weights)
+    positions = torch.arange(hidden.shape[1])[None].expand(len(hidden), -1)
+    for actual, expected in zip(
+        rwkv_forward(target, hidden, position_ids=positions),
+        rwkv_forward(baseline.target, hidden, position_ids=positions),
+        strict=True,
+    ):
+        assert torch.equal(actual, expected)
+
+    for weight in up_weights:
+        weight.normal_(std=0.25)
+    inputs, _, _, q, local_key, _ = target._frontend_inputs(hidden, positions, None)
+    key = target.k_norm(target.k_proj(hidden).unflatten(-1, (1, 256)))
+    _, key = apply_rotary_pos_emb(q, key, *target.rotary(hidden, positions), unsqueeze_dim=2)
+    expected = key.repeat_interleave(2, dim=-2)
+    expected = expected + target.far_k_up(F.silu(target.far_k_down(key.flatten(-2)))).unflatten(
+        -1, (2, 256),
+    )
+    assert torch.equal(inputs[2], expected.flatten(-2))
+    assert torch.equal(local_key, baseline.target._frontend_inputs(hidden, positions, None)[4])
+    prepared = prepare_wkv(target, hidden, None)
+    baseline_prepared = prepare_wkv(baseline.target, hidden, None)
+    for index in (2, 3):
+        assert not torch.equal(prepared[index], baseline_prepared[index])
 
 
 @pytest.mark.parametrize("head_size", [128, 256])

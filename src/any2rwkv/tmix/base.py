@@ -32,15 +32,21 @@ class GaugeRwkvAttention(RwkvAttention):
         super().__init__(config, layer_idx)
         self.register_buffer("r_scale", torch.ones(self.num_heads, 1))
 
+    def _expand_key(self, key):
+        return key
+
+    def _expand_value(self, value):
+        return value
+
     def _project_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
         r = self.r_proj(xr.to(self.r_proj.weight.dtype))
         k = self.k_proj(xk.to(self.k_proj.weight.dtype))
-        v = self.v_proj(xv.to(self.v_proj.weight.dtype))
+        local_value = self.v_proj(xv.to(self.v_proj.weight.dtype))
+        v = self._expand_value(local_value)
         decay = (xw.to(self.w1.dtype) @ self.w1).tanh() @ self.w2
         rate = self.a0.flatten().float() + (xa.to(self.a1.dtype) @ self.a1 @ self.a2).float()
         rate = rate.sigmoid().to(self.a0.dtype).float()
         gate = (xg.to(self.g1.dtype) @ self.g1).sigmoid() @ self.g2
-        local_value = v
         if self.layer_idx == 0 or v_first is None:
             v_first = v
         else:
@@ -53,7 +59,7 @@ class GaugeRwkvAttention(RwkvAttention):
         r, decay, k, v, rate, gate, v_first, _ = self._project_wkv(
             xr, xw, xk, xv, xa, xg, v_first,
         )
-        k = k.float()
+        k = self._expand_key(k).float()
         direction = F.normalize(
             (k * self.k_k.flatten().float()).unflatten(-1, (self.num_heads, self.head_size)),
             dim=-1,
@@ -128,15 +134,17 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
     def __init__(
         self, config, layer_idx, *, qk_norm: bool = False, rope_config: dict | None = None,
         local_window: int = 0, sink_tokens: int = 0, attn_scaling: float | None = None,
-        norm_eps: float = 1e-6, num_kv_heads: int | None = None,
+        norm_eps: float = 1e-6, num_kv_heads: int | None = None, far_agqa_rank: int = 0,
     ):
+        if far_agqa_rank < 0:
+            raise ValueError("far_agqa_rank must be nonnegative")
         super().__init__(config, layer_idx)
         self.num_kv_heads = self.num_heads if num_kv_heads is None else num_kv_heads
         if self.num_kv_heads <= 0 or self.num_heads % self.num_kv_heads:
             raise ValueError("num_kv_heads must divide num_heads")
         self.kv_groups = self.num_heads // self.num_kv_heads
+        kv_width = self.num_kv_heads * self.head_size
         if self.kv_groups > 1:
-            kv_width = self.num_kv_heads * self.head_size
             self.k_proj = nn.Linear(self.hidden_size, kv_width, bias=False)
             self.v_proj = nn.Linear(self.hidden_size, kv_width, bias=False)
         self.q_norm = Qwen3_5RMSNorm(self.head_size, eps=norm_eps) if qk_norm else None
@@ -149,43 +157,49 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         self.sink_tokens = sink_tokens
         self.attn_scaling = self.head_size ** -0.5 if attn_scaling is None else attn_scaling
         self.far_router = nn.Linear(self.hidden_size, self.num_heads) if local_window else None
+        self.far_agqa_rank = far_agqa_rank if self.kv_groups > 1 else 0
+        if self.far_agqa_rank:
+            self.far_k_down = nn.Linear(kv_width, far_agqa_rank, bias=False)
+            self.far_k_up = nn.Linear(far_agqa_rank, self.tmix_hidden_size, bias=False)
+            self.far_v_down = nn.Linear(kv_width, far_agqa_rank, bias=False)
+            self.far_v_up = nn.Linear(far_agqa_rank, self.tmix_hidden_size, bias=False)
+            self._initialize_far_agqa()
 
-    def _repeat_kv(self, tensor):
+    @torch.no_grad()
+    def _initialize_far_agqa(self):
+        # Zero increments still need nonzero inputs to train the up projections on step one.
+        generator = torch.Generator(device="cpu").manual_seed(0)
+        for down, up in ((self.far_k_down, self.far_k_up), (self.far_v_down, self.far_v_up)):
+            weight = torch.randn(
+                down.weight.shape, generator=generator, device="cpu", dtype=torch.float32,
+            )
+            down.weight.copy_(weight * 0.01)
+            nn.init.zeros_(up.weight)
+
+    def _far_key(self, key):
+        key_rwkv = key.repeat_interleave(self.kv_groups, dim=-2) if self.kv_groups > 1 else key
+        if self.far_agqa_rank:
+            shared_key = key.flatten(-2).to(self.far_k_down.weight.dtype)
+            increment = self.far_k_up(F.silu(self.far_k_down(shared_key)))
+            key_rwkv = key_rwkv + increment.to(key_rwkv.dtype).unflatten(
+                -1, (self.num_heads, self.head_size),
+            )
+        return key_rwkv
+
+    def _expand_key(self, key):
+        return self._far_key(key.unflatten(-1, (self.num_kv_heads, self.head_size))).flatten(-2)
+
+    def _expand_value(self, value):
         if self.kv_groups == 1:
-            return tensor
-        return tensor.unflatten(-1, (self.num_kv_heads, self.head_size)).repeat_interleave(
+            return value
+        expanded = value.unflatten(-1, (self.num_kv_heads, self.head_size)).repeat_interleave(
             self.kv_groups, dim=-2,
         ).flatten(-2)
-
-    def _project_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
-        r = self.r_proj(xr.to(self.r_proj.weight.dtype))
-        k = self.k_proj(xk.to(self.k_proj.weight.dtype))
-        local_value = self.v_proj(xv.to(self.v_proj.weight.dtype))
-        v = self._repeat_kv(local_value)
-        decay = (xw.to(self.w1.dtype) @ self.w1).tanh() @ self.w2
-        rate = self.a0.flatten().float() + (xa.to(self.a1.dtype) @ self.a1 @ self.a2).float()
-        rate = rate.sigmoid().to(self.a0.dtype).float()
-        gate = (xg.to(self.g1.dtype) @ self.g1).sigmoid() @ self.g2
-        if self.layer_idx == 0 or v_first is None:
-            v_first = v
-        else:
-            value_projection = xv.to(self.v1.dtype) @ self.v1 @ self.v2
-            value_gate = self.v0.flatten().float() + value_projection.float()
-            v = v.float() + (v_first.float() - v.float()) * value_gate.sigmoid()
-        return r, decay, k, v, rate, gate, v_first, local_value
-
-    def _prepare_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
-        r, decay, k, v, rate, gate, v_first, _ = self._project_wkv(
-            xr, xw, xk, xv, xa, xg, v_first,
-        )
-        k = self._repeat_kv(k).float()
-        direction = F.normalize(
-            (k * self.k_k.flatten().float()).unflatten(-1, (self.num_heads, self.head_size)),
-            dim=-1,
-        ).flatten(-2)
-        k = k * (1.0 + (rate - 1.0) * self.k_a.flatten().float())
-        tensors = (r, decay, k, v, -direction, direction * rate, gate, v_first)
-        return tuple(t.to(xr.dtype) for t in tensors)
+        if self.far_agqa_rank:
+            shared_value = value.to(self.far_v_down.weight.dtype)
+            increment = self.far_v_up(F.silu(self.far_v_down(shared_value)))
+            expanded = expanded + increment.to(expanded.dtype)
+        return expanded
 
     def _apply(self, fn, recurse=True):
         if self.rotary is None or self.rotary.inv_freq.is_meta:
@@ -207,8 +221,9 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         if self.q_norm is not None:
             q, key = self.q_norm(q), self.k_norm(key)
         if self.rotary is not None:
-            q, key = apply_rotary_pos_emb(q, key, *self.rotary(hidden, pos), unsqueeze_dim=2)
-        key_rwkv = key.repeat_interleave(self.kv_groups, dim=-2) if self.kv_groups > 1 else key
+            cos, sin = self.rotary(hidden, pos)
+            q, key = apply_rotary_pos_emb(q, key, cos, sin, unsqueeze_dim=2)
+        key_rwkv = self._far_key(key)
         direction = F.normalize(key_rwkv.float() * self.k_k.float().reshape(shape), dim=-1)
         rate = rate.unflatten(-1, shape)
         write = key_rwkv.float() * (1 + (rate - 1) * self.k_a.float().reshape(shape))
@@ -364,7 +379,11 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             -1, (self.num_heads, self.head_size),
         )
         if self.local_window:
-            local = self._local_attention(q, k, v, pos, mask, previous)
+            local_grad = q.requires_grad or k.requires_grad or v.requires_grad
+            if previous is not None:
+                local_grad = local_grad or any(tensor.requires_grad for tensor in previous)
+            with torch.set_grad_enabled(torch.is_grad_enabled() and local_grad):
+                local = self._local_attention(q, k, v, pos, mask, previous)
             alpha = self.far_router(hidden.to(self.far_router.weight)).float().sigmoid()
             alpha = (alpha * (pos >= self.local_window).unsqueeze(-1)).unsqueeze(-1)
             far = (1 - alpha) * local + alpha * far
@@ -643,6 +662,8 @@ def initialize_controls(target: RwkvAttention):
                 torch.randn(target.v1.shape, generator=generator, device="cpu", dtype=torch.float32)
                 * 0.01
             )
+        if isinstance(target, HybridFrontendRwkvAttention) and target.far_agqa_rank:
+            target._initialize_far_agqa()
         if not getattr(target.g2, "_is_hf_initialized", False):
             target.g2[0].fill_(2)
     return assigned

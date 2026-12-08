@@ -1165,6 +1165,7 @@ def convert_qwen35(
     gqa_rope: bool = False,
     gqa_local_window: int = 0,
     gqa_sink_tokens: int = 0,
+    gqa_far_agqa_rank: int = 0,
     gqa_static_init=False,
     global_kl_steps=0,
     global_kl_lr=DEFAULT_GLOBAL_KL_LR,
@@ -1202,6 +1203,7 @@ def convert_qwen35(
         gqa_rope=gqa_rope,
         gqa_local_window=gqa_local_window,
         gqa_sink_tokens=gqa_sink_tokens,
+        gqa_far_agqa_rank=gqa_far_agqa_rank,
     )
     frontend = config.gqa_frontend_kwargs()
     config.rwkv_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
@@ -1670,6 +1672,7 @@ def main():
     parser.add_argument("--gqa-rope", action="store_true")
     parser.add_argument("--gqa-local-window", type=int, default=0)
     parser.add_argument("--gqa-sink-tokens", type=int, default=0)
+    parser.add_argument("--gqa-far-agqa-rank", type=int, default=0)
     parser.add_argument("--gqa-static-init", action="store_true",
                         help="Use static GQA decay and erase for the Stage 1 baseline")
     parser.add_argument("--decay-scale", type=float, default=8.0)
@@ -1932,6 +1935,7 @@ def _run_conversion(args, parser, rank):
         gqa_rope=args.gqa_rope,
         gqa_local_window=args.gqa_local_window,
         gqa_sink_tokens=args.gqa_sink_tokens,
+        gqa_far_agqa_rank=args.gqa_far_agqa_rank,
         gqa_static_init=args.gqa_static_init,
         global_kl_steps=args.global_kl_steps,
         global_kl_lr=args.global_kl_lr,
