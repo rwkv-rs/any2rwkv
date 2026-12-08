@@ -43,6 +43,7 @@ from .modeling import (
     _GDN_FP32_PARAMETERS,
     Qwen35RWKVConfig,
     Qwen35RWKVForCausalLM,
+    _configure_moe_experts_impl,
     _mixed_precision_dtype,
     apply_mixed_precision,
 )
@@ -76,6 +77,7 @@ def load_source(checkpoint, *, device=None, preserve_gdn_precision=False, **kwar
     model, info = model_class.from_pretrained(
         checkpoint, config=config, output_loading_info=True, **kwargs,
     )
+    _configure_moe_experts_impl(model)
     if output_loading_info:
         return model.eval(), info
     if info["missing_keys"] or info["mismatched_keys"]:
@@ -187,6 +189,7 @@ def _load_global_kl_target(checkpoint, source, device, dtype, *, restore_gdn=Fal
         if all(param is shared_parameters[f"{prefix}.{name}"]
                for name, param in current.named_parameters()):
             target.set_submodule(prefix, module)
+    _configure_moe_experts_impl(target)
     return target.eval()
 
 
@@ -1317,6 +1320,8 @@ def convert_qwen35(
 
     for index, source_layer in enumerate(source.model.layers):
         source_layer.to(device)
+        if mixed_precision:
+            _configure_moe_experts_impl(source_layer)
         gdn = source.config.layer_types[index] == "linear_attention"
         mixer = source_layer.linear_attn if gdn else source_layer.self_attn
         next_teacher = teacher_hidden

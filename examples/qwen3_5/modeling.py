@@ -18,6 +18,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
 )
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+    Qwen3_5MoeExperts,
     Qwen3_5MoeGatedDeltaNet,
     Qwen3_5MoeRMSNorm,
     Qwen3_5MoeSparseMoeBlock,
@@ -38,6 +39,20 @@ from any2rwkv.tmix.base import (
 from .presets import detect_variant
 
 _GDN_FP32_PARAMETERS = ("A_log", "norm.weight")
+
+
+def _configure_moe_experts_impl(model):
+    if not hasattr(torch, "_grouped_mm"):
+        return
+    for module in model.modules():
+        if (
+            isinstance(module, Qwen3_5MoeExperts)
+            and module.gate_up_proj.is_cuda
+            and module.gate_up_proj.dtype == torch.bfloat16
+            and module.hidden_dim % 16 == 0
+            and module.intermediate_dim % 16 == 0
+        ):
+            module.config._experts_implementation = "grouped_mm"
 
 
 def _mixed_precision_dtype(name, compute_dtype, *, preserve_native_gdn_precision=False):
@@ -69,6 +84,8 @@ def apply_mixed_precision(model, compute_dtype=torch.bfloat16):
     for module in model.modules():
         if isinstance(module, GaugeRwkvAttention):
             module.r_scale = module.r_scale.float()
+    if compute_dtype == torch.bfloat16:
+        _configure_moe_experts_impl(model)
     return model
 
 
