@@ -46,6 +46,7 @@ def _mixed_precision_dtype(name, compute_dtype, *, preserve_native_gdn_precision
     *_, parent, leaf = name.split(".") if "." in name else ("", name)
     if parent in (
         "input_layernorm", "post_attention_layernorm", "g_norm", "q_norm", "k_norm", "far_router",
+        "far_k_down", "far_k_up", "far_v_down", "far_v_up",
     ) or name in ("model.norm.weight", "norm.weight"):
         return torch.float32
     if leaf.startswith("x_") or leaf in {
@@ -92,6 +93,7 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         gqa_rope: bool = False,
         gqa_local_window: int = 0,
         gqa_sink_tokens: int = 0,
+        gqa_far_agqa_rank: int = 0,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -105,8 +107,11 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.gqa_rope = gqa_rope
         self.gqa_local_window = gqa_local_window
         self.gqa_sink_tokens = gqa_sink_tokens
+        self.gqa_far_agqa_rank = gqa_far_agqa_rank
         if min(gqa_local_window, gqa_sink_tokens) < 0:
             raise ValueError("GQA window and sink sizes must be nonnegative")
+        if gqa_far_agqa_rank < 0:
+            raise ValueError("gqa_far_agqa_rank must be nonnegative")
         geometry = detect_variant(source_config)
         self.variant = geometry.kind if variant is None else variant
         self.vocab_size = source_config["vocab_size"]
@@ -218,13 +223,17 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             raise ValueError("The GQA frontend requires one bank with the source head geometry")
 
     def gqa_frontend_kwargs(self):
-        if not (self.gqa_qk_norm or self.gqa_rope or self.gqa_local_window or self.gqa_sink_tokens):
+        if not (
+            self.gqa_qk_norm or self.gqa_rope or self.gqa_local_window or self.gqa_sink_tokens
+            or self.gqa_far_agqa_rank
+        ):
             return {}
         return {
             "qk_norm": self.gqa_qk_norm,
             "rope_config": self.source_config if self.gqa_rope else None,
             "local_window": self.gqa_local_window,
             "sink_tokens": self.gqa_sink_tokens,
+            "far_agqa_rank": self.gqa_far_agqa_rank,
             "norm_eps": self.source_config.get("rms_norm_eps", 1e-6),
             "num_kv_heads": self.source_config.get(
                 "num_key_value_heads", self.source_config["num_attention_heads"],
