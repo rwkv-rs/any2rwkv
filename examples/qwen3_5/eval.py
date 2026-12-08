@@ -210,7 +210,7 @@ def main():
             parser.error("Distributed evaluation requires CUDA and lm-eval tasks")
         args.device = f"cuda:{int(os.environ['LOCAL_RANK'])}"
         torch.cuda.set_device(args.device)
-        dist.init_process_group("gloo", timeout=timedelta(hours=2))
+        dist.init_process_group("gloo", timeout=timedelta(hours=12))
 
     options = dict(
         tasks=args.tasks,
