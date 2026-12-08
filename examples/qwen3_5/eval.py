@@ -65,6 +65,11 @@ def _flash_prefill(model, context, attention_mask):
     return cache
 
 
+def _likelihood_forward(model, input_ids, rows, columns):
+    hidden = model.model(input_ids=input_ids).last_hidden_state
+    return model.get_output_embeddings()(hidden[rows, columns])
+
+
 def _measure_model(
     model,
     tokenizer,
@@ -104,6 +109,7 @@ def _measure_model(
             limit=limit,
             max_length=context_length if benchmarks else None,
             prefill=prefill,
+            likelihood_forward=partial(_likelihood_forward, model) if benchmarks else None,
             **benchmark_options,
         )
         if results is None:
@@ -231,6 +237,8 @@ def main():
         if args.source_report:
             before = json.loads(args.source_report.read_text()) if rank == 0 else None
         else:
+            if rank == 0:
+                print("PHASE source", flush=True)
             source = load_source(args.source, dtype=dtype, device=args.device).to(args.device)
             before = _measure_model(source, AutoTokenizer.from_pretrained(args.source), **options)
             del source
@@ -239,6 +247,8 @@ def main():
                 (args.output / "source_eval.json").write_text(json.dumps(before, indent=2) + "\n")
         if args.source_only:
             return
+        if rank == 0:
+            print("PHASE converted", flush=True)
         load_options = {}
         if dtype == torch.bfloat16:
             torch.cuda.empty_cache()
@@ -257,6 +267,7 @@ def main():
             (args.output / "converted_eval.json").write_text(json.dumps(after, indent=2) + "\n")
             result = compare_eval_reports(before, after, args.output)
             print(result["markdown"], flush=True)
+            print("PHASE complete", flush=True)
     finally:
         if world_size > 1:
             dist.destroy_process_group()

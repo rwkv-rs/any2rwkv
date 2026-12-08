@@ -77,7 +77,9 @@ def _evaluate_distributed(wrapper, evaluate):
             return False, None
         method, args = received[0]
         requests = [SimpleNamespace(args=item) for item in args]
+        print(f"Rank {rank} started {method} ({len(requests)} requests)", flush=True)
         local = methods[method](requests) if requests else []
+        print(f"Rank {rank} finished {method}", flush=True)
         results = [None] * size if rank == 0 else None
         dist.gather_object(local, results, dst=0)
         return True, results
@@ -116,6 +118,57 @@ def _evaluate_distributed(wrapper, evaluate):
         dist.scatter_object_list([None], [None] * size, src=0)
 
 
+@torch.no_grad()
+def _loglikelihood_at_positions(wrapper, forward, requests, disable_tqdm=False, override_bs=None):
+    """Batch causal requests while projecting only hidden states that score a continuation."""
+    from tqdm import tqdm
+
+    groups = defaultdict(list)
+    for index, (_, context, continuation) in enumerate(requests):
+        prefix = tuple((context + continuation[:-1])[-wrapper.max_length:])
+        groups[prefix].append((index, continuation))
+    prefixes = sorted(groups, key=lambda prefix: (-len(prefix), prefix))
+    batch_size = override_bs or wrapper.batch_size
+    device = wrapper.device
+    res = [None] * len(requests)
+
+    with tqdm(total=len(requests), disable=disable_tqdm, desc="Running loglikelihood requests") as progress:
+        for start in range(0, len(prefixes), batch_size):
+            chunk = prefixes[start:start + batch_size]
+            width = len(chunk[0])
+            input_ids = torch.tensor(
+                [prefix + (0,) * (width - len(prefix)) for prefix in chunk], device=device,
+            )
+            rows, columns, choices = [], [], []
+            for row, prefix in enumerate(chunk):
+                longest = max(len(tokens) for _, tokens in groups[prefix])
+                end = len(rows) + longest
+                rows.extend([row] * longest)
+                columns.extend(range(len(prefix) - longest, len(prefix)))
+                choices.extend((index, tokens, end - len(tokens)) for index, tokens in groups[prefix])
+
+            logits = forward(input_ids, torch.tensor(rows, device=device), torch.tensor(columns, device=device))
+            log_probs = F.log_softmax(logits, dim=-1, dtype=wrapper.softmax_dtype)
+            lengths = [len(tokens) for _, tokens, _ in choices]
+            choice_width = max(lengths)
+            positions = torch.tensor([
+                list(range(offset, offset + len(tokens))) + [0] * (choice_width - len(tokens))
+                for _, tokens, offset in choices
+            ], device=device)
+            targets = torch.tensor([
+                tokens + [0] * (choice_width - len(tokens)) for _, tokens, _ in choices
+            ], device=device)
+            padding = torch.arange(choice_width, device=device) >= torch.tensor(lengths, device=device)[:, None]
+            scores = log_probs[positions, targets].masked_fill(padding, 0).sum(dim=1)
+            greedy = ((log_probs.argmax(dim=-1)[positions] == targets) | padding).all(dim=1)
+            for (index, _, _), score, match in zip(choices, scores.tolist(), greedy.tolist(), strict=True):
+                res[index] = (score, match)
+                if requests[index][0] is not None:
+                    wrapper.cache_hook.add_partial("loglikelihood", requests[index][0], res[index])
+            progress.update(len(choices))
+    return res
+
+
 def run_lm_eval(
     model,
     tokenizer=None,
@@ -127,6 +180,7 @@ def run_lm_eval(
     device=None,
     max_length=None,
     prefill=None,
+    likelihood_forward=None,
     benchmarks=(),
     samples_per_suite=500,
     sample_seed=42,
@@ -151,6 +205,8 @@ def run_lm_eval(
     wrapper = HFLM(
         pretrained=model, tokenizer=tokenizer, backend="causal", batch_size=batch_size, **options
     )
+    if likelihood_forward is not None:
+        wrapper._loglikelihood_tokens = partial(_loglikelihood_at_positions, wrapper, likelihood_forward)
     if prefill is not None:
         generate = wrapper._model_generate
 
