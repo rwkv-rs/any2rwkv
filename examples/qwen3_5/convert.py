@@ -66,11 +66,20 @@ def load_source(checkpoint, *, device=None, preserve_gdn_precision=False, **kwar
                 rf"\.linear_attn\.{escape(name)}$" for name in _GDN_FP32_PARAMETERS
             ]
 
+            @classmethod
+            def is_custom_code(cls):
+                # This subclass only changes loading dtypes. Keep Qwen's checkpoint mappings.
+                return False
+
         model_class = SourceWithFP32GDN
-    model = model_class.from_pretrained(checkpoint, config=config, **kwargs)
-    if kwargs.get("output_loading_info"):
-        loaded, info = model
-        return loaded.eval(), info
+    output_loading_info = kwargs.pop("output_loading_info", False)
+    model, info = model_class.from_pretrained(
+        checkpoint, config=config, output_loading_info=True, **kwargs,
+    )
+    if output_loading_info:
+        return model.eval(), info
+    if info["missing_keys"] or info["mismatched_keys"]:
+        raise ValueError(f"Incomplete Qwen source checkpoint at {checkpoint}: {info}")
     return model.eval()
 
 
@@ -729,29 +738,32 @@ def global_kl_polish(
         return nn.utils.clip_grad_norm_(masters, grad_clip, error_if_nonfinite=True)
 
     def validation_losses():
-        total = torch.zeros(len(band_slices), device=device, dtype=torch.float64)
+        prefix_length = min(512, validation_length)
+        total = torch.zeros(len(band_slices) + 1, device=device, dtype=torch.float64)
         hidden = torch.zeros((len(target.model.layers), 2), device=device, dtype=torch.float64)
         for ids in validation_ids[rank::world_size].split(batch_size):
             if ids.numel():
                 values, hidden_totals = batch_losses(ids, training=False)
-                total += torch.stack([
+                total[:-1] += torch.stack([
                     values[:, band].sum(dtype=torch.float64) for band in band_slices
                 ])
+                total[-1] += values[:, :prefix_length].sum(dtype=torch.float64)
                 hidden += hidden_totals
         if world_size > 1:
             dist.all_reduce(total)
             dist.all_reduce(hidden)
-        score = (total.sum() / validation_ids.numel()).item()
+        score = (total[:-1].sum() / validation_ids.numel()).item()
+        prefix_kl = (total[-1] / (len(validation_ids) * prefix_length)).item()
         min_energy = 1e-12 * validation_ids.numel() * target.config.hidden_size
         hidden_nmse = (hidden[:, 0] / hidden[:, 1].clamp_min(min_energy)).mean().item()
         if not math.isfinite(score) or not math.isfinite(hidden_nmse):
             raise FloatingPointError("non-finite Global KL validation metric")
-        means = (total / (len(validation_ids) * band_lengths)).tolist()
+        means = (total[:-1] / (len(validation_ids) * band_lengths)).tolist()
         bands = [
             {"start": band.start + 1, "end": band.stop, "kl": mean}
             for band, mean in zip(band_slices, means, strict=True)
         ]
-        return score, bands, hidden_nmse
+        return score, bands, hidden_nmse, prefix_kl
 
     def save_best():
         if checkpoint is None or rank != 0:
@@ -773,6 +785,7 @@ def global_kl_polish(
                 "step": str(best_step),
                 "validation_kl": str(best_kl),
                 "validation_kl_by_position": json.dumps(best_bands),
+                "validation_kl_first_512": str(best_prefix_kl),
                 "validation_hidden_nmse": str(best_hidden),
             },
         )
@@ -800,16 +813,21 @@ def global_kl_polish(
             require_gqa_acceptance(
                 {recall_at_1024: recall_before[index][recall_at_1024]}, min_gqa_recall,
             )
-        before, before_bands, before_hidden = validation_losses()
-        best_kl, best_bands, best_hidden = before, before_bands, before_hidden
+        before, before_bands, before_hidden, before_prefix_kl = validation_losses()
+        best_kl, best_bands, best_hidden, best_prefix_kl = (
+            before, before_bands, before_hidden, before_prefix_kl
+        )
         best_recall = recall_candidate = recall_before
-        candidate, candidate_bands, candidate_hidden = before, before_bands, before_hidden
+        candidate, candidate_bands, candidate_hidden, candidate_prefix_kl = (
+            before, before_bands, before_hidden, before_prefix_kl
+        )
         decay_before = gqa_decay_stats()
         save_best()
         if rank == 0:
             print(
                 f"Global KL before polish validation_kl={before:.8g}, "
                 f"validation_hidden_nmse={before_hidden:.8g} across {world_size} ranks, "
+                f"KL[0:512]={before_prefix_kl:.8g}, "
                 f"bands {[round(band['kl'], 6) for band in before_bands]}, "
                 f"{len(params) - len(norm_parameters) - len(gdn_parameters) - len(lora_names)} "
                 f"trainable RWKV TimeMix tensors across {len(mixers)} layers, "
@@ -895,7 +913,7 @@ def global_kl_polish(
                     param.narrow(dim, width, size).copy_(value.narrow(dim, width, size))
             if step % validation_interval and step not in (first_validation_step, steps):
                 continue
-            candidate, candidate_bands, candidate_hidden = validation_losses()
+            candidate, candidate_bands, candidate_hidden, candidate_prefix_kl = validation_losses()
             recall_candidate = recall_metrics()
             failures = {}
             for index, metrics in recall_candidate.items():
@@ -927,6 +945,7 @@ def global_kl_polish(
                 "step": step,
                 "kl": candidate,
                 "kl_by_position": candidate_bands,
+                "kl_first_512": candidate_prefix_kl,
                 "hidden_nmse": candidate_hidden,
                 "gqa_w0": decay_stats,
                 **({"frontend_recall_at_1024": frontend_recall} if frontend_recall else {}),
@@ -935,6 +954,7 @@ def global_kl_polish(
             if candidate < best_kl and not failures:
                 best_step, best_kl, best_recall = step, candidate, recall_candidate
                 best_bands, best_hidden = candidate_bands, candidate_hidden
+                best_prefix_kl = candidate_prefix_kl
                 for snapshot, param in zip(best, params, strict=True):
                     snapshot.copy_(param)
                 save_best()
@@ -942,6 +962,7 @@ def global_kl_polish(
                 print(
                     f"Global KL step {step}/{steps} validation_kl={candidate}, "
                     f"validation_hidden_nmse={candidate_hidden:.8g}, "
+                    f"KL[0:512]={candidate_prefix_kl:.8g}, "
                     f"bands {[round(band['kl'], 6) for band in candidate_bands]}, "
                     f"best {best_kl:.8g} at step {best_step}, "
                     f"recall failures {json.dumps(failures)}",
@@ -981,6 +1002,9 @@ def global_kl_polish(
         "validation_kl_candidate": candidate,
         "validation_kl_after": best_kl,
         "validation_kl_after_by_position": best_bands,
+        "validation_kl_first_512_before": before_prefix_kl,
+        "validation_kl_first_512_candidate": candidate_prefix_kl,
+        "validation_kl_first_512_after": best_prefix_kl,
         "validation_hidden_nmse_before": before_hidden,
         "validation_hidden_nmse_candidate": candidate_hidden,
         "validation_hidden_nmse_after": best_hidden,

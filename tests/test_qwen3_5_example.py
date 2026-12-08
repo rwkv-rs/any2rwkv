@@ -1246,7 +1246,8 @@ def test_bucketed_rwkv_prefill_preserves_padded_generation():
     torch.testing.assert_close(expected[:, -3:], suffix[:, -3:])
 
 
-def test_audit_and_load_local_teacher(tmp_path):
+@pytest.mark.parametrize("preserve_gdn_precision", [False, True])
+def test_audit_and_load_local_teacher(tmp_path, preserve_gdn_precision):
     config = Qwen3_5Config(
         text_config=tiny_qwen("2b").config,
         vision_config={
@@ -1260,7 +1261,9 @@ def test_audit_and_load_local_teacher(tmp_path):
     )
     source = Qwen3_5ForConditionalGeneration(config)
     source.save_pretrained(tmp_path)
-    loaded, info = load_source(tmp_path, output_loading_info=True)
+    loaded, info = load_source(
+        tmp_path, preserve_gdn_precision=preserve_gdn_precision, output_loading_info=True,
+    )
     assert not info["missing_keys"]
     for key, tensor in source.model.language_model.state_dict().items():
         torch.testing.assert_close(loaded.model.state_dict()[key], tensor)
