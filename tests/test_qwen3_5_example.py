@@ -1521,16 +1521,17 @@ def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch):
         assert tasks == [task]
         assert samples == {name: list(task.eval_docs)}
         assert num_fewshot is None
+        assert callable(model._loglikelihood_tokens)
         return {
             "results": {},
             "samples": {name: [
-                {"doc_id": doc, "doc_hash": str(doc), "filter": "none", "acc": model}
+                {"doc_id": doc, "doc_hash": str(doc), "filter": "none", "acc": model.score}
                 for doc in samples[name]
             ]},
         }
 
     lm_eval.simple_evaluate = simple_evaluate
-    huggingface.HFLM = lambda **kwargs: kwargs["pretrained"]
+    huggingface.HFLM = lambda **kwargs: SimpleNamespace(score=kwargs["pretrained"])
     tasks.TaskManager = TaskManager
     monkeypatch.setitem(sys.modules, "lm_eval", lm_eval)
     monkeypatch.setitem(sys.modules, "lm_eval.models.huggingface", huggingface)
