@@ -1512,7 +1512,11 @@ def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch, chat, thinki
         if chat else ("leaderboard_mmlu_pro", "acc", "none")
     )
     name = "mmlu_pro_math" if chat else task_name
-    task = SimpleNamespace(eval_docs=range(7), OUTPUT_TYPE="generate_until")
+    config = {"doc_to_text": str}
+    task = SimpleNamespace(
+        eval_docs=range(7), OUTPUT_TYPE="generate_until",
+        get_config=config.get, set_config=config.__setitem__,
+    )
     lm_eval = ModuleType("lm_eval")
     huggingface = ModuleType("lm_eval.models.huggingface")
     model_utils = ModuleType("lm_eval.models.utils")
@@ -1592,3 +1596,16 @@ def test_evaluation_requires_room_for_prompt_and_generation():
         run_lm_eval("checkpoint", max_length=4096, max_gen_toks=4096)
     with pytest.raises(ValueError, match="max_gen_toks must be positive"):
         run_lm_eval("checkpoint", max_gen_toks=0)
+
+
+def test_evaluation_presence_penalty_counts_generated_tokens_once():
+    from any2rwkv.utils.eval import _PresencePenalty
+
+    processor = _PresencePenalty(1.5)
+    scores = torch.tensor([[0.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]])
+    prompt = torch.tensor([[1, 2], [0, 3]])
+    torch.testing.assert_close(processor(prompt, scores), scores)
+
+    generated = torch.tensor([[3, 3], [2, 1]])
+    expected = torch.tensor([[0.0, 2.0, 3.0, 2.5], [4.0, 1.5, 0.5, 1.0]])
+    torch.testing.assert_close(processor(torch.cat((prompt, generated), dim=1), scores), expected)

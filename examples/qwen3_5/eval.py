@@ -95,6 +95,8 @@ def _measure_model(
     enable_thinking=True,
     max_gen_toks=None,
     gen_kwargs=None,
+    qwen_sampling=False,
+    system_instruction=None,
 ):
     thinking = apply_chat_template and enable_thinking
     if context_length is None:
@@ -115,6 +117,8 @@ def _measure_model(
             )
         if confirm_run_code:
             benchmark_options["confirm_run_unsafe_code"] = True
+        if system_instruction is not None:
+            benchmark_options["system_instruction"] = system_instruction
         start = perf_counter()
         results = run_lm_eval(
             model,
@@ -132,6 +136,7 @@ def _measure_model(
             fewshot_as_multiturn=fewshot_as_multiturn,
             enable_thinking=enable_thinking,
             gen_kwargs=gen_kwargs,
+            qwen_sampling=qwen_sampling,
             prefill=prefill,
             likelihood_forward=partial(_likelihood_forward, model) if benchmarks else None,
             **benchmark_options,
@@ -164,6 +169,10 @@ def _measure_model(
                 report["evaluation"]["max_gen_toks"] = max_gen_toks
             if gen_kwargs:
                 report["evaluation"]["gen_kwargs"] = gen_kwargs
+            if qwen_sampling:
+                report["evaluation"]["qwen_sampling"] = True
+            if system_instruction is not None:
+                report["evaluation"]["system_instruction"] = system_instruction
     if dataset_paths is not None:
         report["uncheatable_eval"] = run_uncheatable_eval(
             model,
@@ -199,6 +208,8 @@ def evaluate_qwen35(
     enable_thinking=True,
     max_gen_toks=None,
     gen_kwargs=None,
+    qwen_sampling=False,
+    system_instruction=None,
 ):
     options = dict(
         tasks=tasks,
@@ -217,6 +228,8 @@ def evaluate_qwen35(
         enable_thinking=enable_thinking,
         max_gen_toks=max_gen_toks,
         gen_kwargs=gen_kwargs,
+        qwen_sampling=qwen_sampling,
+        system_instruction=system_instruction,
     )
     before = _measure_model(source, source_tokenizer, **options)
     after = _measure_model(converted, converted_tokenizer or source_tokenizer, **options)
@@ -262,6 +275,10 @@ def main():
     parser.add_argument(
         "--repetition-penalty", type=float, help="Set the generation repetition penalty",
     )
+    parser.add_argument(
+        "--qwen-sampling", action="store_true", help="Use Qwen3.5 Thinking Mode sampling settings",
+    )
+    parser.add_argument("--system-instruction", help="Prepend a system instruction to task prompts")
     parser.add_argument("--stride", type=int)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
@@ -284,6 +301,8 @@ def main():
         parser.error("--max-gen-toks must be positive and less than --context-length")
     if args.repetition_penalty is not None and not args.repetition_penalty > 0:
         parser.error("--repetition-penalty must be positive")
+    if args.qwen_sampling and not thinking:
+        parser.error("--qwen-sampling requires Thinking Mode with --apply-chat-template")
     if benchmarks and {"HumanEval", "MBPP"}.intersection(benchmarks) and not args.confirm_run_code:
         parser.error("HumanEval and MBPP require --confirm-run-code and HF_ALLOW_CODE_EVAL=1")
     if args.source_only and args.source_report:
@@ -316,6 +335,8 @@ def main():
             {"repetition_penalty": args.repetition_penalty}
             if args.repetition_penalty is not None else None
         ),
+        qwen_sampling=args.qwen_sampling,
+        system_instruction=args.system_instruction,
     )
     rank = dist.get_rank() if dist.is_initialized() else 0
     dtype = torch.bfloat16 if args.device.startswith("cuda") else torch.float32
