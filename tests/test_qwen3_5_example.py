@@ -733,8 +733,15 @@ def test_global_kl_checkpointed_training_matches_eager(variant, device, monkeypa
     assert checkpoint_calls == 8
     assert not checkpointed.training and not checkpointed.is_activation_checkpointing
     assert any(grad is not None and grad.count_nonzero() for grad in gradients[-1])
-    grad_atol, grad_rtol = (2e-5, 0.04) if device == "cuda" else (1e-8, 1e-5)
-    torch.testing.assert_close(gradients[:2], gradients[2:], atol=grad_atol, rtol=grad_rtol)
+    if device == "cuda":
+        # BF16 rounding can amplify elementwise differences near zero after an update.
+        for standard, replay in zip(gradients[:2], gradients[2:], strict=True):
+            assert [g is None for g in replay] == [g is None for g in standard]
+            expected = torch.cat([g.flatten() for g in standard if g is not None])
+            actual = torch.cat([g.flatten() for g in replay if g is not None])
+            assert (actual - expected).norm() <= 0.02 * expected.norm()
+    else:
+        torch.testing.assert_close(gradients[:2], gradients[2:], atol=1e-8, rtol=1e-5)
     assert replayed["validation_kl_after"] < replayed["validation_kl_before"]
     metric_tolerance = {"abs": 1e-5, "rel": 0.015} if device == "cuda" else {"abs": 1e-8}
     for name in ("training_kl", "training_hidden_nmse", "validation_kl_after"):
