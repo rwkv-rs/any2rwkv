@@ -94,6 +94,7 @@ def _measure_model(
     fewshot_as_multiturn=False,
     enable_thinking=True,
     max_gen_toks=None,
+    gen_kwargs=None,
 ):
     thinking = apply_chat_template and enable_thinking
     if context_length is None:
@@ -130,6 +131,7 @@ def _measure_model(
             apply_chat_template=apply_chat_template,
             fewshot_as_multiturn=fewshot_as_multiturn,
             enable_thinking=enable_thinking,
+            gen_kwargs=gen_kwargs,
             prefill=prefill,
             likelihood_forward=partial(_likelihood_forward, model) if benchmarks else None,
             **benchmark_options,
@@ -160,6 +162,8 @@ def _measure_model(
                 report["evaluation"]["generation_batches"] = results["generation_batches"]
             if max_gen_toks is not None:
                 report["evaluation"]["max_gen_toks"] = max_gen_toks
+            if gen_kwargs:
+                report["evaluation"]["gen_kwargs"] = gen_kwargs
     if dataset_paths is not None:
         report["uncheatable_eval"] = run_uncheatable_eval(
             model,
@@ -194,6 +198,7 @@ def evaluate_qwen35(
     fewshot_as_multiturn=False,
     enable_thinking=True,
     max_gen_toks=None,
+    gen_kwargs=None,
 ):
     options = dict(
         tasks=tasks,
@@ -211,6 +216,7 @@ def evaluate_qwen35(
         fewshot_as_multiturn=fewshot_as_multiturn,
         enable_thinking=enable_thinking,
         max_gen_toks=max_gen_toks,
+        gen_kwargs=gen_kwargs,
     )
     before = _measure_model(source, source_tokenizer, **options)
     after = _measure_model(converted, converted_tokenizer or source_tokenizer, **options)
@@ -253,6 +259,9 @@ def main():
         "--max-gen-toks", type=int,
         help="Override the tasks' generation token budget (4096 in Thinking Mode by default)",
     )
+    parser.add_argument(
+        "--repetition-penalty", type=float, help="Set the generation repetition penalty",
+    )
     parser.add_argument("--stride", type=int)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
@@ -273,6 +282,8 @@ def main():
         parser.error("--samples-per-suite must be nonnegative")
     if args.max_gen_toks is not None and not 0 < args.max_gen_toks < args.context_length:
         parser.error("--max-gen-toks must be positive and less than --context-length")
+    if args.repetition_penalty is not None and not args.repetition_penalty > 0:
+        parser.error("--repetition-penalty must be positive")
     if benchmarks and {"HumanEval", "MBPP"}.intersection(benchmarks) and not args.confirm_run_code:
         parser.error("HumanEval and MBPP require --confirm-run-code and HF_ALLOW_CODE_EVAL=1")
     if args.source_only and args.source_report:
@@ -301,6 +312,10 @@ def main():
         fewshot_as_multiturn=args.fewshot_as_multiturn,
         enable_thinking=args.enable_thinking,
         max_gen_toks=args.max_gen_toks,
+        gen_kwargs=(
+            {"repetition_penalty": args.repetition_penalty}
+            if args.repetition_penalty is not None else None
+        ),
     )
     rank = dist.get_rank() if dist.is_initialized() else 0
     dtype = torch.bfloat16 if args.device.startswith("cuda") else torch.float32

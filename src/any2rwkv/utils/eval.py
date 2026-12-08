@@ -62,15 +62,28 @@ def _build_likelihood_requests(build, wrapper, **options):
         wrapper.chat_template_args = template_args
 
 
+def _build_mmlu_requests(build, **options):
+    options.update(
+        apply_chat_template=False, fewshot_as_multiturn=False,
+        chat_template=None, tokenizer_name="",
+    )
+    return build(**options)
+
+
 def _thinking_task_manager(manager, wrapper):
     class ThinkingTaskManager(manager):
         def load(self, task_list):
             loaded = super().load(task_list)
             for name, task in loaded["tasks"].items():
                 if task.OUTPUT_TYPE != "generate_until":
-                    task.build_all_requests = partial(
-                        _build_likelihood_requests, task.build_all_requests, wrapper,
-                    )
+                    if name.startswith("mmlu_"):
+                        task.build_all_requests = partial(
+                            _build_mmlu_requests, task.build_all_requests,
+                        )
+                    else:
+                        task.build_all_requests = partial(
+                            _build_likelihood_requests, task.build_all_requests, wrapper,
+                        )
                     continue
                 if name in {"humaneval_instruct", "mbpp_instruct"}:
                     from lm_eval.filters import build_filter_ensemble
