@@ -321,6 +321,62 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 chunks.append(chunk)
         return torch.cat(chunks, dim=3).flatten(1, 2).transpose(1, 2)
 
+    def _update_frontend_state_step(self, k, v, row_pos, previous):
+        """O(1) in-place single-token ring and sink update for inference decode."""
+        rows = torch.arange(len(row_pos), device=k.device)
+        k_step = k[:, 0].to(previous.win_k.dtype)
+        v_step = v[:, 0].to(previous.win_v.dtype)
+        if self.local_window:
+            slot = row_pos % self.local_window
+            previous.win_k[rows, :, slot] = k_step
+            previous.win_v[rows, :, slot] = v_step
+            previous.win_pos[rows, slot] = row_pos
+            if self.sink_tokens:
+                s_slot = row_pos.clamp(max=self.sink_tokens - 1)
+                in_sink = row_pos < self.sink_tokens
+                mask = in_sink[:, None, None]
+                previous.sink_k[rows, :, s_slot] = torch.where(
+                    mask, k_step, previous.sink_k[rows, :, s_slot],
+                )
+                previous.sink_v[rows, :, s_slot] = torch.where(
+                    mask, v_step, previous.sink_v[rows, :, s_slot],
+                )
+                previous.sink_pos[rows, s_slot] = torch.where(
+                    in_sink, row_pos, previous.sink_pos[rows, s_slot],
+                )
+        return HybridFrontendState(
+            row_pos + 1,
+            previous.sink_k,
+            previous.sink_v,
+            previous.sink_pos,
+            previous.win_k,
+            previous.win_v,
+            previous.win_pos,
+        )
+
+    def _local_attention_step(self, q, state, row_pos):
+        """Zero-copy single-token local window + sink attention using the updated ring buffer."""
+        q_step = q[:, 0].unflatten(1, (self.num_kv_heads, self.kv_groups)).to(state.win_k.dtype)
+        win_score = torch.matmul(q_step, state.win_k.transpose(-1, -2)).float() * self.attn_scaling
+        win_valid = (state.win_pos >= 0) & (row_pos[:, None] - state.win_pos < self.local_window)
+        win_score = win_score.masked_fill(~win_valid[:, None, None, :], -torch.inf)
+        if self.sink_tokens:
+            sink_score = (
+                torch.matmul(q_step, state.sink_k.transpose(-1, -2)).float() * self.attn_scaling
+            )
+            sink_valid = (
+                (state.sink_pos >= 0) & (state.sink_pos <= row_pos[:, None] - self.local_window)
+            )
+            sink_score = sink_score.masked_fill(~sink_valid[:, None, None, :], -torch.inf)
+            probs = torch.cat((sink_score, win_score), dim=-1).softmax(-1)
+            sink_w = probs[..., : self.sink_tokens].to(state.sink_v.dtype)
+            win_w = probs[..., self.sink_tokens :].to(state.win_v.dtype)
+            local = (torch.matmul(sink_w, state.sink_v) + torch.matmul(win_w, state.win_v)).float()
+        else:
+            win_w = win_score.softmax(-1).to(state.win_v.dtype)
+            local = torch.matmul(win_w, state.win_v).float()
+        return local.flatten(1, 2).unsqueeze(1)
+
     def _next_frontend_state(self, k, v, row_pos, count, previous):
         end = row_pos + count
         k, v = k.transpose(1, 2), v.transpose(1, 2)
@@ -386,12 +442,25 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         far = _readout_boundary(self, raw, r, write, value).unflatten(
             -1, (self.num_heads, self.head_size),
         )
+        step_fast = (
+            cache is not None
+            and previous is not None
+            and length == 1
+            and mask is None
+            and not torch.is_grad_enabled()
+        )
+        next_frontend = None
+        if step_fast:
+            next_frontend = self._update_frontend_state_step(k, v, row_pos, previous)
         if self.local_window:
-            local_grad = q.requires_grad or k.requires_grad or v.requires_grad
-            if previous is not None:
-                local_grad = local_grad or any(tensor.requires_grad for tensor in previous)
-            with torch.set_grad_enabled(torch.is_grad_enabled() and local_grad):
-                local = self._local_attention(q, k, v, pos, mask, previous)
+            if step_fast:
+                local = self._local_attention_step(q, next_frontend, row_pos)
+            else:
+                local_grad = q.requires_grad or k.requires_grad or v.requires_grad
+                if previous is not None:
+                    local_grad = local_grad or any(tensor.requires_grad for tensor in previous)
+                with torch.set_grad_enabled(torch.is_grad_enabled() and local_grad):
+                    local = self._local_attention(q, k, v, pos, mask, previous)
             alpha = self.far_router(hidden.to(self.far_router.weight)).float().sigmoid()
             alpha = (alpha * (pos >= self.local_window).unsqueeze(-1)).unsqueeze(-1)
             far = (1 - alpha) * local + alpha * far
@@ -405,8 +474,10 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             cache.update_layer(
                 self.layer_idx, next_shift, next_state, training=torch.is_grad_enabled(),
             )
-            cache.frontend_states[self.layer_idx] = self._next_frontend_state(
-                k, v, row_pos, count, previous,
+            cache.frontend_states[self.layer_idx] = (
+                next_frontend
+                if next_frontend is not None
+                else self._next_frontend_state(k, v, row_pos, count, previous)
             )
         if order is not None:
             out = out.masked_fill(~mask.unsqueeze(-1), 0)[rows, destination]
