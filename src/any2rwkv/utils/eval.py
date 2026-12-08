@@ -221,6 +221,16 @@ def run_lm_eval(
 
         wrapper._model_generate = generate_with_prefill
 
+    if likelihood_forward is not None and dist.is_initialized():
+        generate_batch = wrapper._model_generate
+        rank = dist.get_rank()
+
+        def trace_generation(context, **options):
+            print(f"Rank {rank} generation batch {context.shape[0]} prompts", flush=True)
+            return generate_batch(context, **options)
+
+        wrapper._model_generate = trace_generation
+
     def evaluate():
         if not benchmarks:
             return simple_evaluate(
