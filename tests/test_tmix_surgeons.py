@@ -389,6 +389,9 @@ def test_gqa_frontend_preserves_exact_prefix_and_shared_projections():
         assert getattr(target, f"x_{name}").count_nonzero() == 0
     for name in ("q_norm", "k_norm"):
         assert torch.equal(getattr(target, name).weight, getattr(source, name).weight)
+    assert target.num_kv_heads == source.config.num_key_value_heads < target.num_heads
+    assert torch.equal(target.k_proj.weight, source.k_proj.weight)
+    assert torch.equal(target.v_proj.weight, source.v_proj.weight)
     assert torch.equal(target.o_proj.weight, source.o_proj.weight)
     assert state.reports[0].metrics["frontend_far_fit_tokens"] > 0
     assert target.far_router.weight.count_nonzero() > 0

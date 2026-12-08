@@ -485,12 +485,16 @@ def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
 
 def _fit_frontend(source, target, hidden, scaffold, *, dynamic_init, min_recall):
     heads, kv_heads, width = _geometry(source)
-    repeats = heads // kv_heads
+    if target.num_kv_heads % kv_heads:
+        raise ValueError("GQA frontend num_kv_heads must be a multiple of source kv_heads")
+    group_repeats = target.num_kv_heads // kv_heads
     weight = source.q_proj.weight.unflatten(0, (heads, -1))
     target.r_proj.weight.copy_(weight[:, :width].flatten(0, 1))
     for name in ("k_proj", "v_proj"):
         original = getattr(source, name).weight.unflatten(0, (kv_heads, width))
-        getattr(target, name).weight.copy_(original.repeat_interleave(repeats, 0).flatten(0, 1))
+        getattr(target, name).weight.copy_(
+            original.repeat_interleave(group_repeats, 0).flatten(0, 1)
+        )
     target.o_proj.weight.copy_(source.o_proj.weight)
     if _gated(source):
         channels = heads * width
@@ -1066,7 +1070,10 @@ def evaluate_gqa_recall(
     device, width, heads = attn.w0.device, attn.head_size, attn.num_heads
     metrics = {}
     read_weights = attn.r_proj.weight.float().reshape(heads, width, -1)
-    key_weights = attn.k_proj.weight.float().reshape_as(read_weights)
+    kv_heads = getattr(attn, "num_kv_heads", heads)
+    key_weights = attn.k_proj.weight.float().reshape(kv_heads, width, -1)
+    if kv_heads != heads:
+        key_weights = key_weights.repeat_interleave(heads // kv_heads, dim=0)
     r_k = attn.r_k.float()
     if isinstance(attn, GaugeRwkvAttention):
         r_k = r_k * attn.r_scale
@@ -1212,7 +1219,9 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         if self.frontend_kwargs:
             if cfg.tmix_hidden_size != heads * width or cfg.head_size != width:
                 raise ValueError("The GQA frontend requires one bank with the source head geometry")
-            frontend = self.frontend_kwargs | {"attn_scaling": source.scaling}
+            frontend = {"num_kv_heads": kv_heads} | self.frontend_kwargs | {
+                "attn_scaling": source.scaling,
+            }
             target = HybridFrontendRwkvAttention(cfg, idx, **frontend).to(source.q_proj.weight)
             for name, parameter in target.named_parameters():
                 if name not in {"g1", "g2"} and not name.endswith("_proj.weight"):
