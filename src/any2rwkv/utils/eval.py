@@ -9,6 +9,7 @@ from functools import partial
 from numbers import Real
 from pathlib import Path
 from statistics import fmean
+from time import perf_counter
 from types import SimpleNamespace
 
 import torch
@@ -25,6 +26,11 @@ STANDARD_BENCHMARKS = {
     "MATH-500": ("minerva_math500", "math_verify", "none"),
     "HumanEval": ("humaneval", "pass@1", "create_test"),
     "MBPP": ("mbpp", "pass_at_1", "none"),
+}
+CHAT_BENCHMARKS = STANDARD_BENCHMARKS | {
+    "MMLU-Pro": ("mmlu_pro", "exact_match", "custom-extract"),
+    "HumanEval": ("humaneval_instruct", "pass@1", "create_test"),
+    "MBPP": ("mbpp_instruct", "pass_at_1", "extract_code"),
 }
 
 
@@ -45,10 +51,10 @@ def _suite_samples(tasks, size, seed):
     return {name: sorted(indices) for name, indices in sorted(samples.items())}
 
 
-def _benchmark_scores(results, plans):
+def _benchmark_scores(results, plans, benchmarks=STANDARD_BENCHMARKS):
     scores = {}
     for suite, plan in plans.items():
-        _, metric, filter_name = STANDARD_BENCHMARKS[suite]
+        _, metric, filter_name = benchmarks[suite]
         values, documents = [], {}
         for name, indices in plan.items():
             selected = [
@@ -96,8 +102,13 @@ def _evaluate_distributed(wrapper, evaluate):
                 worker = index % size
             parts[worker].append(request.args)
             positions[worker].append(index)
-        work.append({"method": method, "requests_per_rank": [len(part) for part in parts]})
+        start = perf_counter()
         _, results = exchange([(method, part) for part in parts])
+        work.append({
+            "method": method,
+            "requests_per_rank": [len(part) for part in parts],
+            "seconds": perf_counter() - start,
+        })
         responses = [None] * len(requests)
         for indices, values in zip(positions, results, strict=True):
             for index, value in zip(indices, values, strict=True):
@@ -190,6 +201,11 @@ def run_lm_eval(
     limit=None,
     device=None,
     max_length=None,
+    max_gen_toks=None,
+    apply_chat_template=False,
+    fewshot_as_multiturn=False,
+    enable_thinking=False,
+    gen_kwargs=None,
     prefill=None,
     likelihood_forward=None,
     benchmarks=(),
@@ -200,6 +216,11 @@ def run_lm_eval(
     """Evaluate a checkpoint or live transformers model with EleutherAI HFLM."""
     if samples_per_suite is not None and samples_per_suite < 0:
         raise ValueError("Benchmark sample size must be nonnegative")
+    if max_gen_toks is not None:
+        if max_gen_toks <= 0:
+            raise ValueError("max_gen_toks must be positive")
+        if max_length is not None and max_length <= max_gen_toks:
+            raise ValueError("max_length must be greater than max_gen_toks")
     try:
         from lm_eval import simple_evaluate
         from lm_eval.models.huggingface import HFLM
@@ -213,8 +234,34 @@ def run_lm_eval(
         key: value for key, value in {"device": device, "max_length": max_length}.items()
         if value is not None
     }
+    if apply_chat_template:
+        options["chat_template_args"] = {"enable_thinking": enable_thinking}
+    if max_gen_toks is not None:
+        if isinstance(gen_kwargs, str):
+            from lm_eval.utils import simple_parse_args_string
+
+            gen_kwargs = simple_parse_args_string(gen_kwargs)
+        gen_kwargs = dict(gen_kwargs or {}, max_gen_toks=max_gen_toks)
+
+        class BudgetedHFLM(HFLM):
+            # HFLM exposes a read-only default and forwards unknown model kwargs.
+            def __init__(self, *, max_gen_toks, **model_options):
+                self._max_gen_toks = max_gen_toks
+                super().__init__(**model_options)
+
+            @property
+            def max_gen_toks(self):
+                return self._max_gen_toks
+
+        HFLM = BudgetedHFLM
+        options["max_gen_toks"] = max_gen_toks
     wrapper = HFLM(
         pretrained=model, tokenizer=tokenizer, backend="causal", batch_size=batch_size, **options
+    )
+    if gen_kwargs is not None:
+        kwargs["gen_kwargs"] = gen_kwargs
+    kwargs.update(
+        apply_chat_template=apply_chat_template, fewshot_as_multiturn=fewshot_as_multiturn,
     )
     if likelihood_forward is not None:
         wrapper._loglikelihood_tokens = partial(
@@ -239,8 +286,16 @@ def run_lm_eval(
         rank = dist.get_rank()
 
         def trace_generation(context, **options):
-            print(f"Rank {rank} generation batch {context.shape[0]} prompts", flush=True)
-            return generate_batch(context, **options)
+            batch, prompt_width = context.shape
+            budget = options["max_length"] - prompt_width
+            start = perf_counter()
+            print(f"Rank {rank} generation batch {batch} prompts", flush=True)
+            tokens = generate_batch(context, **options)
+            print(
+                f"Rank {rank} generated {tokens.shape[1] - prompt_width}/{budget} steps "
+                f"for {batch} prompts in {perf_counter() - start:.3f}s", flush=True,
+            )
+            return tokens
 
         wrapper._model_generate = trace_generation
 
@@ -254,9 +309,15 @@ def run_lm_eval(
         if tasks or limit is not None:
             raise ValueError("Benchmark suites require no explicit tasks or task limit")
         manager = TaskManager()
+        definitions = CHAT_BENCHMARKS if apply_chat_template else STANDARD_BENCHMARKS
         plans, selected_tasks = {}, {}
         for suite in benchmarks:
-            suite_tasks = manager.load([STANDARD_BENCHMARKS[suite][0]])["tasks"]
+            name = definitions[suite][0]
+            suite_tasks = manager.load([name])["tasks"]
+            if name == "humaneval_instruct":
+                # Its assistant prefix and code filter handle Markdown, but the
+                # inherited completion stops can cut off valid Python code.
+                suite_tasks[name].set_config("generation_kwargs", {"until": []}, update=True)
             plan = _suite_samples(suite_tasks, samples_per_suite, sample_seed)
             plans[suite] = plan
             selected_tasks.update({name: suite_tasks[name] for name in plan})
@@ -270,7 +331,7 @@ def run_lm_eval(
             bootstrap_iters=0,
             **kwargs,
         )
-        result["benchmarks"] = _benchmark_scores(result, plans)
+        result["benchmarks"] = _benchmark_scores(result, plans, definitions)
         return result
 
     if dist.is_initialized() and dist.get_world_size() > 1:

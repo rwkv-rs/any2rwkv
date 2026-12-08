@@ -28,12 +28,12 @@ from any2rwkv.tmix.gqa2rwkv import exact_gqa_attention
 from any2rwkv.utils import DistillConfig
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.eval import (
-    STANDARD_BENCHMARKS,
     _benchmark_scores,
     _evaluate_distributed,
     _suite_samples,
     compare_benchmarks,
     compare_eval_reports,
+    run_lm_eval,
     run_uncheatable_eval,
 )
 from any2rwkv.utils.protocols import distill_parameter_groups, fit_outputs
@@ -1483,8 +1483,9 @@ def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):
         calls.append(kwargs)
         return kwargs["pretrained"]
 
-    def simple_evaluate(*, model, tasks, num_fewshot, limit):
+    def simple_evaluate(*, model, tasks, num_fewshot, limit, **kwargs):
         assert tasks == ["hellaswag"] and num_fewshot == 3 and limit == 2
+        assert kwargs == {"apply_chat_template": False, "fewshot_as_multiturn": False}
         return {"results": {"hellaswag": {"acc,none": model}}}
 
     lm_eval.simple_evaluate = simple_evaluate
@@ -1499,44 +1500,72 @@ def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):
     assert comparison["metrics"]["lm_eval/hellaswag/acc,none"]["delta"] == -0.25
 
 
-def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch):
+@pytest.mark.parametrize("chat", [False, True])
+def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch, chat):
     import sys
     from types import ModuleType
 
     from examples.qwen3_5.eval import evaluate_qwen35
 
-    name = "leaderboard_mmlu_pro"
+    task_name, metric, filter_name = (
+        ("mmlu_pro", "exact_match", "custom-extract")
+        if chat else ("leaderboard_mmlu_pro", "acc", "none")
+    )
+    name = "mmlu_pro_math" if chat else task_name
     task = SimpleNamespace(eval_docs=range(7))
-    assert STANDARD_BENCHMARKS["MMLU-Pro"] == (name, "acc", "none")
     lm_eval = ModuleType("lm_eval")
     huggingface = ModuleType("lm_eval.models.huggingface")
     tasks = ModuleType("lm_eval.tasks")
 
     class TaskManager:
         def load(self, names):
-            assert names == [name]
+            assert names == [task_name]
             return {"tasks": {name: task}}
+
+    class HFLM:
+        def __init__(self, *, pretrained, max_length, **kwargs):
+            assert max_length == (8192 if chat else 2048)
+            template_args = {"enable_thinking": False} if chat else None
+            assert kwargs.get("chat_template_args") == template_args
+            self.score = pretrained
 
     def simple_evaluate(*, model, tasks, samples, num_fewshot, **kwargs):
         assert tasks == [task]
         assert samples == {name: list(task.eval_docs)}
         assert num_fewshot is None
         assert callable(model._loglikelihood_tokens)
+        assert kwargs["apply_chat_template"] is chat
+        assert kwargs["fewshot_as_multiturn"] is chat
+        if chat:
+            assert model.max_gen_toks == 4096
+            assert kwargs["gen_kwargs"] == {"max_gen_toks": 4096}
+        else:
+            assert "gen_kwargs" not in kwargs
         return {
             "results": {},
             "samples": {name: [
-                {"doc_id": doc, "doc_hash": str(doc), "filter": "none", "acc": model.score}
+                {"doc_id": doc, "doc_hash": str(doc), "filter": filter_name, metric: model.score}
                 for doc in samples[name]
             ]},
         }
 
     lm_eval.simple_evaluate = simple_evaluate
-    huggingface.HFLM = lambda **kwargs: SimpleNamespace(score=kwargs["pretrained"])
+    huggingface.HFLM = HFLM
     tasks.TaskManager = TaskManager
     monkeypatch.setitem(sys.modules, "lm_eval", lm_eval)
     monkeypatch.setitem(sys.modules, "lm_eval.models.huggingface", huggingface)
     monkeypatch.setitem(sys.modules, "lm_eval.tasks", tasks)
-    result = evaluate_qwen35(0.75, 0.5, benchmarks=("MMLU-Pro",), samples_per_suite=0)
+    options = dict(
+        apply_chat_template=True, fewshot_as_multiturn=True, max_gen_toks=4096, context_length=8192,
+    ) if chat else {}
+    result = evaluate_qwen35(0.75, 0.5, benchmarks=("MMLU-Pro",), samples_per_suite=0, **options)
     score = result["benchmarks"]["MMLU-Pro"]
     assert score["count"] == len(task.eval_docs)
     assert score["source"] == 0.75 and score["converted"] == 0.5
+
+
+def test_evaluation_requires_room_for_prompt_and_generation():
+    with pytest.raises(ValueError, match="max_length must be greater than max_gen_toks"):
+        run_lm_eval("checkpoint", max_length=4096, max_gen_toks=4096)
+    with pytest.raises(ValueError, match="max_gen_toks must be positive"):
+        run_lm_eval("checkpoint", max_gen_toks=0)
