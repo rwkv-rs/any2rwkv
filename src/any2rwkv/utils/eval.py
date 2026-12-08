@@ -19,6 +19,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 DEFAULT_UNCHEATABLE_PATH = Path.home() / "Projects/MachineLearning/uncheatable-eval"
 STANDARD_BENCHMARKS = {
     "MMLU": ("mmlu", "acc", "none"),
+    "MMLU-Pro": ("leaderboard_mmlu_pro", "acc", "none"),
     "C-Eval": ("ceval-valid", "acc", "none"),
     "GSM8K": ("gsm8k_cot", "exact_match", "flexible-extract"),
     "MATH-500": ("minerva_math500", "math_verify", "none"),
@@ -28,6 +29,10 @@ STANDARD_BENCHMARKS = {
 
 
 def _suite_samples(tasks, size, seed):
+    if size is None or size == 0:
+        return {name: list(range(len(task.eval_docs))) for name, task in sorted(tasks.items())}
+    if size < 0:
+        raise ValueError("Benchmark sample size must be nonnegative")
     population = [
         (name, index)
         for name, task in sorted(tasks.items())
@@ -128,6 +133,8 @@ def run_lm_eval(
     **kwargs,
 ):
     """Evaluate a checkpoint or live transformers model with EleutherAI HFLM."""
+    if samples_per_suite is not None and samples_per_suite < 0:
+        raise ValueError("Benchmark sample size must be nonnegative")
     try:
         from lm_eval import simple_evaluate
         from lm_eval.models.huggingface import HFLM
@@ -165,8 +172,8 @@ def run_lm_eval(
             )
         from lm_eval.tasks import TaskManager
 
-        if tasks or limit is not None or samples_per_suite < 1:
-            raise ValueError("Sampled suites require a positive sample size and no task limit")
+        if tasks or limit is not None:
+            raise ValueError("Benchmark suites require no explicit tasks or task limit")
         manager = TaskManager()
         plans, selected_tasks = {}, {}
         for suite in benchmarks:

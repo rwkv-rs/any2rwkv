@@ -177,7 +177,8 @@ def main():
         "--benchmarks", nargs="*", choices=STANDARD_BENCHMARKS,
         help="Run the standard suites. MATH-500 uses the lm-eval math extra.",
     )
-    parser.add_argument("--samples-per-suite", type=int, default=500)
+    parser.add_argument("--samples-per-suite", type=int, default=500,
+                        help="Questions per suite (0 evaluates every question)")
     parser.add_argument("--sample-seed", type=int, default=42)
     parser.add_argument("--confirm-run-code", action="store_true")
     parser.add_argument("--source-only", action="store_true")
@@ -197,6 +198,8 @@ def main():
         parser.error("Provide --benchmarks, --tasks, or --uncheatable")
     if benchmarks and (args.tasks or args.limit is not None):
         parser.error("--benchmarks uses --samples-per-suite instead of --tasks or --limit")
+    if args.samples_per_suite < 0:
+        parser.error("--samples-per-suite must be nonnegative")
     if benchmarks and {"HumanEval", "MBPP"}.intersection(benchmarks) and not args.confirm_run_code:
         parser.error("HumanEval and MBPP require --confirm-run-code and HF_ALLOW_CODE_EVAL=1")
     if args.source_only and args.source_report:
@@ -228,7 +231,7 @@ def main():
         if args.source_report:
             before = json.loads(args.source_report.read_text()) if rank == 0 else None
         else:
-            source = load_source(args.source, dtype=dtype).to(args.device)
+            source = load_source(args.source, dtype=dtype, device=args.device).to(args.device)
             before = _measure_model(source, AutoTokenizer.from_pretrained(args.source), **options)
             del source
             if rank == 0:
@@ -236,9 +239,13 @@ def main():
                 (args.output / "source_eval.json").write_text(json.dumps(before, indent=2) + "\n")
         if args.source_only:
             return
+        load_options = {}
         if dtype == torch.bfloat16:
             torch.cuda.empty_cache()
-        converted = Qwen35RWKVForCausalLM.from_pretrained(args.converted, dtype=None)
+            load_options.update(device_map={"": args.device}, low_cpu_mem_usage=True)
+        converted = Qwen35RWKVForCausalLM.from_pretrained(
+            args.converted, dtype=None, **load_options,
+        )
         converted.to(args.device)
         if dtype == torch.bfloat16:
             apply_mixed_precision(converted)

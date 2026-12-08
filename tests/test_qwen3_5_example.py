@@ -27,6 +27,7 @@ from any2rwkv.tmix.base import rwkv_reference
 from any2rwkv.utils import DistillConfig
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.eval import (
+    STANDARD_BENCHMARKS,
     _benchmark_scores,
     _evaluate_distributed,
     _suite_samples,
@@ -39,7 +40,7 @@ from examples.qwen3_5.convert import (
     _CmixLoRALinear,
     _downstream_norm_block_loss,
     _load_calibration_tokens,
-    _restore_source_gdn_precision,
+    _load_global_kl_target,
     _training_batches,
     convert_qwen35,
     global_kl_polish,
@@ -94,7 +95,7 @@ def test_distillation_projection_and_decay_learning_rates():
     )
 
 
-def tiny_qwen(variant, *, layers=2):
+def tiny_qwen(variant, *, layers=2, tied=None):
     width, k_heads, v_heads, q_heads, kv_heads = {
         "2b": (256, 2, 2, 1, 1),
         "27b": (96, 2, 6, 3, 1),
@@ -128,7 +129,7 @@ def tiny_qwen(variant, *, layers=2):
             linear_key_head_dim=128,
             linear_value_head_dim=128,
             linear_conv_kernel_dim=4,
-            tie_word_embeddings=variant == "2b",
+            tie_word_embeddings=variant == "2b" if tied is None else tied,
             bos_token_id=1,
             eos_token_id=2,
             pad_token_id=0,
@@ -339,6 +340,38 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device):
     assert (bucketed.frontend_states[1].win_pos[0] == -1).all()
 
 
+@pytest.mark.parametrize(("variant", "q_heads", "kv_heads"), [("27b", 24, 4), ("35b", 16, 2)])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@torch.no_grad()
+def test_large_variant_gqa_padded_cache(variant, q_heads, kv_heads, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("FlashRWKV2 requires CUDA")
+    torch.manual_seed(42)
+    source_config = tiny_qwen(variant).config
+    source_config.num_attention_heads = q_heads
+    source_config.num_key_value_heads = kv_heads
+    config = Qwen35RWKVConfig(
+        source_config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
+        gqa_local_window=8, gqa_sink_tokens=2,
+    )
+    model = Qwen35RWKVForCausalLM(config).eval().to(device)
+    if device == "cuda":
+        apply_mixed_precision(model)
+    padded = torch.tensor([[3, 4, 5, 6, 7], [0, 0, 0, 0, 8], [0, 0, 5, 6, 9]], device=device)
+    mask = padded.ne(0)
+    cache = _flash_prefill(model, padded, mask)
+    state = cache.frontend_states[1]
+    assert state.sink_k.shape == (3, kv_heads, 2, 256)
+    assert state.win_v.shape == (3, kv_heads, 8, 256)
+    logits = model(padded[:, -1:], cache=cache).logits
+    expected = torch.cat([
+        model(row[active][None], use_cache=False).logits[:, -1:]
+        for row, active in zip(padded, mask, strict=True)
+    ])
+    atol, rtol = (0.025, 0.06) if device == "cuda" else (1e-5, 1e-4)
+    torch.testing.assert_close(logits.float(), expected.float(), atol=atol, rtol=rtol)
+
+
 def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
     torch.manual_seed(73)
     config = Qwen35RWKVConfig(
@@ -380,21 +413,70 @@ def test_restore_source_gdn_precision_survives_reload(tmp_path):
     gdn = source.model.layers[0].linear_attn
     with torch.no_grad():
         gdn.norm.weight.fill_(1.001)
-    target = Qwen35RWKVForCausalLM(Qwen35RWKVConfig(source.config, keep_gdn=True))
-    target.model.layers[0].tmix.load_state_dict(gdn.state_dict())
-    apply_mixed_precision(target)
-    assert target.model.layers[0].tmix.norm.weight.dtype == torch.bfloat16
-    _restore_source_gdn_precision(source, target)
-    apply_mixed_precision(target)
-    target.save_pretrained(tmp_path)
-
-    restored = Qwen35RWKVForCausalLM.from_pretrained(tmp_path, dtype=None)
+    source.save_pretrained(tmp_path / "source")
+    target, _ = convert_qwen35(source, keep_gdn=True)
+    apply_mixed_precision(target).save_pretrained(tmp_path / "converted")
+    teacher = load_source(
+        tmp_path / "source", dtype=torch.bfloat16, preserve_gdn_precision=True,
+    )
+    target = _load_global_kl_target(
+        tmp_path / "converted", teacher, "cpu", torch.bfloat16, restore_gdn=True,
+    )
+    assert target.model.layers[0].tmix is teacher.model.layers[0].linear_attn
+    target.save_pretrained(tmp_path / "restored")
+    restored = Qwen35RWKVForCausalLM.from_pretrained(tmp_path / "restored", dtype=None)
     mixer = restored.model.layers[0].tmix
     for name in ("A_log", "norm.weight"):
-        actual, original = mixer.get_parameter(name), gdn.get_parameter(name)
+        actual = mixer.get_parameter(name)
+        original = teacher.model.layers[0].linear_attn.get_parameter(name)
         assert actual.dtype == original.dtype == torch.float32
         assert torch.equal(actual, original)
     assert mixer.in_proj_qkv.weight.dtype == torch.bfloat16
+    assert mixer.norm.weight[0].item() == pytest.approx(1.001)
+
+
+@pytest.mark.parametrize("variant", ["27b", "35b"])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_global_kl_loads_shared_frozen_weights(variant, sharded, tmp_path):
+    torch.manual_seed(42)
+    source = tiny_qwen(variant, tied=variant == "27b")
+    target, _ = convert_qwen35(
+        source, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True, gqa_local_window=8,
+    )
+    saved = apply_mixed_precision(deepcopy(target))
+    source.bfloat16()
+    changed_moe = sharded and variant == "35b"
+    with torch.no_grad():
+        saved.model.norm.weight.add_(0.001)
+        if changed_moe:
+            saved.model.layers[0].mlp.shared_expert.up_proj.weight.add_(0.01)
+    saved.save_pretrained(tmp_path, max_shard_size="200KB" if sharded else "5GB")
+    assert (tmp_path / "model.safetensors.index.json").exists() == sharded
+
+    before = {name: value.clone() for name, value in source.state_dict().items()}
+    loaded = _load_global_kl_target(tmp_path, source, "cpu", torch.bfloat16)
+    assert loaded.model.embed_tokens is source.model.embed_tokens
+    assert loaded.lm_head is source.lm_head
+    assert (loaded.lm_head.weight is loaded.model.embed_tokens.weight) == (variant == "27b")
+    assert loaded.model.norm is not source.model.norm
+    assert loaded.model.norm.weight.dtype == torch.float32
+    for index, (layer, teacher) in enumerate(zip(loaded.model.layers, source.model.layers)):
+        assert layer.input_layernorm is not teacher.input_layernorm
+        assert layer.post_attention_layernorm is not teacher.post_attention_layernorm
+        if index == 0 and changed_moe:
+            assert layer.mlp is not teacher.mlp
+            assert layer.mlp.experts.down_proj is teacher.mlp.experts.down_proj
+        else:
+            assert layer.mlp is teacher.mlp
+    assert loaded.model.layers[0].tmix is source.model.layers[0].linear_attn
+    for name, value in loaded.state_dict().items():
+        torch.testing.assert_close(value, saved.state_dict()[name], rtol=0, atol=0)
+
+    ids = torch.randint(3, 31, (4, 12))
+    report = global_kl_polish(source, loaded, ids[:2], validation_ids=ids[2:], steps=1)
+    assert math.isfinite(report["training_kl"][0])
+    for name, value in source.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
 
 
 @torch.no_grad()
@@ -598,6 +680,65 @@ def test_global_kl_initializes_gqa_spectrum_and_can_train_on_kl_alone():
     assert result["validation_history"][0]["gqa_w0"][1]["changed_channels"] > 0
     assert result["training_hidden_nmse"] == []
     assert math.isfinite(result["validation_hidden_nmse_after"])
+
+
+@pytest.mark.parametrize("variant", ["27b", "35b"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_global_kl_checkpointed_training_matches_eager(variant, device, monkeypatch):
+    import transformers.modeling_utils as modeling_utils
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("FlashRWKV2 requires CUDA")
+    torch.manual_seed(42)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    source = tiny_qwen(variant, layers=4).to(device, dtype=dtype)
+    ids = torch.randint(3, 31, (2, 12))
+    eager, _ = convert_qwen35(
+        source, calibration_ids=ids, keep_gdn=True, gqa_qk_norm=True,
+        gqa_rope=True, gqa_local_window=8, device=device,
+    )
+    checkpointed = deepcopy(eager)
+    checkpoint_calls = 0
+    checkpoint = modeling_utils.checkpoint
+
+    def count_checkpoint(function, *args, **kwargs):
+        nonlocal checkpoint_calls
+        checkpoint_calls += 1
+        assert kwargs["use_reentrant"] is False
+        return checkpoint(function, *args, **kwargs)
+
+    gradients = []
+    step = torch.optim.AdamW.step
+
+    def capture_gradients(optimizer, *args, **kwargs):
+        gradients.append([
+            None if p.grad is None else p.grad.clone()
+            for group in optimizer.param_groups for p in group["params"]
+        ])
+        return step(optimizer, *args, **kwargs)
+
+    def check_mode(module, *args):
+        assert module.training == torch.is_grad_enabled()
+        assert not source.training
+
+    monkeypatch.setattr(modeling_utils, "checkpoint", count_checkpoint)
+    monkeypatch.setattr(torch.optim.AdamW, "step", capture_gradients)
+    options = dict(validation_ids=ids, steps=2, lr=5e-5, hidden_weight=0.01)
+    ordinary = global_kl_polish(source, eager, ids, **options)
+    assert checkpoint_calls == 0
+    with checkpointed.model.register_forward_pre_hook(check_mode):
+        replayed = global_kl_polish(
+            source, checkpointed, ids, gradient_checkpointing=True, **options,
+        )
+    assert checkpoint_calls == 8
+    assert not checkpointed.training and not checkpointed.is_activation_checkpointing
+    assert any(grad is not None and grad.count_nonzero() for grad in gradients[-1])
+    grad_atol, grad_rtol = (2e-5, 0.04) if device == "cuda" else (1e-8, 1e-5)
+    torch.testing.assert_close(gradients[:2], gradients[2:], atol=grad_atol, rtol=grad_rtol)
+    assert replayed["validation_kl_after"] < replayed["validation_kl_before"]
+    metric_tolerance = {"abs": 1e-5, "rel": 0.015} if device == "cuda" else {"abs": 1e-8}
+    for name in ("training_kl", "training_hidden_nmse", "validation_kl_after"):
+        assert replayed[name] == pytest.approx(ordinary[name], **metric_tolerance)
 
 
 @pytest.mark.parametrize(
@@ -908,15 +1049,33 @@ def test_global_kl_frontend_native_weights_use_projection_lr_scale(monkeypatch):
     monkeypatch.setattr(
         "examples.qwen3_5.convert._gqa_recall", lambda *_, **__: {"recall_1024_hit_at_1": 1.0},
     )
-    result = global_kl_polish(
-        source, target, ids[:2], validation_ids=ids[:2], steps=1, lr=1e-3,
-        projection_lr_scale=0.0, hidden_weight=0.0, min_gqa_recall=0.90,
-    )
+    frozen = {
+        "g1", "g2", "q_norm.weight", "k_norm.weight", "r_proj.weight", "k_proj.weight",
+        "v_proj.weight", "o_proj.weight", "x_r", "x_k", "x_v", "x_g", "w0", "w1", "w2",
+    }
+    optimizer_counts = []
+    original_step = torch.optim.AdamW.step
+
+    def check_optimizer(optimizer, *args, **kwargs):
+        assert all(group["lr"] > 0 for group in optimizer.param_groups)
+        optimizer_counts.append(sum(len(group["params"]) for group in optimizer.param_groups))
+        result = original_step(optimizer, *args, **kwargs)
+        assert 0 < len(optimizer.state) <= optimizer_counts[-1]
+        return result
+
+    def check_frozen(*_):
+        if torch.is_grad_enabled():
+            assert {name for name, p in mixer.named_parameters() if not p.requires_grad} == frozen
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", check_optimizer)
+    with target.model.register_forward_pre_hook(check_frozen):
+        result = global_kl_polish(
+            source, target, ids[:2], validation_ids=ids[:2], steps=1, lr=1e-3,
+            projection_lr_scale=0.0, gqa_decay_lr_scale=0.0, hidden_weight=0.0, min_gqa_recall=0.90,
+        )
     assert result["accepted"]
-    for name in (
-        "g1", "g2", "q_norm.weight", "k_norm.weight", "r_proj.weight", "o_proj.weight",
-        "x_r", "x_k", "x_v", "x_g",
-    ):
+    assert optimizer_counts == [len(before) - len(frozen)]
+    for name in frozen:
         assert torch.equal(mixer.get_parameter(name), before[name]), name
     assert not torch.equal(mixer.far_router.weight, before["far_router.weight"])
 
@@ -1050,6 +1209,10 @@ def test_sampled_benchmarks_pair_questions_and_compute_macro_average():
     assert sum(map(len, plan.values())) == 5
     assert plan == _suite_samples(dict(reversed(list(tasks.items()))), 5, 42)
     assert sum(map(len, _suite_samples(tasks, 500, 42).values())) == 12
+    for size in (0, None):
+        assert _suite_samples(tasks, size, 42) == {name: list(range(6)) for name in tasks}
+    with pytest.raises(ValueError, match="nonnegative"):
+        _suite_samples(tasks, -1, 42)
     before = {"MMLU": {"score": 0.5, "count": 1, "documents": {"task_a": {"0": "hash"}}}}
     after = {"MMLU": before["MMLU"] | {"score": 0.48}}
     results = compare_benchmarks(before, after)
@@ -1171,7 +1334,8 @@ def test_cuda_flashrwkv2_cache(wkv_mode):
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_mixed_precision_checkpoint_and_cache(device, tmp_path):
+@pytest.mark.parametrize("sharded", [False, True])
+def test_mixed_precision_checkpoint_and_cache(device, sharded, tmp_path):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("FlashRWKV2 requires CUDA")
     torch.manual_seed(47)
@@ -1181,8 +1345,14 @@ def test_mixed_precision_checkpoint_and_cache(device, tmp_path):
     mixer = model.model.layers[1].tmix
     with torch.no_grad():
         mixer.w0.fill_(-4.001)
-    model.save_pretrained(tmp_path)
-    restored = Qwen35RWKVForCausalLM.from_pretrained(tmp_path, dtype=None).to(device)
+    model.save_pretrained(tmp_path, max_shard_size="200KB" if sharded else "5GB")
+    load_options = (
+        {"device_map": {"": device}, "low_cpu_mem_usage": True} if device == "cuda" else {}
+    )
+    restored = apply_mixed_precision(
+        Qwen35RWKVForCausalLM.from_pretrained(tmp_path, dtype=None, **load_options),
+    )
+    assert restored.device == model.device
     for name, tensor in model.state_dict().items():
         assert restored.state_dict()[name].dtype == tensor.dtype, name
     restored_mixer = restored.model.layers[1].tmix
@@ -1233,3 +1403,45 @@ def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):
     assert [call["pretrained"] for call in calls] == [0.75, 0.5]
     assert all("max_length" not in call for call in calls)
     assert comparison["metrics"]["lm_eval/hellaswag/acc,none"]["delta"] == -0.25
+
+
+def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from examples.qwen3_5.eval import evaluate_qwen35
+
+    name = "leaderboard_mmlu_pro"
+    task = SimpleNamespace(eval_docs=range(7))
+    assert STANDARD_BENCHMARKS["MMLU-Pro"] == (name, "acc", "none")
+    lm_eval = ModuleType("lm_eval")
+    huggingface = ModuleType("lm_eval.models.huggingface")
+    tasks = ModuleType("lm_eval.tasks")
+
+    class TaskManager:
+        def load(self, names):
+            assert names == [name]
+            return {"tasks": {name: task}}
+
+    def simple_evaluate(*, model, tasks, samples, num_fewshot, **kwargs):
+        assert tasks == [task]
+        assert samples == {name: list(task.eval_docs)}
+        assert num_fewshot is None
+        return {
+            "results": {},
+            "samples": {name: [
+                {"doc_id": doc, "doc_hash": str(doc), "filter": "none", "acc": model}
+                for doc in samples[name]
+            ]},
+        }
+
+    lm_eval.simple_evaluate = simple_evaluate
+    huggingface.HFLM = lambda **kwargs: kwargs["pretrained"]
+    tasks.TaskManager = TaskManager
+    monkeypatch.setitem(sys.modules, "lm_eval", lm_eval)
+    monkeypatch.setitem(sys.modules, "lm_eval.models.huggingface", huggingface)
+    monkeypatch.setitem(sys.modules, "lm_eval.tasks", tasks)
+    result = evaluate_qwen35(0.75, 0.5, benchmarks=("MMLU-Pro",), samples_per_suite=0)
+    score = result["benchmarks"]["MMLU-Pro"]
+    assert score["count"] == len(task.eval_docs)
+    assert score["source"] == 0.75 and score["converted"] == 0.5

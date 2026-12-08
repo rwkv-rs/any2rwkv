@@ -5,9 +5,11 @@ import hashlib
 import json
 import math
 import os
+from collections import defaultdict
 from copy import copy, deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
+from re import escape
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -17,7 +19,7 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from torch import nn
 from torch.nn import functional as F
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig, AutoTokenizer, GenerationConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeForCausalLM
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
@@ -41,6 +43,7 @@ from .modeling import (
     _GDN_FP32_PARAMETERS,
     Qwen35RWKVConfig,
     Qwen35RWKVForCausalLM,
+    _mixed_precision_dtype,
     apply_mixed_precision,
 )
 from .presets import detect_variant
@@ -49,11 +52,21 @@ DEFAULT_GLOBAL_KL_LR = 3e-5
 DEFAULT_GLOBAL_KL_HIDDEN_WEIGHT = 1.0
 
 
-def load_source(checkpoint, **kwargs):
+def load_source(checkpoint, *, device=None, preserve_gdn_precision=False, **kwargs):
     config = AutoConfig.from_pretrained(checkpoint).get_text_config()
     model_class = (
         Qwen3_5MoeForCausalLM if detect_variant(config).kind == "moe" else Qwen3_5ForCausalLM
     )
+    if device is not None and torch.device(device).type == "cuda":
+        kwargs.setdefault("device_map", {"": str(device)})
+        kwargs.setdefault("low_cpu_mem_usage", True)
+    if preserve_gdn_precision:
+        class SourceWithFP32GDN(model_class):
+            _keep_in_fp32_modules_strict = [
+                rf"\.linear_attn\.{escape(name)}$" for name in _GDN_FP32_PARAMETERS
+            ]
+
+        model_class = SourceWithFP32GDN
     model = model_class.from_pretrained(checkpoint, config=config, **kwargs)
     if kwargs.get("output_loading_info"):
         loaded, info = model
@@ -61,20 +74,111 @@ def load_source(checkpoint, **kwargs):
     return model.eval()
 
 
+def _safetensor_shards(path):
+    single = path / "model.safetensors"
+    if single.is_file():
+        with safe_open(single, framework="pt") as weights:
+            return {single: weights.keys()}
+    weight_map = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+    shards = defaultdict(list)
+    for name, shard in weight_map.items():
+        shards[path / shard].append(name)
+    return shards
+
+
+def _matches_checkpoint(weight, reference, dtype):
+    if weight.shape != reference.shape:
+        return False
+    # Expert tensors can be several GiB. Compare with bounded transfer and cast workspace.
+    chunk_size = (64 << 20) // max(weight.element_size(), reference.element_size())
+    return all(
+        torch.equal(saved.to(device=live.device, dtype=dtype), live.to(dtype))
+        for saved, live in zip(
+            weight.flatten().split(chunk_size), reference.flatten().split(chunk_size), strict=True,
+        )
+    )
+
+
 @torch.no_grad()
-def _restore_source_gdn_precision(source, target):
-    for index, (teacher, student) in enumerate(
-        zip(source.model.layers, target.model.layers, strict=True)
-    ):
-        if isinstance(student.tmix, RwkvAttention):
-            continue
-        for name in _GDN_FP32_PARAMETERS:
-            original = teacher.linear_attn.get_parameter(name).detach()
-            retained = student.tmix.get_parameter(name)
-            if not torch.equal(retained, original.to(retained)):
-                raise ValueError(f"Retained GDN layer {index} parameter {name} differs from source")
-            retained.data = original.to(device=retained.device, copy=True)
-    target.config.preserve_native_gdn_precision = True
+def _load_global_kl_target(checkpoint, source, device, dtype, *, restore_gdn=False):
+    """Load a student while reusing matching weights from its resident teacher."""
+    config = Qwen35RWKVConfig.from_pretrained(checkpoint)
+    config.preserve_native_gdn_precision = (
+        restore_gdn or getattr(config, "preserve_native_gdn_precision", False)
+    )
+    if dtype == torch.bfloat16:
+        config.mixed_precision_dtype = "bfloat16"
+    with torch.device("meta"):
+        target = Qwen35RWKVForCausalLM(config)
+    if (checkpoint / "generation_config.json").is_file():
+        target.generation_config = GenerationConfig.from_pretrained(checkpoint)
+
+    # Decoder norms have their own FP32 weights in the student.
+    shared_modules = {
+        "model.embed_tokens": source.model.embed_tokens,
+        "lm_head": source.lm_head,
+    }
+    for index, layer in enumerate(source.model.layers):
+        prefix = f"model.layers.{index}"
+        shared_modules[f"{prefix}.mlp"] = layer.mlp
+        if not config.is_rwkv_layer(index):
+            shared_modules[f"{prefix}.tmix"] = layer.linear_attn
+    shared_parameters = {
+        f"{prefix}.{name}": param
+        for prefix, module in shared_modules.items()
+        for name, param in module.named_parameters()
+    }
+    missing = target.state_dict(keep_vars=True)
+    for shard, names in _safetensor_shards(checkpoint).items():
+        with safe_open(shard, framework="pt") as weights:
+            for name in names:
+                placeholder = missing.pop(name)
+                weight = weights.get_tensor(name)
+                if weight.shape != placeholder.shape:
+                    raise ValueError(f"Shape mismatch for {name} in {checkpoint}")
+                expected_dtype = _mixed_precision_dtype(
+                    name, dtype, preserve_native_gdn_precision=config.preserve_native_gdn_precision,
+                )
+                reference = shared_parameters.get(name)
+                restore_param = (
+                    restore_gdn and reference is not None
+                    and name.rpartition(".tmix.")[2] in _GDN_FP32_PARAMETERS
+                )
+                if restore_param and not _matches_checkpoint(weight, reference, weight.dtype):
+                    raise ValueError(f"Retained GDN parameter {name} differs from source")
+                if restore_param or (
+                    reference is not None and reference.dtype == expected_dtype
+                    and _matches_checkpoint(weight, reference, expected_dtype)
+                ):
+                    value = reference
+                else:
+                    value = weight.to(device=device, dtype=expected_dtype, copy=True)
+                    if isinstance(placeholder, nn.Parameter):
+                        value = nn.Parameter(value, requires_grad=placeholder.requires_grad)
+                parent, _, key = name.rpartition(".")
+                setattr(target.get_submodule(parent), key, value)
+
+    missing_keys = set(missing)
+    target.tie_weights(missing_keys=missing_keys, recompute_mapping=False)
+    for index, layer in enumerate(target.model.layers):
+        if config.is_rwkv_layer(index):
+            mixer = layer.tmix
+            name = f"model.layers.{index}.tmix.r_scale"
+            if name in missing_keys:
+                mixer.r_scale = torch.ones_like(mixer.r_scale, device=device)
+                missing_keys.remove(name)
+            if isinstance(mixer, HybridFrontendRwkvAttention) and mixer.rotary is not None:
+                # RoPE buffers are non-persistent and were constructed on meta.
+                with torch.device(device):
+                    mixer.rotary = type(mixer.rotary)(mixer.rotary.config)
+    if missing_keys:
+        raise ValueError(f"Missing weights in {checkpoint}: {sorted(missing_keys)}")
+    for prefix, module in shared_modules.items():
+        current = target.get_submodule(prefix)
+        if all(param is shared_parameters[f"{prefix}.{name}"]
+               for name, param in current.named_parameters()):
+            target.set_submodule(prefix, module)
+    return target.eval()
 
 
 def _homotopy_steps(steps, *, epoch_training):
@@ -274,6 +378,7 @@ def global_kl_polish(
     final_hidden_weight=0.0,
     batch_size=2,
     grad_accum_steps: int = 1,
+    gradient_checkpointing: bool = False,
     grad_clip=1.0,
     warmup_ratio=0.1,
     validation_interval=None,
@@ -381,7 +486,7 @@ def global_kl_polish(
     }
     recall_at_1024 = "recall_1024_hit_at_1"
     for index, mixer in mixers.items():
-        if not (freeze_gqa_recall and index in gqa):
+        if projection_lr_scale and not (freeze_gqa_recall and index in gqa):
             rebalance_rwkv_gauge(mixer)
     spectra = {}
     if init_gqa_decay:
@@ -443,59 +548,56 @@ def global_kl_polish(
             key = f"{prefix}.{name}"
             named.append((key, getattr(adapter, name)))
             lora_names.add(key)
-    params = [param for _, param in named]
-    if not params:
-        raise ValueError("Global KL requires trainable TimeMix, norms, or Cmix LoRA")
-    best = [param.detach().clone() for param in params]
-    # Keep the shortcut's step size in its original gauge. Condition small key and value
-    # projections in the optimizer so the recurrence and the shared v_first keep their scales.
-    master_scales = {f"{index}.r_k": mixer.r_scale.float() for index, mixer in mixers.items()}
-    for index, mixer in mixers.items():
-        for projection in ("k_proj", "v_proj"):
-            rms = getattr(mixer, projection).weight.detach().float().square().mean().sqrt().item()
-            if 0 < rms < 0.005:
-                master_scales[f"{index}.{projection}.weight"] = 0.02 / rms
-    scales = [master_scales.get(name) for name, _ in named]
-    masks = [bank_0_masks.get(name) for name, _ in named]
-    masters = [
-        nn.Parameter(spectra[name] if name in spectra else param.detach().float().clone())
-        for name, param in named
-    ]
-    for master, scale in zip(masters, scales, strict=True):
-        if scale is not None:
-            master.mul_(scale)
     gqa_decay_names = {f"{index}.{name}" for index in gqa for name in ("w0", "w1", "w2")}
     frontend_native_names = {
         f"{index}.{name}"
         for index in frontend_gqa
         for name in ("g1", "q_norm.weight", "k_norm.weight", "x_r", "x_k", "x_v", "x_g")
     }
-    named_masters = [(name, master) for (name, _), master in zip(named, masters, strict=True)]
     excluded_from_default = gqa_decay_names | frontend_native_names | lora_names | gdn_names
     groups = distill_parameter_groups(
-        ((name, master) for name, master in named_masters if name not in excluded_from_default),
+        ((name, param) for name, param in named if name not in excluded_from_default),
         lr,
         decay_lr_scale,
         projection_lr_scale=projection_lr_scale,
     )
-    frontend_native_masters = [
-        master for name, master in named_masters if name in frontend_native_names
+    for names, scale in (
+        (frontend_native_names, projection_lr_scale), (gqa_decay_names, gqa_decay_lr_scale),
+        (gdn_names, gdn_lr_scale), (lora_names, cmix_lora_lr_scale),
+    ):
+        if names and scale:
+            group_params = [param for name, param in named if name in names]
+            if group_params:
+                groups.append({"params": group_params, "lr": lr * scale})
+    groups = [group for group in groups if group["lr"] != 0]
+    active = {param for group in groups for param in group["params"]}
+    named = [(name, param) for name, param in named if param in active]
+    params = [param for _, param in named]
+    if not params:
+        raise ValueError("Global KL requires trainable TimeMix, norms, or Cmix LoRA")
+    best = [param.detach().to(device="cpu", copy=True) for param in params]
+    # Keep the shortcut's step size in its original gauge. Condition small key and value
+    # projections in the optimizer so the recurrence and the shared v_first keep their scales.
+    master_scales = {f"{index}.r_k": mixer.r_scale.float() for index, mixer in mixers.items()}
+    for name, param in named:
+        if name.endswith((".k_proj.weight", ".v_proj.weight")):
+            rms = param.detach().float().square().mean().sqrt().item()
+            if 0 < rms < 0.005:
+                master_scales[name] = 0.02 / rms
+    scales = [master_scales.get(name) for name, _ in named]
+    masks = [bank_0_masks.get(name) for name, _ in named]
+    masters = [
+        nn.Parameter(
+            spectra[name] if name in spectra else param.detach().to(torch.float32, copy=True)
+        )
+        for name, param in named
     ]
-    if frontend_native_masters:
-        groups.append({"params": frontend_native_masters, "lr": lr * projection_lr_scale})
-    gqa_decay_masters = [master for name, master in named_masters if name in gqa_decay_names]
-    if gqa_decay_masters:
-        groups.append({"params": gqa_decay_masters, "lr": lr * gqa_decay_lr_scale})
-    if gdn_names:
-        groups.append({
-            "params": [master for name, master in named_masters if name in gdn_names],
-            "lr": lr * gdn_lr_scale,
-        })
-    if lora_names:
-        groups.append({
-            "params": [master for name, master in named_masters if name in lora_names],
-            "lr": lr * cmix_lora_lr_scale,
-        })
+    for master, scale in zip(masters, scales, strict=True):
+        if scale is not None:
+            master.mul_(scale)
+    master_by_param = dict(zip(params, masters, strict=True))
+    for group in groups:
+        group["params"] = [master_by_param[param] for param in group["params"]]
     optimizer = torch.optim.AdamW(groups, weight_decay=0.0, fused=device.type == "cuda")
     scheduler = distill_lr_schedule(optimizer, steps, warmup_ratio)
 
@@ -601,22 +703,20 @@ def global_kl_polish(
     def reduce_gradients(losses):
         if world_size > 1:
             # Reduce FP32 gradients before clipping and updating the FP32 master weights.
-            used = torch.tensor(
+            flags = torch.tensor(
                 [master.grad is not None for master in masters], device=device, dtype=torch.float32,
             )
-            metrics = [losses[0].view(1)] if losses[0] is not None else []
-            flat = torch.cat([used, *metrics, *[
-                (torch.zeros_like(master) if master.grad is None else master.grad).flatten()
-                for master in masters
-            ]])
-            dist.all_reduce(flat)
-            flat.div_(world_size)
-            if metrics:
-                losses[0].copy_(flat[len(masters)])
-            active_parameters = flat[:len(masters)].tolist()
-            parts = flat[len(masters) + len(metrics):].split([p.numel() for p in masters])
-            for active, master, part in zip(active_parameters, masters, parts, strict=True):
-                master.grad = part.view_as(master) if active else None
+            if losses[0] is not None:
+                flags = torch.cat((flags, losses[0].view(1)))
+            dist.all_reduce(flags)
+            if losses[0] is not None:
+                losses[0].copy_(flags[-1] / world_size)
+            for used, master in zip(flags[:len(masters)].tolist(), masters, strict=True):
+                if used:
+                    if master.grad is None:
+                        master.grad = torch.zeros_like(master)
+                    dist.all_reduce(master.grad)
+                    master.grad.div_(world_size)
         for master, scale, mask in zip(masters, scales, masks, strict=True):
             if master.grad is not None:
                 if grad_accum_steps > 1:
@@ -689,6 +789,7 @@ def global_kl_polish(
     )
     history = []
     original_requires_grad = [(param, param.requires_grad) for param in target.parameters()]
+    enable_checkpointing = gradient_checkpointing and not target.is_activation_checkpointing
     failures = {}
     stop_reason = None
     try:
@@ -724,16 +825,30 @@ def global_kl_polish(
         target.requires_grad_(False)
         for param in params:
             param.requires_grad_(True)
+        if enable_checkpointing:
+            target.activation_checkpointing_enable(
+                activation_checkpointing_kwargs={"use_reentrant": False}
+            )
+            # Non-reentrant checkpointing can start after the frozen GDN prefix.
+            target.disable_input_require_grads()
         for step in range(1, steps + 1):
-            optimizer.zero_grad(set_to_none=True)
             losses = [None] * len(weights)
             for ids in next(batches).split(batch_size):
-                with torch.enable_grad():
-                    micro_losses, gradients = batch_losses(ids, training=True)
+                if gradient_checkpointing:
+                    target.train()
+                    source.eval()
+                try:
+                    with torch.enable_grad():
+                        micro_losses, gradients = batch_losses(ids, training=True)
+                finally:
+                    if gradient_checkpointing:
+                        target.eval()
                 for master, grad in zip(masters, gradients, strict=True):
                     if grad is not None:
                         if master.grad is None:
-                            master.grad = grad.detach().float()
+                            master.grad = grad.detach().to(
+                                dtype=torch.float32, memory_format=torch.contiguous_format,
+                            )
                         else:
                             master.grad.add_(grad)
                 for index, loss in enumerate(micro_losses):
@@ -767,6 +882,7 @@ def global_kl_polish(
                     flush=True,
                 )
             optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
             scheduler.step()
             for param, master, scale, mask in zip(params, masters, scales, masks, strict=True):
                 value = master if scale is None else master / scale
@@ -819,7 +935,8 @@ def global_kl_polish(
             if candidate < best_kl and not failures:
                 best_step, best_kl, best_recall = step, candidate, recall_candidate
                 best_bands, best_hidden = candidate_bands, candidate_hidden
-                best = [param.detach().clone() for param in params]
+                for snapshot, param in zip(best, params, strict=True):
+                    snapshot.copy_(param)
                 save_best()
             if rank == 0:
                 print(
@@ -844,6 +961,9 @@ def global_kl_polish(
             if stop_reason:
                 break
     finally:
+        target.eval()
+        if enable_checkpointing:
+            target.activation_checkpointing_disable()
         for param, enabled in original_requires_grad:
             param.requires_grad_(enabled)
         for param, snapshot in zip(params, best, strict=True):
@@ -871,6 +991,7 @@ def global_kl_polish(
         "world_size": world_size,
         "batch_size_per_rank": batch_size,
         "grad_accum_steps": grad_accum_steps,
+        "gradient_checkpointing": gradient_checkpointing,
         "training_sequences": training_count,
         "validation_sequences": len(validation_ids),
         "training_context_length": input_ids.shape[1],
@@ -907,11 +1028,7 @@ def global_kl_polish(
 def _save_conversion(model, report, output):
     output.mkdir(parents=True, exist_ok=True)
     if model is not None:
-        weights = model.state_dict()
-        if model.lm_head.weight is model.model.embed_tokens.weight:
-            del weights["lm_head.weight"]
-        weights = {name: value.detach().cpu() for name, value in weights.items()}
-        model.save_pretrained(output, state_dict=weights)
+        model.save_pretrained(output, max_shard_size="5GB")
     (output / "surgery_report.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
@@ -1586,6 +1703,8 @@ def main():
     parser.add_argument("--global-kl-batch-size", type=int, default=2, help="Sequences per GPU")
     parser.add_argument("--global-kl-grad-accum-steps", type=int, default=1,
                         help="Micro-batches per Global KL optimizer update")
+    parser.add_argument("--global-kl-gradient-checkpointing", action="store_true",
+                        help="Recompute decoder activations during Global KL backward")
     parser.add_argument("--global-kl-warmup-ratio", type=float, default=0.1)
     parser.add_argument("--global-kl-validation-interval", type=int)
     parser.add_argument("--global-kl-first-validation-step", type=int,
@@ -1661,6 +1780,7 @@ def _run_conversion(args, parser, rank):
     global_options = dict(
         batch_size=args.global_kl_batch_size,
         grad_accum_steps=args.global_kl_grad_accum_steps,
+        gradient_checkpointing=args.global_kl_gradient_checkpointing,
         decay_lr_scale=args.global_kl_decay_lr_scale,
         projection_lr_scale=args.global_kl_projection_lr_scale,
         gqa_decay_lr_scale=args.global_kl_gqa_decay_lr_scale,
@@ -1687,11 +1807,10 @@ def _run_conversion(args, parser, rank):
 
     dtype = torch.bfloat16 if "cuda" in args.device else torch.float32
     restore_gdn = args.global_kl_restore_source_gdn_precision
-    source = load_source(args.source, dtype=torch.float32 if restore_gdn else dtype)
-    if restore_gdn and dtype != torch.float32:
-        for name, param in source.named_parameters():
-            if name.partition(".linear_attn.")[2] not in _GDN_FP32_PARAMETERS:
-                param.data = param.data.to(dtype)
+    source = load_source(
+        args.source, dtype=dtype, preserve_gdn_precision=restore_gdn,
+        device=None if args.offload_source_layers else args.device,
+    )
     if not args.offload_source_layers:
         source.to(args.device)
     tokenizer = AutoTokenizer.from_pretrained(args.source)
@@ -1718,14 +1837,10 @@ def _run_conversion(args, parser, rank):
             _load_calibration_tokens(path, length=ids.shape[1])
             for path in args.global_kl_training_tokens
         )
-        target = Qwen35RWKVForCausalLM.from_pretrained(args.global_kl_from, dtype=None)
-        target.to(args.device)
-        if restore_gdn:
-            _restore_source_gdn_precision(source, target)
-        if dtype == torch.bfloat16:
-            apply_mixed_precision(target)
-        else:
-            target.float()
+        target = _load_global_kl_target(
+            args.global_kl_from, source.to(args.device), args.device, dtype,
+            restore_gdn=restore_gdn,
+        )
         result = global_kl_polish(
             source,
             target,
