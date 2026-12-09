@@ -11,6 +11,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5RMSNorm,
     Qwen3_5TextRotaryEmbedding,
     apply_rotary_pos_emb,
+    rotate_half,
 )
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention, load_flash_rwkv2
 
@@ -135,7 +136,6 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         self, config, layer_idx, *, qk_norm: bool = False, rope_config: dict | None = None,
         local_window: int = 0, sink_tokens: int = 0, attn_scaling: float | None = None,
         norm_eps: float = 1e-6, num_kv_heads: int | None = None, far_agqa_rank: int = 0,
-        far_num_kv_heads: int | None = None,
     ):
         if far_agqa_rank < 0:
             raise ValueError("far_agqa_rank must be nonnegative")
@@ -158,17 +158,11 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         self.sink_tokens = sink_tokens
         self.attn_scaling = self.head_size ** -0.5 if attn_scaling is None else attn_scaling
         self.far_router = nn.Linear(self.hidden_size, self.num_heads) if local_window else None
-        far_num_kv_heads = self.num_kv_heads if far_num_kv_heads is None else far_num_kv_heads
-        self.far_agqa_rank = far_agqa_rank if far_num_kv_heads < self.num_heads else 0
+        self.far_agqa_rank = far_agqa_rank if self.kv_groups > 1 else 0
         if self.far_agqa_rank:
-            if far_num_kv_heads <= 0 or self.num_kv_heads % far_num_kv_heads:
-                raise ValueError("far_num_kv_heads must divide num_kv_heads")
-            # Expanded legacy checkpoints retain their local projections and attention layout.
-            self.far_kv_stride = self.num_kv_heads // far_num_kv_heads
-            far_width = far_num_kv_heads * self.head_size
-            self.far_k_down = nn.Linear(far_width, far_agqa_rank, bias=False)
+            self.far_k_down = nn.Linear(kv_width, far_agqa_rank, bias=False)
             self.far_k_up = nn.Linear(far_agqa_rank, self.tmix_hidden_size, bias=False)
-            self.far_v_down = nn.Linear(far_width, far_agqa_rank, bias=False)
+            self.far_v_down = nn.Linear(kv_width, far_agqa_rank, bias=False)
             self.far_v_up = nn.Linear(far_agqa_rank, self.tmix_hidden_size, bias=False)
             self._initialize_far_agqa()
 
@@ -186,8 +180,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
     def _far_key(self, key):
         key_rwkv = key.repeat_interleave(self.kv_groups, dim=-2) if self.kv_groups > 1 else key
         if self.far_agqa_rank:
-            shared_key = key[..., ::self.far_kv_stride, :].flatten(-2)
-            shared_key = shared_key.to(self.far_k_down.weight.dtype)
+            shared_key = key.flatten(-2).to(self.far_k_down.weight.dtype)
             increment = self.far_k_up(F.silu(self.far_k_down(shared_key)))
             key_rwkv = key_rwkv + increment.to(key_rwkv.dtype).unflatten(
                 -1, (self.num_heads, self.head_size),
@@ -198,13 +191,13 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         return self._far_key(key.unflatten(-1, (self.num_kv_heads, self.head_size))).flatten(-2)
 
     def _expand_value(self, value):
-        heads = value.unflatten(-1, (self.num_kv_heads, self.head_size))
-        expanded = value
-        if self.kv_groups > 1:
-            expanded = heads.repeat_interleave(self.kv_groups, dim=-2).flatten(-2)
+        if self.kv_groups == 1:
+            return value
+        expanded = value.unflatten(-1, (self.num_kv_heads, self.head_size)).repeat_interleave(
+            self.kv_groups, dim=-2,
+        ).flatten(-2)
         if self.far_agqa_rank:
-            shared_value = heads[..., ::self.far_kv_stride, :].flatten(-2)
-            shared_value = shared_value.to(self.far_v_down.weight.dtype)
+            shared_value = value.to(self.far_v_down.weight.dtype)
             increment = self.far_v_up(F.silu(self.far_v_down(shared_value)))
             expanded = expanded + increment.to(expanded.dtype)
         return expanded
@@ -228,10 +221,18 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         q, key = q.unflatten(-1, shape), key.unflatten(-1, kv_shape)
         if self.q_norm is not None:
             q, key = self.q_norm(q), self.k_norm(key)
+        # Give the per-head increment the same rotary position as the shared key.
+        key_rwkv = self._far_key(key) if self.far_agqa_rank else None
         if self.rotary is not None:
             cos, sin = self.rotary(hidden, pos)
             q, key = apply_rotary_pos_emb(q, key, cos, sin, unsqueeze_dim=2)
-        key_rwkv = self._far_key(key)
+            if key_rwkv is not None:
+                rotary_dim = cos.shape[-1]
+                key_rot, key_pass = key_rwkv[..., :rotary_dim], key_rwkv[..., rotary_dim:]
+                key_rot = key_rot * cos.unsqueeze(2) + rotate_half(key_rot) * sin.unsqueeze(2)
+                key_rwkv = torch.cat((key_rot, key_pass), dim=-1)
+        if key_rwkv is None:
+            key_rwkv = self._far_key(key)
         direction = F.normalize(key_rwkv.float() * self.k_k.float().reshape(shape), dim=-1)
         rate = rate.unflatten(-1, shape)
         write = key_rwkv.float() * (1 + (rate - 1) * self.k_a.float().reshape(shape))

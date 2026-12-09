@@ -440,17 +440,37 @@ def test_gqa_frontend_far_agqa_zero_init_and_rotary_keys():
     ):
         assert torch.equal(actual, expected)
 
+    with torch.enable_grad():
+        inputs, *_ = target._frontend_inputs(hidden, positions, None)
+        gradients = torch.autograd.grad(
+            inputs[2].square().mean() + inputs[3].square().mean(), up_weights + down_weights,
+        )
+    assert all(gradient.count_nonzero() > 0 for gradient in gradients[:2])
+    assert all(gradient.count_nonzero() == 0 for gradient in gradients[2:])
+
     for weight in up_weights:
         weight.normal_(std=0.25)
     inputs, _, _, q, local_key, _ = target._frontend_inputs(hidden, positions, None)
     key = target.k_norm(target.k_proj(hidden).unflatten(-1, (1, 256)))
-    _, key = apply_rotary_pos_emb(q, key, *target.rotary(hidden, positions), unsqueeze_dim=2)
-    expected = key.repeat_interleave(2, dim=-2)
-    expected = expected + target.far_k_up(F.silu(target.far_k_down(key.flatten(-2)))).unflatten(
+    key_increment = target.far_k_up(F.silu(target.far_k_down(key.flatten(-2)))).unflatten(
         -1, (2, 256),
+    )
+    _, expected = apply_rotary_pos_emb(
+        q, key.repeat_interleave(2, dim=-2) + key_increment,
+        *target.rotary(hidden, positions), unsqueeze_dim=2,
     )
     assert torch.equal(inputs[2], expected.flatten(-2))
     assert torch.equal(local_key, baseline.target._frontend_inputs(hidden, positions, None)[4])
+    value = target.v_proj(hidden)
+    expected_value = value.repeat(1, 1, 2) + target.far_v_up(F.silu(target.far_v_down(value)))
+    assert torch.equal(target._expand_value(value), expected_value)
+
+    shifted_inputs, _, _, shifted_q, _, _ = target._frontend_inputs(hidden, positions + 17, None)
+    torch.testing.assert_close(
+        torch.einsum("bthd,bshd->bhts", shifted_q, shifted_inputs[2].unflatten(-1, (2, 256))),
+        torch.einsum("bthd,bshd->bhts", q, expected),
+        atol=1e-4, rtol=1e-5,
+    )
     prepared = prepare_wkv(target, hidden, None)
     baseline_prepared = prepare_wkv(baseline.target, hidden, None)
     for index in (2, 3):

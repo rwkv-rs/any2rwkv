@@ -612,11 +612,12 @@ def global_kl_polish(
     # Keep the shortcut's step size in its original gauge. Condition small key and value
     # projections in the optimizer so the recurrence and the shared v_first keep their scales.
     master_scales = {f"{index}.r_k": mixer.r_scale.float() for index, mixer in mixers.items()}
-    for name, param in named:
-        if name.endswith((".k_proj.weight", ".v_proj.weight")):
-            rms = param.detach().float().square().mean().sqrt().item()
-            if 0 < rms < 0.005:
-                master_scales[name] = 0.02 / rms
+    if projection_lr_scale:
+        for name, param in named:
+            if name.endswith((".k_proj.weight", ".v_proj.weight")):
+                rms = param.detach().float().square().mean().sqrt().item()
+                if 0 < rms < 0.005:
+                    master_scales[name] = 0.02 / rms
     scales = [master_scales.get(name) for name, _ in named]
     masks = [bank_0_masks.get(name) for name, _ in named]
     owners = _assign_optimizer_owners(params, groups, world_size)

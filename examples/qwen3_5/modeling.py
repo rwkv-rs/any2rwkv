@@ -256,7 +256,6 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             "local_window": self.gqa_local_window,
             "sink_tokens": self.gqa_sink_tokens,
             "far_agqa_rank": self.gqa_far_agqa_rank,
-            "far_num_kv_heads": self.source_config.get("num_key_value_heads"),
             "norm_eps": self.source_config.get("rms_norm_eps", 1e-6),
             "num_kv_heads": (
                 self.gqa_num_kv_heads if self.gqa_num_kv_heads is not None

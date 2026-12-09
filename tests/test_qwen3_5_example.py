@@ -468,24 +468,6 @@ def test_gqa_frontend_loads_legacy_expanded_kv_heads(tmp_path, sharded):
     assert torch.equal(restored_mixer.k_proj.weight, mixer.k_proj.weight)
     assert torch.equal(restored_mixer.v_proj.weight, mixer.v_proj.weight)
 
-    restored.config.gqa_far_agqa_rank = 8
-    adapted = Qwen35RWKVForCausalLM(restored.config).eval()
-    missing, unexpected = adapted.load_state_dict(restored.state_dict(), strict=False)
-    assert missing and all(".far_" in name for name in missing)
-    assert not unexpected
-    adapted_mixer = adapted.model.layers[1].tmix
-    assert adapted_mixer.num_kv_heads == restored_mixer.num_kv_heads
-    far_width = source_config.num_key_value_heads * mixer.head_size
-    assert adapted_mixer.far_v_down.in_features == far_width
-    ids = torch.arange(32).remainder(config.vocab_size)[None]
-    with torch.no_grad():
-        baseline = restored(ids, use_cache=False).logits
-        assert torch.equal(adapted(ids, use_cache=False).logits, baseline)
-        adapted_mixer.far_v_up.weight.normal_(std=0.25)
-        updated = adapted(ids, use_cache=False).logits
-        assert torch.equal(updated[:, :16], baseline[:, :16])
-        assert not torch.equal(updated[:, 16:], baseline[:, 16:])
-
 
 def test_restore_source_gdn_precision_survives_reload(tmp_path):
     source = tiny_qwen("2b")
