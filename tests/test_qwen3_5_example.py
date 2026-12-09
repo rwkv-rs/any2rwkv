@@ -1,8 +1,12 @@
 import json
 import math
+import shlex
+import subprocess
+import sys
 from copy import copy, deepcopy
 from datetime import timedelta
-from types import SimpleNamespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -1184,7 +1188,7 @@ def _distributed_worker(rank, rendezvous):
         )
         requests = [SimpleNamespace(args=(index,)) for index in (0, 1, 0, 2, 3)]
         results = _evaluate_distributed(
-            wrapper, lambda: {"results": wrapper.loglikelihood(requests)}
+            wrapper, lambda dispatch: {"results": dispatch("loglikelihood", requests)}
         )
         if rank == 0:
             assert results["results"] == [(0, 0), (1, 1), (0, 0), (0, 2), (1, 3)]
@@ -1452,9 +1456,6 @@ def test_mixed_precision_checkpoint_and_cache(device, sharded, tmp_path):
 
 
 def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):
-    import sys
-    from types import ModuleType
-
     from examples.qwen3_5.eval import evaluate_qwen35
 
     lm_eval = ModuleType("lm_eval")
@@ -1482,91 +1483,86 @@ def test_evaluation_dispatches_to_standard_lm_eval(monkeypatch, tmp_path):
     assert comparison["metrics"]["lm_eval/hellaswag/acc,none"]["delta"] == -0.25
 
 
-@pytest.mark.parametrize(("chat", "thinking"), [(False, False), (True, False), (True, True)])
-def test_evaluation_dispatches_every_mmlu_pro_document(monkeypatch, chat, thinking):
-    import sys
-    from types import ModuleType
-
-    from examples.qwen3_5.eval import evaluate_qwen35
-
-    task_name, metric, filter_name = (
-        ("mmlu_pro", "exact_match", "custom-extract")
-        if chat else ("leaderboard_mmlu_pro", "acc", "none")
-    )
-    name = "mmlu_pro_math" if chat else task_name
-    task = SimpleNamespace(eval_docs=range(7), OUTPUT_TYPE="generate_until")
-    lm_eval = ModuleType("lm_eval")
-    huggingface = ModuleType("lm_eval.models.huggingface")
-    model_utils = ModuleType("lm_eval.models.utils")
-    model_utils.normalize_gen_kwargs = lambda settings, _: settings
-    tasks = ModuleType("lm_eval.tasks")
+@pytest.mark.parametrize(
+    ("chat", "thinking", "delimiter", "budget", "gen_kwargs", "expected_kwargs"),
+    [
+        (False, False, None, None, "temperature=0.6", "temperature=0.6"),
+        (True, False, None, 32, {"max_gen_toks": 16}, {"max_gen_toks": 32}),
+        (True, True, None, 32, "do_sample=True", {"do_sample": True, "max_gen_toks": 32}),
+        (True, True, "<end>", None, {"do_sample": True}, {"do_sample": True}),
+    ],
+)
+def test_evaluation_uses_native_likelihood_and_generation(
+    monkeypatch, chat, thinking, delimiter, budget, gen_kwargs, expected_kwargs,
+):
+    mc_tasks = ("mmlu", "leaderboard_mmlu_pro", "ceval-valid")
+    gen_task = "gsm8k_cot_zeroshot" if chat else "gsm8k_cot"
+    calls = []
 
     class TaskManager:
         def load(self, names):
-            assert names in ([task_name], [task])
-            return {"tasks": {name: task}}
+            name, = names
+            return {"tasks": {name: SimpleNamespace(name=name, eval_docs=range(3))}}
 
-    class HFLM:
-        def __init__(self, *, pretrained, max_length, **kwargs):
-            assert max_length == (8192 if chat else 2048)
-            template_args = {"enable_thinking": thinking} if chat else None
-            assert kwargs.get("chat_template_args") == template_args
-            self.score = pretrained
-            self.eot_token_id = 1
-            self.model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=0))
+    def hflm(**options):
+        return options
 
-        def _model_generate(self, context, *, max_length, stop, eos_token_id):
-            assert max_length == 3 and stop == [] and eos_token_id == [0, 1]
-            return torch.tensor([[123, 199, 1], [123, 234, 985]])
-
-        def generate_until(self, requests):
-            assert [request.args[1] for request in requests] == [{"until": []}] * 2
-            self._model_generate(torch.tensor([[123], [123]]), max_length=3, stop=["</s>"])
-            return ["Reasoning with Q:</think>\nThe answer is A.", "Unclosed reasoning."]
-
-    def simple_evaluate(*, model, tasks, samples, num_fewshot, **kwargs):
-        assert tasks == [task]
-        assert samples == {name: list(task.eval_docs)}
-        assert num_fewshot is None
-        assert callable(model._loglikelihood_tokens)
-        assert kwargs["apply_chat_template"] is chat
-        assert kwargs["fewshot_as_multiturn"] is chat
-        if chat:
-            assert model.max_gen_toks == 4096
-            assert kwargs["gen_kwargs"] == {"max_gen_toks": 4096}
+    def simple_evaluate(*, model, tasks, samples, apply_chat_template, fewshot_as_multiturn,
+                        **options):
+        names = tuple(task.name for task in tasks)
+        calls.append(names)
+        chat_group = chat and names == (gen_task,)
+        assert apply_chat_template is fewshot_as_multiturn is chat_group
+        assert model["max_length"] == 64 and model["device"] == "cpu"
+        if chat_group:
+            assert model["enable_thinking"] is thinking
+            assert model["think_end_token"] == (delimiter or ("</think>" if thinking else None))
         else:
-            assert "gen_kwargs" not in kwargs
-        if thinking:
-            kwargs["task_manager"].load(tasks)
-            requests = [
-                SimpleNamespace(args=("prompt", {"until": ["Q:"]}), task_name=name)
-                for _ in range(2)
-            ]
-            assert model.generate_until(requests) == ["The answer is A.", ""]
+            assert "enable_thinking" not in model and "think_end_token" not in model
+        if gen_task in names:
+            assert options["gen_kwargs"] == expected_kwargs
+        else:
+            assert "gen_kwargs" not in options
+        assert samples == {name: [0, 1, 2] for name in names}
         return {
-            "results": {},
-            "samples": {name: [
-                {"doc_id": doc, "doc_hash": str(doc), "filter": filter_name, metric: model.score}
-                for doc in samples[name]
-            ]},
+            "results": {name: {"score": 0.75} for name in names},
+            "samples": {
+                name: [
+                    {"doc_id": doc, "doc_hash": str(doc), "filter": "none", "acc": 0.75}
+                    if name in mc_tasks else
+                    {"doc_id": doc, "doc_hash": str(doc),
+                     "filter": "flexible-extract", "exact_match": 0.75}
+                    for doc in indices
+                ]
+                for name, indices in samples.items()
+            },
         }
 
-    lm_eval.simple_evaluate = simple_evaluate
-    huggingface.HFLM = HFLM
-    tasks.TaskManager = TaskManager
-    monkeypatch.setitem(sys.modules, "lm_eval", lm_eval)
-    monkeypatch.setitem(sys.modules, "lm_eval.models.huggingface", huggingface)
-    monkeypatch.setitem(sys.modules, "lm_eval.models.utils", model_utils)
-    monkeypatch.setitem(sys.modules, "lm_eval.tasks", tasks)
-    options = dict(
+    def parse_gen_kwargs(value):
+        assert value == "do_sample=True"
+        return {"do_sample": True}
+
+    for name, attrs in {
+        "lm_eval": {"simple_evaluate": simple_evaluate},
+        "lm_eval.models.huggingface": {"HFLM": hflm},
+        "lm_eval.tasks": {"TaskManager": TaskManager},
+        "lm_eval.utils": {"simple_parse_args_string": parse_gen_kwargs},
+    }.items():
+        module = ModuleType(name)
+        vars(module).update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    suites = ("MMLU", "MMLU-Pro", "C-Eval", "GSM8K")
+    result = run_lm_eval(
+        "checkpoint", benchmarks=suites, samples_per_suite=0, device="cpu", max_length=64,
         apply_chat_template=chat, fewshot_as_multiturn=chat, enable_thinking=thinking,
+        think_end_token=delimiter, max_gen_toks=budget, gen_kwargs=gen_kwargs,
     )
-    if chat and not thinking:
-        options.update(max_gen_toks=4096, context_length=8192)
-    result = evaluate_qwen35(0.75, 0.5, benchmarks=("MMLU-Pro",), samples_per_suite=0, **options)
-    score = result["benchmarks"]["MMLU-Pro"]
-    assert score["count"] == len(task.eval_docs)
-    assert score["source"] == 0.75 and score["converted"] == 0.5
+    assert calls == ([mc_tasks, (gen_task,)] if chat else [(*mc_tasks, gen_task)])
+    assert set(result["results"]) == set(result["samples"]) == {*mc_tasks, gen_task}
+    assert result["benchmarks"].keys() == set(suites)
+    assert all(score["count"] == 3 and score["score"] == 0.75
+               for score in result["benchmarks"].values())
 
 
 def test_evaluation_requires_room_for_prompt_and_generation():
@@ -1576,17 +1572,29 @@ def test_evaluation_requires_room_for_prompt_and_generation():
         run_lm_eval("checkpoint", max_gen_toks=0)
 
 
-@pytest.mark.parametrize(
-    ("model", "agqa_rank", "grad_ckpt", "purefar_steps"),
-    [("2b", "0", False, "500"), ("35b-a3b", "0", True, "450"), ("27b", "64", True, "300")],
-)
-def test_canonical_conversion_launch_script_enforces_invariants(
-    model, agqa_rank, grad_ckpt, purefar_steps
-):
-    import shlex
-    import subprocess
-    from pathlib import Path
+def test_eval_reports_compare_across_batch_sizes():
+    benchmark = {"score": 1.0, "count": 1, "documents": {"mmlu": {"0": "hash"}}}
+    source = {
+        "benchmarks": {"MMLU": benchmark},
+        "evaluation": {"samples_per_suite": 0, "wall_seconds": 120},
+    }
+    converted = source | {
+        "evaluation": {"samples_per_suite": 0, "batch_size": 2, "workers": [], "wall_seconds": 60},
+    }
+    result = compare_eval_reports(source, converted)
+    assert result["benchmarks"]["MMLU"]["absolute_gap"] == 0
 
+
+@pytest.mark.parametrize("skip_polish", [False, True])
+@pytest.mark.parametrize(
+    ("model", "batch_size", "grad_ckpt", "far", "polish"),
+    [
+        ("2b", 2, False, (200, 100), (200, 100)),
+        ("35b-a3b", 1, True, (100, 50), (100, 50)),
+        ("27b", 1, True, (60, 60), (40, 40)),
+    ],
+)
+def test_conversion_launch_script(model, batch_size, grad_ckpt, far, polish, skip_polish):
     script = Path(__file__).resolve().parents[1] / "examples/qwen3_5/scripts/convert_qwen35.sh"
     output = subprocess.check_output(
         [
@@ -1597,47 +1605,59 @@ def test_canonical_conversion_launch_script_enforces_invariants(
             "--train-tokens", "/train.bin",
             "--val-tokens", "/val.bin",
             "--dry-run",
+            *(["--skip-polish"] if skip_polish else []),
         ],
-        text=True,
+        text=True, timeout=10,
     )
-    commands = [shlex.split(line) for line in output.strip().splitlines()]
-    assert len(commands) == 5
-
-    init_cmd = commands[0]
-    assert "--mode" in init_cmd and init_cmd[init_cmd.index("--mode") + 1] == "init_only"
-    assert init_cmd[init_cmd.index("--context-length") + 1] == "4096"
-    assert init_cmd[init_cmd.index("--gqa-local-window") + 1] == "512"
-    assert init_cmd[init_cmd.index("--gqa-sink-tokens") + 1] == "4"
-    assert init_cmd[init_cmd.index("--gqa-far-agqa-rank") + 1] == agqa_rank
-    assert "--gqa-static-init" not in init_cmd
-
-    expected_stages = [
-        (purefar_steps, "0.0", "0.3"),
-        ("250", "0.08", "0.2"),
-        ("250" if model == "27b" else "350", "0.12", "0.2"),
-        ("150", "0.25", "0.2"),
+    init, *alignment, link = map(shlex.split, output.splitlines())
+    assert init[:8] == [
+        "uv", "run", "--no-sync", "python", "-m", "examples.qwen3_5.convert",
+        "/src", "/out/step1_3",
     ]
-    for cmd, (steps, proj_scale, gqa_decay) in zip(commands[1:], expected_stages, strict=True):
-        assert "--global-kl-freeze-gqa-recall" not in cmd
-        assert cmd[cmd.index("--global-kl-hidden-weight") + 1] == "0.25"
-        assert cmd[cmd.index("--global-kl-decay-lr-scale") + 1] == "0.075"
-        assert cmd[cmd.index("--global-kl-gqa-decay-lr-scale") + 1] == gqa_decay
-        assert cmd[cmd.index("--global-kl-gdn-lr-scale") + 1] == "0.0"
-        assert cmd[cmd.index("--global-kl-steps") + 1] == steps
-        assert cmd[cmd.index("--global-kl-projection-lr-scale") + 1] == proj_scale
+    for flag, value in {
+        "--mode": "init_only", "--context-length": "4096", "--gqa-local-window": "512",
+        "--gqa-sink-tokens": "4", "--gqa-far-agqa-rank": "64",
+    }.items():
+        assert init[init.index(flag) + 1] == value
+    assert {"--keep-gdn", "--gqa-qk-norm", "--gqa-rope"} <= set(init)
+
+    if skip_polish and model == "27b":
+        far = (80, 60)
+    stages = [("step1_3", "aligned-4096-far", far, "3e-4", "0.0", "0.3")]
+    if not skip_polish:
+        stages.append(("aligned-4096-far", "aligned-4096-polish", polish, "1e-4", "0.10", "0.2"))
+    for cmd, (previous, stage, (steps, interval), lr, proj, gqa_decay) in zip(
+        alignment, stages, strict=True,
+    ):
+        assert cmd[:9] == [
+            "uv", "run", "--no-sync", "torchrun", "--nproc_per_node=8", "--master_port=29501",
+            "-m", "examples.qwen3_5.convert", "/src",
+        ]
+        assert cmd[9] == f"/out/{stage}"
         assert ("--global-kl-gradient-checkpointing" in cmd) is grad_ckpt
-        nproc = int(next(a.split("=")[1] for a in cmd if a.startswith("--nproc_per_node=")))
-        bs = int(cmd[cmd.index("--global-kl-batch-size") + 1])
-        accum = int(cmd[cmd.index("--global-kl-grad-accum-steps") + 1])
-        assert nproc * bs * accum == 16
+        for flag, value in {
+            "--global-kl-from": f"/out/{previous}",
+            "--context-length": "4096",
+            "--global-kl-steps": str(steps),
+            "--global-kl-validation-interval": str(interval),
+            "--global-kl-first-validation-step": str(interval),
+            "--global-kl-batch-size": str(batch_size),
+            "--global-kl-grad-accum-steps": str(16 // (8 * batch_size)),
+            "--global-kl-lr": lr,
+            "--global-kl-projection-lr-scale": proj,
+            "--global-kl-decay-lr-scale": "0.075",
+            "--global-kl-gqa-decay-lr-scale": gqa_decay,
+            "--global-kl-gdn-lr-scale": "0.0",
+            "--global-kl-hidden-weight": "0.25",
+            "--min-gqa-recall": "0.9",
+        }.items():
+            assert cmd[cmd.index(flag) + 1] == value
+    assert link == ["ln", "-sfnT", stages[-1][1], "/out/final"]
 
 
-@pytest.mark.parametrize(("model", "batch_size"), [("2b", "256"), ("35b-a3b", "64"), ("27b", "48")])
-def test_canonical_eval_launch_script_enforces_thinking_16k_protocol(model, batch_size):
-    import shlex
-    import subprocess
-    from pathlib import Path
-
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize(("model", "batch_size"), [("2b", "8"), ("35b-a3b", "4"), ("27b", "2")])
+def test_eval_launch_script(model, batch_size, thinking):
     script = Path(__file__).resolve().parents[1] / "examples/qwen3_5/scripts/eval_qwen35.sh"
     output = subprocess.check_output(
         [
@@ -1647,21 +1667,29 @@ def test_canonical_eval_launch_script_enforces_thinking_16k_protocol(model, batc
             "--converted", "/conv",
             "--output", "/eval",
             "--dry-run",
+            *(["--thinking"] if thinking else []),
         ],
-        text=True,
+        text=True, timeout=10,
     )
-    cmd = shlex.split(output.strip())
-    assert cmd[cmd.index("--batch-size") + 1] == batch_size
-    assert cmd[cmd.index("--samples-per-suite") + 1] == "0"
-    assert cmd[cmd.index("--context-length") + 1] == "20480"
-    assert cmd[cmd.index("--max-gen-toks") + 1] == "16384"
-    assert "--apply-chat-template" in cmd and "--enable-thinking" in cmd
-    assert "--qwen-sampling" in cmd
-    assert "--confirm-run-code" in cmd
+    cmd = shlex.split(output)
+    assert {"--apply-chat-template", "--confirm-run-code"} <= set(cmd)
+    for flag, value in {
+        "--batch-size": batch_size, "--samples-per-suite": "0",
+        "--context-length": "20480" if thinking else "8192",
+        "--max-gen-toks": "16384" if thinking else "2048",
+    }.items():
+        assert cmd[cmd.index(flag) + 1] == value
     bench_idx = cmd.index("--benchmarks")
     assert cmd[bench_idx + 1 : bench_idx + 7] == [
-        "MMLU", "MMLU-Pro", "GSM8K", "MATH-500", "HumanEval", "MBPP"
+        "MMLU", "MMLU-Pro", "GSM8K", "MATH-500", "HumanEval", "MBPP",
     ]
+    if thinking:
+        assert "--enable-thinking" in cmd
+        assert cmd[cmd.index("--gen-kwargs") + 1] == (
+            "do_sample=True,temperature=0.6,top_p=0.95,top_k=20,repetition_penalty=1.05"
+        )
+    else:
+        assert "--no-enable-thinking" in cmd and "--gen-kwargs" not in cmd
 
 
 def test_assign_optimizer_owners_balances_memory_and_keeps_group_zero_on_rank_zero():
@@ -1678,65 +1706,3 @@ def test_assign_optimizer_owners_balances_memory_and_keeps_group_zero_on_rank_ze
         loads[owner] += param.numel()
     assert max(loads) - min(loads) == small.numel()
     assert _assign_optimizer_owners(params, groups, world_size=1) == [0] * len(params)
-
-
-def test_fast_thinking_generate_matches_hf_generate_with_compaction():
-    from any2rwkv.utils.eval import fast_thinking_generate
-
-    torch.manual_seed(7)
-    source = tiny_qwen("2b").eval()
-    converted, _ = convert_qwen35(
-        source, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True, gqa_local_window=4,
-    )
-    converted.eval()
-    vocab = source.config.vocab_size
-    context = torch.tensor(
-        [[0, 0, 3, 5, 7, 9], [2, 4, 6, 8, 10, 12], [0, 11, 13, 15, 17, 19]], dtype=torch.long,
-    )
-    mask = torch.tensor([[0, 0, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1], [0, 1, 1, 1, 1, 1]])
-    for model in (source, converted):
-        eos_probe = model.generate(
-            context,
-            attention_mask=mask,
-            max_length=12,
-            do_sample=False,
-            eos_token_id=vocab - 1,
-            pad_token_id=0,
-        )
-        # Force the second row to finish early at its 2nd generated token to exercise compaction.
-        early_eos = int(eos_probe[1, 7].item())
-        ref = model.generate(
-            context,
-            attention_mask=mask,
-            max_length=12,
-            do_sample=False,
-            eos_token_id=[early_eos, vocab - 1],
-            pad_token_id=0,
-        )
-        fast = fast_thinking_generate(
-            model,
-            context,
-            attention_mask=mask,
-            max_length=12,
-            eos_token_id=[early_eos, vocab - 1],
-            pad_token_id=0,
-            compact_interval=2,
-        )
-        assert torch.equal(fast[:, :ref.shape[1]], ref)
-        gen = torch.Generator().manual_seed(123)
-        sampled = fast_thinking_generate(
-            model,
-            context,
-            attention_mask=mask,
-            max_length=14,
-            eos_token_id=[early_eos, vocab - 1],
-            pad_token_id=0,
-            do_sample=True,
-            temperature=1.0,
-            top_k=8,
-            top_p=0.95,
-            presence_penalty=1.5,
-            generator=gen,
-            compact_interval=2,
-        )
-        assert sampled.shape[0] == 3 and 6 < sampled.shape[1] <= 14

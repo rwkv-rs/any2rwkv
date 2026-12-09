@@ -21,8 +21,8 @@ linear-attention or full-attention layer and keeps the original Qwen MLP or spar
 
 ```sh
 uv sync
-uv run python -m examples.qwen3_5.convert Qwen/Qwen3.5-2B outputs/qwen35-rwkv --mode init_only
-uv run python -m examples.qwen3_5.convert Qwen/Qwen3.5-27B outputs/qwen35-27b-rwkv \
+uv run --no-sync python -m examples.qwen3_5.convert Qwen/Qwen3.5-2B outputs/qwen35-rwkv --mode init_only
+uv run --no-sync python -m examples.qwen3_5.convert Qwen/Qwen3.5-27B outputs/qwen35-27b-rwkv \
   --mode full --offload-source-layers
 ```
 
@@ -37,9 +37,12 @@ Load a converted checkpoint with `Qwen35RWKVForCausalLM.from_pretrained` from
 `examples.qwen3_5.modeling`. Importing that module also registers the checkpoint type with
 `AutoConfig` and `AutoModelForCausalLM`.
 
-For reproducible multi-stage conversion (`step1_3` 4096-token `11823`/router init + Global KL
-alignment) and full 6-benchmark Thinking Mode evaluation across `2b`, `35b-a3b`, and `27b`, use
-the canonical launch scripts under `examples/qwen3_5/scripts/`:
+The conversion launcher supports `2b`, `35b-a3b`, and `27b`. It initializes the 4096-token
+frontend with rank-64 far-field AGQA in `step1_3`, aligns the RWKV-7 far field in
+`aligned-4096-far`, then polishes the frontend projections in `aligned-4096-polish`.
+Both Global KL stages use a global batch of 16. The `final` symlink points to the last stage.
+Use `--skip-polish` for the two-stage run, or pass `step1_3`, `far`, or `polish` to `--stage`
+to run one stage.
 
 ```sh
 examples/qwen3_5/scripts/convert_qwen35.sh \
@@ -48,23 +51,35 @@ examples/qwen3_5/scripts/convert_qwen35.sh \
   --output ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512 \
   --train-tokens ~/Datasets/any2rwkv/hybrid-2b-sub5/true_long_4096.bin \
   --val-tokens ~/Datasets/any2rwkv/hybrid-2b-sub5/validation_4096.bin
-
-examples/qwen3_5/scripts/eval_qwen35.sh \
-  --model 27b \
-  --source ~/Weights/Qwen/Qwen3.5-27B \
-  --converted ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512/final \
-  --output ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512/eval-full-thinking16k
 ```
 
 ## Evaluation
 
+The evaluation launcher runs the full MMLU, MMLU-Pro, GSM8K, MATH-500, HumanEval, and MBPP
+suites through lm-eval 0.4.13. Multiple-choice suites, including optional C-Eval in the Python
+CLI, always use non-thinking loglikelihood. Generation uses non-thinking chat by default
+with an 8192-token context and up to 2048 new tokens. Pass `--thinking` for a 20480-token
+context, up to 16384 new tokens, and native reasoning-trace removal and sampling.
+
 ```sh
 uv sync --group eval
-uv run --group eval python -m examples.qwen3_5.eval Qwen/Qwen3.5-2B outputs/qwen35-rwkv outputs/eval \
+uv run --no-sync uv pip install 'lm-eval[math]==0.4.13'
+examples/qwen3_5/scripts/eval_qwen35.sh \
+  --model 27b \
+  --source ~/Weights/Qwen/Qwen3.5-27B \
+  --converted ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512/final \
+  --output ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512/eval-full-chat
+```
+
+Use `--samples N` for a fixed-size subset, `--source-only` to save a reference report, and
+`--source-report` to reuse that report. The Python CLI also accepts individual lm-eval tasks and
+computes sliding-window NLL, bits per byte, and compression rate on Uncheatable Eval data.
+
+```sh
+uv run --no-sync python -m examples.qwen3_5.eval Qwen/Qwen3.5-2B outputs/qwen35-rwkv outputs/eval \
   --tasks hellaswag --limit 100 --uncheatable /path/to/benchmark.jsonl
 ```
 
-The evaluator uses EleutherAI lm-eval through HFLM and computes sliding-window NLL, bits per byte
-and compression rate on Uncheatable Eval data. Pass `--uncheatable` without a path to use the
-local checkout under `~/Projects/MachineLearning/uncheatable-eval`. The comparison writes
+Pass `--uncheatable` without a path to use the checkout under
+`~/Projects/MachineLearning/uncheatable-eval`. The comparison writes
 `eval_comparison.json` and `eval_comparison.md`.

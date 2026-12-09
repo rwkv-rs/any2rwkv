@@ -3,10 +3,9 @@ set -euo pipefail
 
 # Canonical reproducible conversion pipeline for Qwen3.5 -> Qwen3.5-RWKV7.
 #
-# Encodes the verified multi-stage recipe for Qwen3.5-2B, Qwen3.5-35B-A3B, and
-# Qwen3.5-27B so that critical invariants (4096-token 11823/far_router init,
-# unfrozen RWKV-7 dynamics, hidden_weight=0.25, frozen native GDN/Cmix, and
-# global_batch=16) cannot drift across runs.
+# Initialize the 4096-token frontend, align the RWKV-7 far field, and optionally
+# polish the frontend projections. Global KL uses a global batch of 16 and
+# leaves native GDN and Cmix frozen.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
@@ -23,11 +22,12 @@ Usage:
     [options]
 
 Options:
-  --stage <name>       all (default) | step1_3 | purefar | sweet | gold | gold2
+  --stage <name>       all (default) | step1_3 | far | polish
+  --skip-polish        Finish after far-field alignment
   --from <dir>         Override input checkpoint when running a single Global KL stage
   --nproc <N>          GPUs for Global KL torchrun (default: 8)
   --init-device <dev>  CUDA device for single-GPU step1_3 init (default: cuda:0)
-  --agqa-rank <R>      Override far-field AGQA rank (default: 0 for 2b/35b-a3b, 64 for 27b)
+  --agqa-rank <R>      Override far-field AGQA rank (default: 64)
   --master-port <P>    torchrun rendezvous port (default: 29501)
   --dry-run            Print the exact commands without executing them
   -h, --help           Show this help message
@@ -40,10 +40,11 @@ OUTPUT=""
 TRAIN_TOKENS=""
 VAL_TOKENS=""
 STAGE="all"
+SKIP_POLISH=0
 FROM_DIR=""
 NPROC=8
 INIT_DEVICE="cuda:0"
-AGQA_RANK=""
+AGQA_RANK=64
 MASTER_PORT=29501
 DRY_RUN=0
 
@@ -55,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     --train-tokens) TRAIN_TOKENS="$2"; shift 2 ;;
     --val-tokens) VAL_TOKENS="$2"; shift 2 ;;
     --stage) STAGE="$2"; shift 2 ;;
+    --skip-polish) SKIP_POLISH=1; shift ;;
     --from) FROM_DIR="$2"; shift 2 ;;
     --nproc) NPROC="$2"; shift 2 ;;
     --init-device) INIT_DEVICE="$2"; shift 2 ;;
@@ -73,42 +75,48 @@ if [[ -z "$MODEL" || -z "$SOURCE" || -z "$OUTPUT" || -z "$TRAIN_TOKENS" || -z "$
 fi
 
 case "$STAGE" in
-  all|step1_3|purefar|sweet|gold|gold2) ;;
+  all|step1_3|far|polish) ;;
   *) echo "Error: invalid --stage '$STAGE'" >&2; exit 2 ;;
 esac
 
-# Model-specific verified defaults (matching published conversion checkpoints).
+if [[ -n "$FROM_DIR" && "$STAGE" != "far" && "$STAGE" != "polish" ]]; then
+  echo "Error: --from requires --stage far or --stage polish." >&2
+  exit 2
+fi
+if [[ "$STAGE" == "polish" && "$SKIP_POLISH" -eq 1 ]]; then
+  echo "Error: --skip-polish cannot be used with --stage polish." >&2
+  exit 2
+fi
+
+# Defaults for 8 RTX PRO 6000 GPUs.
 GLOBAL_BATCH=16
 case "$MODEL" in
   2b)
-    DEFAULT_AGQA_RANK=0
     KL_BATCH_SIZE=2
     GRAD_CKPT=0
-    PUREFAR_STEPS=500
-    SWEET_STEPS=250
-    GOLD_STEPS=350
-    GOLD_LR="1e-4"
-    GOLD2_STEPS=150
+    FAR_STEPS=200
+    POLISH_STEPS=200
+    FAR_VAL_INTERVAL=100
+    POLISH_VAL_INTERVAL=100
     ;;
   35b-a3b)
-    DEFAULT_AGQA_RANK=0
     KL_BATCH_SIZE=1
     GRAD_CKPT=1
-    PUREFAR_STEPS=450
-    SWEET_STEPS=250
-    GOLD_STEPS=350
-    GOLD_LR="1e-4"
-    GOLD2_STEPS=150
+    FAR_STEPS=100
+    POLISH_STEPS=100
+    FAR_VAL_INTERVAL=50
+    POLISH_VAL_INTERVAL=50
     ;;
   27b)
-    DEFAULT_AGQA_RANK=64
     KL_BATCH_SIZE=1
     GRAD_CKPT=1
-    PUREFAR_STEPS=300
-    SWEET_STEPS=250
-    GOLD_STEPS=250
-    GOLD_LR="8e-5"
-    GOLD2_STEPS=150
+    FAR_STEPS=60
+    if (( SKIP_POLISH )); then
+      FAR_STEPS=80
+    fi
+    POLISH_STEPS=40
+    FAR_VAL_INTERVAL=60
+    POLISH_VAL_INTERVAL=40
     ;;
   *)
     echo "Error: --model must be one of: 2b, 35b-a3b, 27b (got '$MODEL')" >&2
@@ -116,27 +124,15 @@ case "$MODEL" in
     ;;
 esac
 
-if [[ -z "$AGQA_RANK" ]]; then
-  AGQA_RANK="$DEFAULT_AGQA_RANK"
-fi
-
 if (( NPROC <= 0 || GLOBAL_BATCH % (NPROC * KL_BATCH_SIZE) != 0 )); then
   echo "Error: GLOBAL_BATCH=${GLOBAL_BATCH} must be divisible by nproc (${NPROC}) * batch_size (${KL_BATCH_SIZE})." >&2
   exit 2
 fi
 KL_GRAD_ACCUM=$(( GLOBAL_BATCH / (NPROC * KL_BATCH_SIZE) ))
 
-if (( AGQA_RANK > 0 )); then
-  PUREFAR_NAME="aligned-4096-agqa-purefar"
-else
-  PUREFAR_NAME="aligned-4096-purefar"
-fi
-
 STEP1_3_DIR="${OUTPUT}/step1_3"
-PUREFAR_DIR="${OUTPUT}/${PUREFAR_NAME}"
-SWEET_DIR="${OUTPUT}/aligned-4096-sweet"
-GOLD_DIR="${OUTPUT}/aligned-4096-gold"
-GOLD2_DIR="${OUTPUT}/aligned-4096-gold2"
+FAR_DIR="${OUTPUT}/aligned-4096-far"
+POLISH_DIR="${OUTPUT}/aligned-4096-polish"
 
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
@@ -181,7 +177,7 @@ run_global_kl() {
   local lr="$4"
   local proj_scale="$5"
   local gqa_decay_scale="$6"
-  local val_interval="${7:-50}"
+  local val_interval="$7"
 
   local -a cmd=()
   if (( NPROC > 1 )); then
@@ -231,22 +227,14 @@ if [[ "$STAGE" == "all" || "$STAGE" == "step1_3" ]]; then
   run_step1_3
 fi
 
-if [[ "$STAGE" == "all" || "$STAGE" == "purefar" ]]; then
-  run_global_kl "${FROM_DIR:-$STEP1_3_DIR}" "$PUREFAR_DIR" "$PUREFAR_STEPS" "3e-4" "0.0" "0.3" 50
+if [[ "$STAGE" == "all" || "$STAGE" == "far" ]]; then
+  run_global_kl "${FROM_DIR:-$STEP1_3_DIR}" "$FAR_DIR" "$FAR_STEPS" "3e-4" "0.0" "0.3" "$FAR_VAL_INTERVAL"
+  if (( SKIP_POLISH )); then
+    run_cmd ln -sfnT "${FAR_DIR##*/}" "${OUTPUT}/final"
+  fi
 fi
 
-if [[ "$STAGE" == "all" || "$STAGE" == "sweet" ]]; then
-  run_global_kl "${FROM_DIR:-$PUREFAR_DIR}" "$SWEET_DIR" "$SWEET_STEPS" "1e-4" "0.08" "0.2" 50
-fi
-
-if [[ "$STAGE" == "all" || "$STAGE" == "gold" ]]; then
-  run_global_kl "${FROM_DIR:-$SWEET_DIR}" "$GOLD_DIR" "$GOLD_STEPS" "$GOLD_LR" "0.12" "0.2" 50
-fi
-
-if [[ "$STAGE" == "all" || "$STAGE" == "gold2" ]]; then
-  run_global_kl "${FROM_DIR:-$GOLD_DIR}" "$GOLD2_DIR" "$GOLD2_STEPS" "6e-5" "0.25" "0.2" 50
-fi
-
-if [[ "$STAGE" == "all" && "$DRY_RUN" -eq 0 ]]; then
-  ln -sfn "$(basename -- "$GOLD2_DIR")" "${OUTPUT}/final"
+if [[ "$SKIP_POLISH" -eq 0 && ( "$STAGE" == "all" || "$STAGE" == "polish" ) ]]; then
+  run_global_kl "${FROM_DIR:-$FAR_DIR}" "$POLISH_DIR" "$POLISH_STEPS" "1e-4" "0.10" "0.2" "$POLISH_VAL_INTERVAL"
+  run_cmd ln -sfnT "${POLISH_DIR##*/}" "${OUTPUT}/final"
 fi

@@ -3,14 +3,12 @@
 import json
 import math
 import random
-import re
 from collections import defaultdict
 from collections.abc import Mapping
 from functools import partial
 from numbers import Real
 from pathlib import Path
 from statistics import fmean
-from time import perf_counter
 from types import SimpleNamespace
 
 import torch
@@ -19,8 +17,7 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 DEFAULT_UNCHEATABLE_PATH = Path.home() / "Projects/MachineLearning/uncheatable-eval"
-THINKING_CONTEXT_LENGTH = 8192
-THINKING_MAX_GEN_TOKS = 4096
+MULTIPLE_CHOICE_SUITES = frozenset({"MMLU", "MMLU-Pro", "C-Eval"})
 STANDARD_BENCHMARKS = {
     "MMLU": ("mmlu", "acc", "none"),
     "MMLU-Pro": ("leaderboard_mmlu_pro", "acc", "none"),
@@ -31,323 +28,10 @@ STANDARD_BENCHMARKS = {
     "MBPP": ("mbpp", "pass_at_1", "none"),
 }
 CHAT_BENCHMARKS = STANDARD_BENCHMARKS | {
-    "MMLU-Pro": ("mmlu_pro", "exact_match", "custom-extract"),
+    "GSM8K": ("gsm8k_cot_zeroshot", "exact_match", "flexible-extract"),
     "HumanEval": ("humaneval_instruct", "pass@1", "create_test"),
     "MBPP": ("mbpp_instruct", "pass_at_1", "extract_code"),
 }
-THINKING_BENCHMARKS = CHAT_BENCHMARKS | {
-    "GSM8K": ("gsm8k_cot_zeroshot", "exact_match", "flexible-extract"),
-}
-
-
-def _compact_cache(cache, indices):
-    """Drop finished batch rows from either HF DynamicCache (with GDN) or Qwen35RWKVCache."""
-    if hasattr(cache, "frontend_states"):
-        cache.batch_select_indices(indices)
-        return
-    for layer in cache.layers:
-        if hasattr(layer, "batch_select_indices"):
-            layer.batch_select_indices(indices)
-            continue
-        for attr in ("conv_states", "recurrent_states"):
-            val = getattr(layer, attr, None)
-            if isinstance(val, list):
-                setattr(
-                    layer,
-                    attr,
-                    [
-                        t.index_select(0, indices.to(t.device)) if t is not None else None
-                        for t in val
-                    ],
-                )
-            elif isinstance(val, dict):
-                setattr(
-                    layer,
-                    attr,
-                    {
-                        k: (t.index_select(0, indices.to(t.device)) if t is not None else None)
-                        for k, t in val.items()
-                    },
-                )
-            elif isinstance(val, torch.Tensor):
-                setattr(layer, attr, val.index_select(0, indices.to(val.device)))
-
-
-def _sample_next_token(
-    logits,
-    *,
-    seen,
-    do_sample,
-    temperature,
-    top_k,
-    top_p,
-    presence_penalty,
-    repetition_penalty,
-    generator,
-):
-    scores = logits.float()
-    if seen is not None:
-        if presence_penalty:
-            scores = scores.where(~seen, scores - presence_penalty)
-        if repetition_penalty != 1.0:
-            penalized = torch.where(
-                scores < 0, scores * repetition_penalty, scores / repetition_penalty,
-            )
-            scores = scores.where(~seen, penalized)
-    if not do_sample:
-        return scores.argmax(dim=-1, keepdim=True)
-    if temperature != 1.0:
-        scores = scores / temperature
-    if 0 < top_k < scores.shape[-1]:
-        top_scores, top_indices = torch.topk(scores, top_k, dim=-1)
-        probs = F.softmax(top_scores, dim=-1)
-        if top_p < 1.0:
-            cumprobs = probs.cumsum(dim=-1)
-            remove = (cumprobs - probs) > top_p
-            remove[:, 0] = False
-            probs = probs.masked_fill(remove, 0.0)
-            probs = probs / probs.sum(dim=-1, keepdim=True)
-        picked = torch.multinomial(probs, num_samples=1, generator=generator)
-        return top_indices.gather(-1, picked)
-    probs = F.softmax(scores, dim=-1)
-    if top_p < 1.0:
-        sorted_probs, sorted_indices = torch.sort(probs, descending=True, dim=-1)
-        cumprobs = sorted_probs.cumsum(dim=-1)
-        remove = (cumprobs - sorted_probs) > top_p
-        remove[:, 0] = False
-        sorted_probs = sorted_probs.masked_fill(remove, 0.0)
-        sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True)
-        picked = torch.multinomial(sorted_probs, num_samples=1, generator=generator)
-        return sorted_indices.gather(-1, picked)
-    return torch.multinomial(probs, num_samples=1, generator=generator)
-
-
-@torch.no_grad()
-def fast_thinking_generate(
-    model,
-    context,
-    *,
-    max_length,
-    eos_token_id,
-    attention_mask=None,
-    pad_token_id=None,
-    do_sample=False,
-    temperature=1.0,
-    top_k=0,
-    top_p=1.0,
-    presence_penalty=0.0,
-    repetition_penalty=1.0,
-    prefill=None,
-    generator=None,
-    compact_interval=32,
-):
-    """Batched Thinking decode with O(1) presence penalty, top-k-first sampling and row pruning."""
-    batch, width = context.shape
-    max_new = max_length - width
-    if max_new <= 0:
-        return context
-    device = context.device
-    eos_list = eos_token_id if isinstance(eos_token_id, (list, tuple)) else [eos_token_id]
-    eos_tensor = torch.tensor(eos_list, device=device, dtype=context.dtype)
-    pad_id = pad_token_id if pad_token_id is not None else eos_list[0]
-    is_rwkv = getattr(model.config, "model_type", None) == "qwen3_5_rwkv"
-
-    cache = None
-    if prefill is not None and attention_mask is not None:
-        cache = prefill(context, attention_mask)
-    if cache is not None:
-        out = model(
-            input_ids=context[:, -1:].contiguous(), cache=cache, use_cache=True, logits_to_keep=1,
-        )
-        use_mask = False
-        full_mask = None
-        cur_pos = None
-    elif is_rwkv:
-        if attention_mask is not None and not bool(attention_mask.all()):
-            out = model(
-                input_ids=context, attention_mask=attention_mask, use_cache=True, logits_to_keep=1,
-            )
-        else:
-            out = model(input_ids=context, use_cache=True, logits_to_keep=1)
-        use_mask = False
-        full_mask = None
-        cur_pos = None
-    else:
-        if attention_mask is None:
-            attention_mask = torch.ones_like(context, dtype=torch.long)
-        position_ids = attention_mask.long().cumsum(-1) - 1
-        position_ids.masked_fill_(attention_mask == 0, 0)
-        out = model(
-            input_ids=context,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            use_cache=True,
-            logits_to_keep=1,
-        )
-        use_mask = True
-        full_mask = torch.ones((batch, width + max_new), dtype=attention_mask.dtype, device=device)
-        full_mask[:, :width] = attention_mask
-        cur_pos = position_ids[:, -1:] + 1
-
-    cache = getattr(out, "cache", None)
-    if cache is None:
-        cache = out.past_key_values
-    logits = out.logits[:, -1, :]
-    vocab = logits.shape[-1]
-    seen = (
-        torch.zeros((batch, vocab), device=device, dtype=torch.bool)
-        if (presence_penalty or repetition_penalty != 1.0)
-        else None
-    )
-    generated = torch.full((batch, max_new), pad_id, device=device, dtype=context.dtype)
-    active_rows = torch.arange(batch, device=device)
-    done = torch.zeros(batch, device=device, dtype=torch.bool)
-    actual_steps = max_new
-
-    for step in range(max_new):
-        next_token = _sample_next_token(
-            logits,
-            seen=seen,
-            do_sample=do_sample,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            presence_penalty=presence_penalty,
-            repetition_penalty=repetition_penalty,
-            generator=generator,
-        )
-        next_flat = next_token.squeeze(1)
-        write_token = torch.where(done, pad_id, next_flat)
-        generated[active_rows, step] = write_token
-        if seen is not None:
-            seen.scatter_(1, next_token, True)
-        done = done | torch.isin(next_flat, eos_tensor)
-
-        if (step + 1) % compact_interval == 0 or step + 1 == max_new:
-            keep = torch.nonzero(~done, as_tuple=False).squeeze(1)
-            if keep.numel() == 0:
-                actual_steps = step + 1
-                break
-            if step + 1 < max_new and keep.numel() < active_rows.numel():
-                _compact_cache(cache, keep)
-                next_token = next_token.index_select(0, keep)
-                active_rows = active_rows.index_select(0, keep)
-                done = done.index_select(0, keep)
-                if seen is not None:
-                    seen = seen.index_select(0, keep)
-                if use_mask:
-                    full_mask = full_mask.index_select(0, keep)
-                    cur_pos = cur_pos.index_select(0, keep)
-
-        if step + 1 < max_new:
-            if use_mask:
-                out = model(
-                    input_ids=next_token,
-                    attention_mask=full_mask[:, :width + step + 1],
-                    position_ids=cur_pos,
-                    cache=cache,
-                    use_cache=True,
-                    logits_to_keep=1,
-                )
-                cur_pos = cur_pos + 1
-            else:
-                out = model(
-                    input_ids=next_token,
-                    cache=cache,
-                    use_cache=True,
-                    logits_to_keep=1,
-                )
-            cache = getattr(out, "cache", None)
-            if cache is None:
-                cache = out.past_key_values
-            logits = out.logits[:, -1, :]
-
-    return torch.cat((context, generated[:, :actual_steps]), dim=1)
-
-
-def _thinking_code_predictions(responses, docs):
-    predictions = []
-    for candidates in responses:
-        code = []
-        for response in candidates:
-            block = re.search(
-                r"```(?:python)?[ \t]*\r?\n(.*?)(?:```|\Z)", response, re.DOTALL | re.I,
-            )
-            code.append(block[1] if block else response)
-        predictions.append(code)
-    return predictions
-
-
-def _build_likelihood_requests(build, wrapper, **options):
-    template_args = wrapper.chat_template_args
-    wrapper.chat_template_args = dict(template_args, enable_thinking=False)
-    try:
-        return build(**options)
-    finally:
-        wrapper.chat_template_args = template_args
-
-
-def _build_mmlu_requests(build, **options):
-    options.update(
-        apply_chat_template=False, fewshot_as_multiturn=False,
-        chat_template=None, tokenizer_name="", system_instruction=None,
-    )
-    return build(**options)
-
-
-def _thinking_task_manager(manager, wrapper, *, qwen_sampling=False):
-    class ThinkingTaskManager(manager):
-        def load(self, task_list):
-            loaded = super().load(task_list)
-            for name, task in loaded["tasks"].items():
-                if task.OUTPUT_TYPE != "generate_until":
-                    if name.startswith("mmlu_"):
-                        if qwen_sampling and task.get_config("num_fewshot") is None:
-                            task.set_config("num_fewshot", 5)
-                        task.build_all_requests = partial(
-                            _build_mmlu_requests, task.build_all_requests,
-                        )
-                    else:
-                        task.build_all_requests = partial(
-                            _build_likelihood_requests, task.build_all_requests, wrapper,
-                        )
-                    continue
-                code_task = name in {"humaneval_instruct", "mbpp_instruct"}
-                if qwen_sampling:
-                    task.set_config("generation_kwargs", {
-                        "do_sample": True,
-                        "temperature": 0.6,
-                        "top_p": 0.95,
-                        "top_k": 20,
-                        "presence_penalty": 1.5,
-                        "repetition_penalty": 1.0,
-                    }, update=True)
-                if code_task:
-                    from lm_eval.filters import build_filter_ensemble
-
-                    task.set_config("gen_prefix", None)
-                    task.set_config(
-                        "doc_to_text",
-                        task.get_config("doc_to_text")
-                        + "\nReturn the complete Python solution in a fenced Python code block.",
-                    )
-                    task._filters = [build_filter_ensemble(
-                        "create_test" if name == "humaneval_instruct" else "extract_code",
-                        [("custom", {"filter_fn": _thinking_code_predictions})],
-                    )]
-                elif name == "minerva_math500":
-                    task.set_config(
-                        "doc_to_text",
-                        "{{ problem }}\nPut your final answer in \\boxed{...}.",
-                    )
-                elif name == "gsm8k_cot_zeroshot":
-                    task.set_config(
-                        "doc_to_text",
-                        '{{ question }}\nEnd your response with "The answer is <number>."',
-                    )
-            return loaded
-
-    return ThinkingTaskManager()
 
 
 def _suite_samples(tasks, size, seed):
@@ -385,7 +69,7 @@ def _benchmark_scores(results, plans, benchmarks=STANDARD_BENCHMARKS):
     return scores
 
 
-def _evaluate_distributed(wrapper, evaluate, finish_generation=None, generation_batches=None):
+def _evaluate_distributed(wrapper, evaluate):
     """Keep task aggregation on rank zero and shard inference across all replicas."""
     rank, size = dist.get_rank(), dist.get_world_size()
     names = ("loglikelihood", "loglikelihood_rolling", "generate_until")
@@ -399,15 +83,9 @@ def _evaluate_distributed(wrapper, evaluate, finish_generation=None, generation_
             return False, None
         method, args = received[0]
         requests = [SimpleNamespace(args=item) for item in args]
-        print(f"Rank {rank} started {method} ({len(requests)} requests)", flush=True)
         local = methods[method](requests) if requests else []
-        print(f"Rank {rank} finished {method}", flush=True)
-        trace = method == "generate_until" and generation_batches is not None
-        payload = (local, list(generation_batches)) if trace else local
-        if trace:
-            generation_batches.clear()
         results = [None] * size if rank == 0 else None
-        dist.gather_object(payload, results, dst=0)
+        dist.gather_object(local, results, dst=0)
         return True, results
 
     def dispatch(method, requests):
@@ -422,99 +100,45 @@ def _evaluate_distributed(wrapper, evaluate, finish_generation=None, generation_
                 worker = index % size
             parts[worker].append(request.args)
             positions[worker].append(index)
-        start = perf_counter()
+        work.append({"method": method, "requests_per_rank": [len(part) for part in parts]})
         _, results = exchange([(method, part) for part in parts])
-        stats = {
-            "method": method,
-            "requests_per_rank": [len(part) for part in parts],
-            "seconds": perf_counter() - start,
-        }
-        work.append(stats)
-        if method == "generate_until" and generation_batches is not None:
-            results, batches = zip(*results, strict=True)
-            stats["generation_batches"] = batches
         responses = [None] * len(requests)
         for indices, values in zip(positions, results, strict=True):
             for index, value in zip(indices, values, strict=True):
                 responses[index] = value
-        if method == "generate_until" and finish_generation is not None:
-            return finish_generation(requests, responses)
         return responses
 
     if rank != 0:
         while exchange()[0]:
             pass
         return None
-    for name in names:
-        setattr(wrapper, name, partial(dispatch, name))
     try:
-        result = evaluate()
+        result = evaluate(dispatch)
         result["workers"] = work
         return result
     finally:
         dist.scatter_object_list([None], [None] * size, src=0)
 
 
-@torch.no_grad()
-def _loglikelihood_at_positions(wrapper, forward, requests, disable_tqdm=False, override_bs=None):
-    """Batch causal requests while projecting only hidden states that score a continuation."""
-    from tqdm import tqdm
+def _distributed_lm(wrapper, dispatch):
+    from lm_eval.api.model import LM
 
-    groups = defaultdict(list)
-    for index, (_, context, continuation) in enumerate(requests):
-        prefix = tuple((context + continuation[:-1])[-wrapper.max_length:])
-        groups[prefix].append((index, continuation))
-    prefixes = sorted(groups, key=lambda prefix: (-len(prefix), prefix))
-    batch_size = override_bs or wrapper.batch_size
-    device = wrapper.device
-    res = [None] * len(requests)
+    class DistributedLM(LM):
+        # lm-eval aggregates on rank zero while each worker uses its own HFLM.
+        loglikelihood = staticmethod(partial(dispatch, "loglikelihood"))
+        loglikelihood_rolling = staticmethod(partial(dispatch, "loglikelihood_rolling"))
+        generate_until = staticmethod(partial(dispatch, "generate_until"))
+        apply_chat_template = staticmethod(wrapper.apply_chat_template)
+        chat_template = staticmethod(wrapper.chat_template)
 
-    with tqdm(
-        total=len(requests), disable=disable_tqdm, desc="Running loglikelihood requests",
-    ) as progress:
-        for start in range(0, len(prefixes), batch_size):
-            chunk = prefixes[start:start + batch_size]
-            width = len(chunk[0])
-            input_ids = torch.tensor(
-                [prefix + (0,) * (width - len(prefix)) for prefix in chunk], device=device,
-            )
-            rows, columns, choices = [], [], []
-            for row, prefix in enumerate(chunk):
-                longest = max(len(tokens) for _, tokens in groups[prefix])
-                end = len(rows) + longest
-                rows.extend([row] * longest)
-                columns.extend(range(len(prefix) - longest, len(prefix)))
-                choices.extend(
-                    (index, tokens, end - len(tokens)) for index, tokens in groups[prefix]
-                )
+        @property
+        def tokenizer_name(self):
+            return wrapper.tokenizer_name
 
-            logits = forward(
-                input_ids, torch.tensor(rows, device=device), torch.tensor(columns, device=device),
-            )
-            log_probs = F.log_softmax(logits, dim=-1, dtype=wrapper.softmax_dtype)
-            lengths = [len(tokens) for _, tokens, _ in choices]
-            choice_width = max(lengths)
-            positions = torch.tensor([
-                list(range(offset, offset + len(tokens))) + [0] * (choice_width - len(tokens))
-                for _, tokens, offset in choices
-            ], device=device)
-            targets = torch.tensor([
-                tokens + [0] * (choice_width - len(tokens)) for _, tokens, _ in choices
-            ], device=device)
-            padding = (
-                torch.arange(choice_width, device=device)
-                >= torch.tensor(lengths, device=device)[:, None]
-            )
-            scores = log_probs[positions, targets].masked_fill(padding, 0).sum(dim=1)
-            greedy = ((log_probs.argmax(dim=-1)[positions] == targets) | padding).all(dim=1)
-            for (index, _, _), score, match in zip(
-                choices, scores.tolist(), greedy.tolist(), strict=True,
-            ):
-                res[index] = (score, match)
-                if requests[index][0] is not None:
-                    wrapper.cache_hook.add_partial("loglikelihood", requests[index][0], res[index])
-            progress.update(len(choices))
-    return res
+        def __getattr__(self, name):
+            return getattr(wrapper, name)
+
+    return DistributedLM()
 
 
 def run_lm_eval(
@@ -530,26 +154,18 @@ def run_lm_eval(
     max_gen_toks=None,
     apply_chat_template=False,
     fewshot_as_multiturn=False,
-    enable_thinking=True,
-    qwen_sampling=False,
-    fast_generate=False,
+    enable_thinking=False,
+    think_end_token=None,
     gen_kwargs=None,
     prefill=None,
-    likelihood_forward=None,
     benchmarks=(),
     samples_per_suite=500,
     sample_seed=42,
     **kwargs,
 ):
     """Evaluate a checkpoint or live transformers model with EleutherAI HFLM."""
-    thinking = apply_chat_template and enable_thinking
-    if thinking:
-        if max_length is None:
-            max_length = THINKING_CONTEXT_LENGTH
-        if max_gen_toks is None:
-            max_gen_toks = THINKING_MAX_GEN_TOKS
-    if samples_per_suite is not None and samples_per_suite < 0:
-        raise ValueError("Benchmark sample size must be nonnegative")
+    if benchmarks and (tasks or limit is not None):
+        raise ValueError("Benchmark suites require no explicit tasks or task limit")
     if max_gen_toks is not None:
         if max_gen_toks <= 0:
             raise ValueError("max_gen_toks must be positive")
@@ -564,227 +180,93 @@ def run_lm_eval(
         raise
     if isinstance(model, Path):
         model = str(model)
-    options = {
-        key: value for key, value in {"device": device, "max_length": max_length}.items()
-        if value is not None
-    }
-    if apply_chat_template:
-        options["chat_template_args"] = {"enable_thinking": enable_thinking}
     if max_gen_toks is not None:
         if isinstance(gen_kwargs, str):
             from lm_eval.utils import simple_parse_args_string
 
             gen_kwargs = simple_parse_args_string(gen_kwargs)
         gen_kwargs = dict(gen_kwargs or {}, max_gen_toks=max_gen_toks)
+    if apply_chat_template and enable_thinking and think_end_token is None:
+        think_end_token = "</think>"
+    model_options = {
+        key: value for key, value in {"device": device, "max_length": max_length}.items()
+        if value is not None
+    }
 
-        class BudgetedHFLM(HFLM):
-            # HFLM exposes a read-only default and forwards unknown model kwargs.
-            def __init__(self, *, max_gen_toks, **model_options):
-                self._max_gen_toks = max_gen_toks
-                super().__init__(**model_options)
-
-            @property
-            def max_gen_toks(self):
-                return self._max_gen_toks
-
-        HFLM = BudgetedHFLM
-        options["max_gen_toks"] = max_gen_toks
-    wrapper = HFLM(
-        pretrained=model, tokenizer=tokenizer, backend="causal", batch_size=batch_size, **options
-    )
-    if gen_kwargs is not None:
-        kwargs["gen_kwargs"] = gen_kwargs
-    kwargs.update(
-        apply_chat_template=apply_chat_template, fewshot_as_multiturn=fewshot_as_multiturn,
-    )
-    if likelihood_forward is not None:
-        wrapper._loglikelihood_tokens = partial(
-            _loglikelihood_at_positions, wrapper, likelihood_forward,
+    def evaluate_group(suites, *, chat):
+        options = model_options.copy()
+        if chat:
+            options.update(enable_thinking=enable_thinking, think_end_token=think_end_token)
+        wrapper = HFLM(
+            pretrained=model, tokenizer=tokenizer, backend="causal", batch_size=batch_size,
+            **options,
         )
-    if prefill is not None and not (thinking and fast_generate):
-        generate = wrapper._model_generate
+        if prefill is not None:
+            generate = wrapper._model_generate
 
-        def generate_with_prefill(context, **options):
-            cache = prefill(context, options["attention_mask"])
-            if cache is None:
-                return generate(context, **options)
-            length = cache.get_seq_length()
-            options["max_length"] -= length
-            continuation = generate(context[:, length:].contiguous(), cache=cache, **options)
-            return torch.cat((context[:, :length], continuation), dim=1)
+            def generate_with_prefill(context, **options):
+                cache = prefill(context, options["attention_mask"])
+                if cache is None:
+                    return generate(context, **options)
+                length = cache.get_seq_length()
+                options["max_length"] -= length
+                continuation = generate(context[:, length:].contiguous(), cache=cache, **options)
+                return torch.cat((context[:, :length], continuation), dim=1)
 
-        wrapper._model_generate = generate_with_prefill
+            wrapper._model_generate = generate_with_prefill
 
-    generation_batches = [] if thinking else None
-    if thinking:
-        from lm_eval.models.utils import normalize_gen_kwargs
+        eval_options = dict(
+            kwargs, num_fewshot=num_fewshot, apply_chat_template=chat,
+            fewshot_as_multiturn=chat and fewshot_as_multiturn,
+        )
+        if gen_kwargs is not None and (chat or not apply_chat_template):
+            eval_options["gen_kwargs"] = gen_kwargs
 
-        generate_until = wrapper.generate_until
-        generate_tokens = wrapper._model_generate
-        eos = wrapper.model.generation_config.eos_token_id
-        eos = eos if isinstance(eos, list) else [eos]
-        eos_ids = sorted({token for token in [wrapper.eot_token_id, *eos] if token is not None})
-        sampling_generator = None
+        def evaluate(lm):
+            if not suites:
+                return simple_evaluate(model=lm, tasks=list(tasks), limit=limit, **eval_options)
+            from lm_eval.tasks import TaskManager
 
-        def generate_thinking_requests(requests, **options):
-            nonlocal sampling_generator
-            if qwen_sampling and (seed := kwargs.get("torch_random_seed", 1234)) is not None:
-                rank_seed = seed + (dist.get_rank() if dist.is_initialized() else 0)
-                torch.manual_seed(rank_seed)
-                if fast_generate and isinstance(wrapper.model, torch.nn.Module):
-                    sampling_generator = torch.Generator(device=wrapper.model.device)
-                    sampling_generator.manual_seed(rank_seed)
-            requests = [
-                SimpleNamespace(args=(
-                    prompt, normalize_gen_kwargs(dict(settings, until=[]), wrapper.max_gen_toks),
-                ))
-                for prompt, settings in (request.args for request in requests)
-            ]
-            return generate_until(requests, **options)
-
-        def generate_thinking_tokens(context, *, stop, max_length, **options):
-            start = perf_counter()
-            batch, width = context.shape
-            if fast_generate and isinstance(wrapper.model, torch.nn.Module):
-                tokens = fast_thinking_generate(
-                    wrapper.model,
-                    context,
-                    max_length=max_length,
-                    eos_token_id=eos_ids,
-                    attention_mask=options.get("attention_mask"),
-                    pad_token_id=options.get("pad_token_id", wrapper.tokenizer.pad_token_id),
-                    do_sample=bool(options.get("do_sample", False)),
-                    temperature=float(options.get("temperature", 1.0)),
-                    top_k=int(options.get("top_k", 0) or 0),
-                    top_p=float(options.get("top_p", 1.0)),
-                    presence_penalty=float(options.get("presence_penalty", 0.0) or 0.0),
-                    repetition_penalty=float(options.get("repetition_penalty", 1.0) or 1.0),
-                    prefill=prefill,
-                    generator=sampling_generator,
-                )
-            else:
-                options.pop("presence_penalty", None)
-                tokens = generate_tokens(
-                    context, max_length=max_length, stop=[], **dict(options, eos_token_id=eos_ids),
-                )
-            completion = tokens[:, width:]
-            steps = completion.shape[1]
-            ended = torch.isin(completion, completion.new_tensor(eos_ids))
-            finished = ended.any(dim=1)
-            lengths = torch.where(finished, ended.int().argmax(dim=1) + 1, steps)
-            generation_batches.append({
-                "batch_size": batch,
-                "prompt_width": width,
-                "steps": steps,
-                "tokens": lengths.sum().item(),
-                "hit_cap": (~finished).sum().item() if tokens.shape[1] == max_length else 0,
-                "seconds": perf_counter() - start,
-            })
-            return tokens
-
-        wrapper.generate_until = generate_thinking_requests
-        wrapper._model_generate = generate_thinking_tokens
-
-    if likelihood_forward is not None and dist.is_initialized():
-        generate_batch = wrapper._model_generate
-        rank = dist.get_rank()
-
-        def trace_generation(context, **options):
-            batch, prompt_width = context.shape
-            budget = options["max_length"] - prompt_width
-            start = perf_counter()
-            print(f"Rank {rank} generation batch {batch} prompts", flush=True)
-            tokens = generate_batch(context, **options)
-            print(
-                f"Rank {rank} generated {tokens.shape[1] - prompt_width}/{budget} steps "
-                f"for {batch} prompts in {perf_counter() - start:.3f}s", flush=True,
+            manager = eval_options.pop("task_manager", None) or TaskManager()
+            definitions = CHAT_BENCHMARKS if chat else STANDARD_BENCHMARKS
+            plans, selected_tasks = {}, {}
+            for suite in suites:
+                suite_tasks = manager.load([definitions[suite][0]])["tasks"]
+                plan = _suite_samples(suite_tasks, samples_per_suite, sample_seed)
+                plans[suite] = plan
+                selected_tasks.update({name: suite_tasks[name] for name in plan})
+            eval_options.update(task_manager=manager, log_samples=True, bootstrap_iters=0)
+            samples = {name: indices for plan in plans.values() for name, indices in plan.items()}
+            result = simple_evaluate(
+                model=lm,
+                tasks=list(selected_tasks.values()),
+                samples=samples,
+                **eval_options,
             )
-            return tokens
+            result["benchmarks"] = _benchmark_scores(result, plans, definitions)
+            return result
 
-        wrapper._model_generate = trace_generation
-
-    thinking_counts = defaultdict(lambda: {"count": 0, "closed": 0, "nonempty_final": 0})
-
-    def finish_generation(requests, responses):
-        finals = []
-        for request, response in zip(requests, responses, strict=True):
-            _, delimiter, answer = response.partition("</think>")
-            final = answer.lstrip()
-            counts = thinking_counts[request.task_name]
-            counts["count"] += 1
-            counts["closed"] += bool(delimiter)
-            counts["nonempty_final"] += bool(final)
-            finals.append(final)
-        return finals
-
-    def evaluate():
-        if not benchmarks:
-            if thinking:
-                from lm_eval.tasks import TaskManager
-
-                kwargs["task_manager"] = _thinking_task_manager(
-                    TaskManager, wrapper, qwen_sampling=qwen_sampling,
-                )
-            return simple_evaluate(
-                model=wrapper, tasks=list(tasks), num_fewshot=num_fewshot, limit=limit, **kwargs
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            return _evaluate_distributed(
+                wrapper, lambda dispatch: evaluate(_distributed_lm(wrapper, dispatch)),
             )
-        from lm_eval.tasks import TaskManager
+        return evaluate(wrapper)
 
-        if tasks or limit is not None:
-            raise ValueError("Benchmark suites require no explicit tasks or task limit")
-        manager = TaskManager()
-        definitions = (
-            THINKING_BENCHMARKS if thinking
-            else CHAT_BENCHMARKS if apply_chat_template else STANDARD_BENCHMARKS
-        )
-        plans, selected_tasks = {}, {}
-        for suite in benchmarks:
-            name = definitions[suite][0]
-            suite_tasks = manager.load([name])["tasks"]
-            if name == "humaneval_instruct" and not thinking:
-                # Its assistant prefix and code filter handle Markdown, but the
-                # inherited completion stops can cut off valid Python code.
-                suite_tasks[name].set_config("generation_kwargs", {"until": []}, update=True)
-            plan = _suite_samples(suite_tasks, samples_per_suite, sample_seed)
-            plans[suite] = plan
-            selected_tasks.update({name: suite_tasks[name] for name in plan})
-        result = simple_evaluate(
-            model=wrapper,
-            tasks=list(selected_tasks.values()),
-            task_manager=(
-                _thinking_task_manager(TaskManager, wrapper, qwen_sampling=qwen_sampling)
-                if thinking else manager
-            ),
-            num_fewshot=num_fewshot,
-            samples={name: indices for plan in plans.values() for name, indices in plan.items()},
-            log_samples=True,
-            bootstrap_iters=0,
-            **kwargs,
-        )
-        result["benchmarks"] = _benchmark_scores(result, plans, definitions)
-        if thinking:
-            for suite, plan in plans.items():
-                counts = [thinking_counts[name] for name in plan if name in thinking_counts]
-                if counts:
-                    result["benchmarks"][suite]["thinking"] = {
-                        key: sum(count[key] for count in counts) for key in counts[0]
-                    }
-        return result
+    if not apply_chat_template or not benchmarks:
+        return evaluate_group(benchmarks, chat=apply_chat_template)
 
-    if dist.is_initialized() and dist.get_world_size() > 1:
-        return _evaluate_distributed(
-            wrapper, evaluate, finish_generation if thinking else None, generation_batches,
-        )
-    if thinking:
-        generate_requests = wrapper.generate_until
-
-        def generate_final_answers(requests, **options):
-            return finish_generation(requests, generate_requests(requests, **options))
-
-        wrapper.generate_until = generate_final_answers
-    result = evaluate()
-    if thinking:
-        result["generation_batches"] = generation_batches
+    mc_suites = [suite for suite in benchmarks if suite in MULTIPLE_CHOICE_SUITES]
+    gen_suites = [suite for suite in benchmarks if suite not in MULTIPLE_CHOICE_SUITES]
+    if not mc_suites:
+        return evaluate_group(gen_suites, chat=True)
+    result = evaluate_group(mc_suites, chat=False)
+    if gen_suites:
+        generated = evaluate_group(gen_suites, chat=True)
+        if result is not None:
+            for key in ("results", "samples", "benchmarks"):
+                result[key].update(generated[key])
+            if "workers" in generated:
+                result["workers"].extend(generated["workers"])
     return result
 
 
@@ -932,7 +414,7 @@ def compare_eval_reports(source_report, converted_report, output_dir=None):
         )
     result = {"metrics": metrics, "markdown": "\n".join(lines) + "\n"}
     if "benchmarks" in source_report:
-        telemetry = {"workers", "wall_seconds", "generation_batches", "batch_size"}
+        telemetry = {"workers", "wall_seconds", "batch_size"}
         before_options = {
             k: v for k, v in source_report["evaluation"].items() if k not in telemetry
         }

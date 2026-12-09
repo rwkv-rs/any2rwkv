@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Canonical reproducible 6-benchmark Thinking Mode evaluation for Qwen3.5 vs Qwen3.5-RWKV7.
-#
-# Evaluates full MMLU (14,042; standard 5-shot loglikelihood), MMLU-Pro (12,032),
-# GSM8K (1,319), MATH-500 (500), HumanEval (164), and MBPP (500) in Thinking Mode
-# with </think> stripping and a 16,384-token generation budget (20,480 context).
+# Evaluate Qwen3.5 and Qwen3.5-RWKV7 with native lm-eval settings.
+# Multiple-choice suites (MMLU, MMLU-Pro, C-Eval) always use non-thinking
+# loglikelihood with the original task prompts. Chat and thinking modes apply
+# to generative suites.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
@@ -16,19 +15,20 @@ Usage:
   examples/qwen3_5/scripts/eval_qwen35.sh \
     --model {2b|35b-a3b|27b} \
     --source <hf_model_dir> \
-    --converted <converted_checkpoint_dir> \
+    [--converted <converted_checkpoint_dir>] \
     --output <eval_output_dir> \
     [options]
 
 Options:
   --nproc <N>                 GPUs for distributed eval (default: 8)
-  --batch-size <B>            Per-GPU batch size (default: 256 for 2b, 64 for 35b-a3b, 48 for 27b)
+  --batch-size <B>            Per-GPU batch size (default: 8 for 2b, 4 for 35b-a3b, 2 for 27b)
   --samples <N>               Questions per suite; 0 evaluates every question (default: 0)
-  --context-length <L>        Context window (default: 20480)
-  --max-gen-toks <G>          Max generation tokens in Thinking Mode (default: 16384)
-  --no-qwen-sampling          Disable Qwen3.5 official Thinking Mode sampling (use greedy)
-  --repetition-penalty <R>    Optional generation repetition penalty
-  --source-only               Evaluate only the source model and save source_eval.json
+  --chat, --no-thinking       Use non-thinking chat for generation (default)
+  --thinking                  Use thinking chat for generation
+  --context-length <L>        Context window (chat: 8192, thinking: 20480)
+  --max-gen-toks <G>           Generation token limit (chat: 2048, thinking: 16384)
+  --gen-kwargs <options>      Override native lm-eval generation options (key=value,...)
+  --source-only               Save source_eval.json without a converted checkpoint
   --source-report <path>      Reuse an existing source_eval.json
   --master-port <P>           torchrun rendezvous port (default: 29511)
   --dry-run                   Print the exact command without executing it
@@ -43,10 +43,10 @@ OUTPUT=""
 NPROC=8
 BATCH_SIZE=""
 SAMPLES=0
-CONTEXT_LENGTH=20480
-MAX_GEN_TOKS=16384
-QWEN_SAMPLING=1
-REPETITION_PENALTY=""
+THINKING=0
+CONTEXT_LENGTH=""
+MAX_GEN_TOKS=""
+GEN_KWARGS=""
 SOURCE_ONLY=0
 SOURCE_REPORT=""
 MASTER_PORT=29511
@@ -61,10 +61,11 @@ while [[ $# -gt 0 ]]; do
     --nproc) NPROC="$2"; shift 2 ;;
     --batch-size) BATCH_SIZE="$2"; shift 2 ;;
     --samples) SAMPLES="$2"; shift 2 ;;
+    --chat|--no-thinking) THINKING=0; shift ;;
+    --thinking) THINKING=1; shift ;;
     --context-length) CONTEXT_LENGTH="$2"; shift 2 ;;
     --max-gen-toks) MAX_GEN_TOKS="$2"; shift 2 ;;
-    --no-qwen-sampling) QWEN_SAMPLING=0; shift ;;
-    --repetition-penalty) REPETITION_PENALTY="$2"; shift 2 ;;
+    --gen-kwargs) GEN_KWARGS="$2"; shift 2 ;;
     --source-only) SOURCE_ONLY=1; shift ;;
     --source-report) SOURCE_REPORT="$2"; shift 2 ;;
     --master-port) MASTER_PORT="$2"; shift 2 ;;
@@ -74,24 +75,32 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$MODEL" || -z "$SOURCE" || -z "$CONVERTED" || -z "$OUTPUT" ]]; then
-  echo "Error: --model, --source, --converted, and --output are required." >&2
+if [[ -z "$MODEL" || -z "$SOURCE" || -z "$OUTPUT" || ( -z "$CONVERTED" && "$SOURCE_ONLY" -eq 0 ) ]]; then
+  echo "Error: --model, --source, and --output are required, along with --converted unless using --source-only." >&2
   usage >&2
   exit 2
 fi
 
 case "$MODEL" in
-  2b) DEFAULT_BATCH_SIZE=256 ;;
-  35b-a3b) DEFAULT_BATCH_SIZE=64 ;;
-  27b) DEFAULT_BATCH_SIZE=48 ;;
+  2b) DEFAULT_BATCH_SIZE=8 ;;
+  35b-a3b) DEFAULT_BATCH_SIZE=4 ;;
+  27b) DEFAULT_BATCH_SIZE=2 ;;
   *)
     echo "Error: --model must be one of: 2b, 35b-a3b, 27b (got '$MODEL')" >&2
     exit 2
     ;;
 esac
 
-if [[ -z "$BATCH_SIZE" ]]; then
-  BATCH_SIZE="$DEFAULT_BATCH_SIZE"
+BATCH_SIZE="${BATCH_SIZE:-$DEFAULT_BATCH_SIZE}"
+if (( THINKING )); then
+  CONTEXT_LENGTH="${CONTEXT_LENGTH:-20480}"
+  MAX_GEN_TOKS="${MAX_GEN_TOKS:-16384}"
+  GEN_KWARGS="${GEN_KWARGS:-do_sample=True,temperature=0.6,top_p=0.95,top_k=20,repetition_penalty=1.05}"
+  THINKING_FLAG=--enable-thinking
+else
+  CONTEXT_LENGTH="${CONTEXT_LENGTH:-8192}"
+  MAX_GEN_TOKS="${MAX_GEN_TOKS:-2048}"
+  THINKING_FLAG=--no-enable-thinking
 fi
 
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
@@ -115,7 +124,7 @@ fi
 
 cmd+=(
   "$SOURCE"
-  "$CONVERTED"
+  "${CONVERTED:-$SOURCE}"
   "$OUTPUT"
   --benchmarks MMLU MMLU-Pro GSM8K MATH-500 HumanEval MBPP
   --samples-per-suite "$SAMPLES"
@@ -123,15 +132,12 @@ cmd+=(
   --context-length "$CONTEXT_LENGTH"
   --max-gen-toks "$MAX_GEN_TOKS"
   --apply-chat-template
-  --enable-thinking
+  "$THINKING_FLAG"
   --confirm-run-code
 )
 
-if (( QWEN_SAMPLING )); then
-  cmd+=(--qwen-sampling)
-fi
-if [[ -n "$REPETITION_PENALTY" ]]; then
-  cmd+=(--repetition-penalty "$REPETITION_PENALTY")
+if [[ -n "$GEN_KWARGS" ]]; then
+  cmd+=(--gen-kwargs "$GEN_KWARGS")
 fi
 if (( SOURCE_ONLY )); then
   cmd+=(--source-only)
