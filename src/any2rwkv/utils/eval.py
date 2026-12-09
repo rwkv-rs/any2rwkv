@@ -17,17 +17,28 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 DEFAULT_UNCHEATABLE_PATH = Path.home() / "Projects/MachineLearning/uncheatable-eval"
+MULTIPLE_CHOICE_SUITES = frozenset({"MMLU", "MMLU-Pro", "C-Eval"})
 STANDARD_BENCHMARKS = {
     "MMLU": ("mmlu", "acc", "none"),
+    "MMLU-Pro": ("leaderboard_mmlu_pro", "acc", "none"),
     "C-Eval": ("ceval-valid", "acc", "none"),
     "GSM8K": ("gsm8k_cot", "exact_match", "flexible-extract"),
     "MATH-500": ("minerva_math500", "math_verify", "none"),
     "HumanEval": ("humaneval", "pass@1", "create_test"),
     "MBPP": ("mbpp", "pass_at_1", "none"),
 }
+CHAT_BENCHMARKS = STANDARD_BENCHMARKS | {
+    "GSM8K": ("gsm8k_cot_zeroshot", "exact_match", "flexible-extract"),
+    "HumanEval": ("humaneval_instruct", "pass@1", "create_test"),
+    "MBPP": ("mbpp_instruct", "pass_at_1", "extract_code"),
+}
 
 
 def _suite_samples(tasks, size, seed):
+    if size is None or size == 0:
+        return {name: list(range(len(task.eval_docs))) for name, task in sorted(tasks.items())}
+    if size < 0:
+        raise ValueError("Benchmark sample size must be nonnegative")
     population = [
         (name, index)
         for name, task in sorted(tasks.items())
@@ -40,10 +51,10 @@ def _suite_samples(tasks, size, seed):
     return {name: sorted(indices) for name, indices in sorted(samples.items())}
 
 
-def _benchmark_scores(results, plans):
+def _benchmark_scores(results, plans, benchmarks=STANDARD_BENCHMARKS):
     scores = {}
     for suite, plan in plans.items():
-        _, metric, filter_name = STANDARD_BENCHMARKS[suite]
+        _, metric, filter_name = benchmarks[suite]
         values, documents = [], {}
         for name, indices in plan.items():
             selected = [
@@ -101,14 +112,33 @@ def _evaluate_distributed(wrapper, evaluate):
         while exchange()[0]:
             pass
         return None
-    for name in names:
-        setattr(wrapper, name, partial(dispatch, name))
     try:
-        result = evaluate()
+        result = evaluate(dispatch)
         result["workers"] = work
         return result
     finally:
         dist.scatter_object_list([None], [None] * size, src=0)
+
+
+def _distributed_lm(wrapper, dispatch):
+    from lm_eval.api.model import LM
+
+    class DistributedLM(LM):
+        # lm-eval aggregates on rank zero while each worker uses its own HFLM.
+        loglikelihood = staticmethod(partial(dispatch, "loglikelihood"))
+        loglikelihood_rolling = staticmethod(partial(dispatch, "loglikelihood_rolling"))
+        generate_until = staticmethod(partial(dispatch, "generate_until"))
+        apply_chat_template = staticmethod(wrapper.apply_chat_template)
+        chat_template = staticmethod(wrapper.chat_template)
+
+        @property
+        def tokenizer_name(self):
+            return wrapper.tokenizer_name
+
+        def __getattr__(self, name):
+            return getattr(wrapper, name)
+
+    return DistributedLM()
 
 
 def run_lm_eval(
@@ -121,6 +151,12 @@ def run_lm_eval(
     limit=None,
     device=None,
     max_length=None,
+    max_gen_toks=None,
+    apply_chat_template=False,
+    fewshot_as_multiturn=False,
+    enable_thinking=False,
+    think_end_token=None,
+    gen_kwargs=None,
     prefill=None,
     benchmarks=(),
     samples_per_suite=500,
@@ -128,6 +164,13 @@ def run_lm_eval(
     **kwargs,
 ):
     """Evaluate a checkpoint or live transformers model with EleutherAI HFLM."""
+    if benchmarks and (tasks or limit is not None):
+        raise ValueError("Benchmark suites require no explicit tasks or task limit")
+    if max_gen_toks is not None:
+        if max_gen_toks <= 0:
+            raise ValueError("max_gen_toks must be positive")
+        if max_length is not None and max_length <= max_gen_toks:
+            raise ValueError("max_length must be greater than max_gen_toks")
     try:
         from lm_eval import simple_evaluate
         from lm_eval.models.huggingface import HFLM
@@ -137,59 +180,94 @@ def run_lm_eval(
         raise
     if isinstance(model, Path):
         model = str(model)
-    options = {
+    if max_gen_toks is not None:
+        if isinstance(gen_kwargs, str):
+            from lm_eval.utils import simple_parse_args_string
+
+            gen_kwargs = simple_parse_args_string(gen_kwargs)
+        gen_kwargs = dict(gen_kwargs or {}, max_gen_toks=max_gen_toks)
+    if apply_chat_template and enable_thinking and think_end_token is None:
+        think_end_token = "</think>"
+    model_options = {
         key: value for key, value in {"device": device, "max_length": max_length}.items()
         if value is not None
     }
-    wrapper = HFLM(
-        pretrained=model, tokenizer=tokenizer, backend="causal", batch_size=batch_size, **options
-    )
-    if prefill is not None:
-        generate = wrapper._model_generate
 
-        def generate_with_prefill(context, **options):
-            cache = prefill(context, options["attention_mask"])
-            if cache is None:
-                return generate(context, **options)
-            length = cache.get_seq_length()
-            options["max_length"] -= length
-            continuation = generate(context[:, length:].contiguous(), cache=cache, **options)
-            return torch.cat((context[:, :length], continuation), dim=1)
-
-        wrapper._model_generate = generate_with_prefill
-
-    def evaluate():
-        if not benchmarks:
-            return simple_evaluate(
-                model=wrapper, tasks=list(tasks), num_fewshot=num_fewshot, limit=limit, **kwargs
-            )
-        from lm_eval.tasks import TaskManager
-
-        if tasks or limit is not None or samples_per_suite < 1:
-            raise ValueError("Sampled suites require a positive sample size and no task limit")
-        manager = TaskManager()
-        plans, selected_tasks = {}, {}
-        for suite in benchmarks:
-            suite_tasks = manager.load([STANDARD_BENCHMARKS[suite][0]])["tasks"]
-            plan = _suite_samples(suite_tasks, samples_per_suite, sample_seed)
-            plans[suite] = plan
-            selected_tasks.update({name: suite_tasks[name] for name in plan})
-        result = simple_evaluate(
-            model=wrapper,
-            tasks=list(selected_tasks.values()),
-            task_manager=manager,
-            num_fewshot=num_fewshot,
-            samples={name: indices for plan in plans.values() for name, indices in plan.items()},
-            log_samples=True,
-            bootstrap_iters=0,
-            **kwargs,
+    def evaluate_group(suites, *, chat):
+        options = model_options.copy()
+        if chat:
+            options.update(enable_thinking=enable_thinking, think_end_token=think_end_token)
+        wrapper = HFLM(
+            pretrained=model, tokenizer=tokenizer, backend="causal", batch_size=batch_size,
+            **options,
         )
-        result["benchmarks"] = _benchmark_scores(result, plans)
-        return result
+        if prefill is not None:
+            generate = wrapper._model_generate
 
-    if dist.is_initialized() and dist.get_world_size() > 1:
-        return _evaluate_distributed(wrapper, evaluate)
-    return evaluate()
+            def generate_with_prefill(context, **options):
+                cache = prefill(context, options["attention_mask"])
+                if cache is None:
+                    return generate(context, **options)
+                length = cache.get_seq_length()
+                options["max_length"] -= length
+                continuation = generate(context[:, length:].contiguous(), cache=cache, **options)
+                return torch.cat((context[:, :length], continuation), dim=1)
+
+            wrapper._model_generate = generate_with_prefill
+
+        eval_options = dict(
+            kwargs, num_fewshot=num_fewshot, apply_chat_template=chat,
+            fewshot_as_multiturn=chat and fewshot_as_multiturn,
+        )
+        if gen_kwargs is not None and (chat or not apply_chat_template):
+            eval_options["gen_kwargs"] = gen_kwargs
+
+        def evaluate(lm):
+            if not suites:
+                return simple_evaluate(model=lm, tasks=list(tasks), limit=limit, **eval_options)
+            from lm_eval.tasks import TaskManager
+
+            manager = eval_options.pop("task_manager", None) or TaskManager()
+            definitions = CHAT_BENCHMARKS if chat else STANDARD_BENCHMARKS
+            plans, selected_tasks = {}, {}
+            for suite in suites:
+                suite_tasks = manager.load([definitions[suite][0]])["tasks"]
+                plan = _suite_samples(suite_tasks, samples_per_suite, sample_seed)
+                plans[suite] = plan
+                selected_tasks.update({name: suite_tasks[name] for name in plan})
+            eval_options.update(task_manager=manager, log_samples=True, bootstrap_iters=0)
+            samples = {name: indices for plan in plans.values() for name, indices in plan.items()}
+            result = simple_evaluate(
+                model=lm,
+                tasks=list(selected_tasks.values()),
+                samples=samples,
+                **eval_options,
+            )
+            result["benchmarks"] = _benchmark_scores(result, plans, definitions)
+            return result
+
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            return _evaluate_distributed(
+                wrapper, lambda dispatch: evaluate(_distributed_lm(wrapper, dispatch)),
+            )
+        return evaluate(wrapper)
+
+    if not apply_chat_template or not benchmarks:
+        return evaluate_group(benchmarks, chat=apply_chat_template)
+
+    mc_suites = [suite for suite in benchmarks if suite in MULTIPLE_CHOICE_SUITES]
+    gen_suites = [suite for suite in benchmarks if suite not in MULTIPLE_CHOICE_SUITES]
+    if not mc_suites:
+        return evaluate_group(gen_suites, chat=True)
+    result = evaluate_group(mc_suites, chat=False)
+    if gen_suites:
+        generated = evaluate_group(gen_suites, chat=True)
+        if result is not None:
+            for key in ("results", "samples", "benchmarks"):
+                result[key].update(generated[key])
+            if "workers" in generated:
+                result["workers"].extend(generated["workers"])
+    return result
 
 
 def _rows(paths):
@@ -336,8 +414,13 @@ def compare_eval_reports(source_report, converted_report, output_dir=None):
         )
     result = {"metrics": metrics, "markdown": "\n".join(lines) + "\n"}
     if "benchmarks" in source_report:
-        before_options = {k: v for k, v in source_report["evaluation"].items() if k != "workers"}
-        after_options = {k: v for k, v in converted_report["evaluation"].items() if k != "workers"}
+        telemetry = {"workers", "wall_seconds", "batch_size"}
+        before_options = {
+            k: v for k, v in source_report["evaluation"].items() if k not in telemetry
+        }
+        after_options = {
+            k: v for k, v in converted_report["evaluation"].items() if k not in telemetry
+        }
         if before_options != after_options:
             raise ValueError("Source and converted evaluations used different benchmark settings")
         rows = compare_benchmarks(source_report["benchmarks"], converted_report["benchmarks"])
