@@ -83,3 +83,15 @@ uv run --no-sync python -m examples.qwen3_5.eval Qwen/Qwen3.5-2B outputs/qwen35-
 Pass `--uncheatable` without a path to use the checkout under
 `~/Projects/MachineLearning/uncheatable-eval`. The comparison writes
 `eval_comparison.json` and `eval_comparison.md`.
+
+## Published Checkpoints (`rwkv-rs/qwen2rwkv`)
+
+Converted `Qwen3.5` checkpoints (Hybrid GDN + Bounded-SWA `W=1024, Sink=4` + RWKV-7 with AWS Pre-RoPE AGQA `rank=64`, `0` LoRA, frozen GDN/Cmix/norms/embed/`lm_head`) are published at [huggingface.co/rwkv-rs/qwen2rwkv](https://huggingface.co/rwkv-rs/qwen2rwkv).
+
+Full 6-benchmark evaluation (`lm-eval 0.4.13`, 28,557 total questions; non-thinking `loglikelihood` for `MMLU` / `MMLU-Pro`, non-thinking chat `max_gen_toks=2048` for `GSM8K` / `MATH-500` / `HumanEval` / `MBPP`):
+
+| Model (`subfolder`) | Time (8× PRO 6000) | MMLU | MMLU-Pro | GSM8K | MATH-500 | HumanEval | MBPP | Macro Avg (Δ) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3.5-2B` (source → conv) | **13m 11s** | 59.33 → **59.23%** | 31.30 → **31.23%** | 68.69 → **68.61%** | 60.20 → **58.00%** | 46.95 → **53.05%** | 42.80 → **43.40%** | 51.54 → **52.25%** (**+0.71 pp**) |
+| `Qwen3.5-27B` (source → conv) | **37m 50s** | 84.43 → **84.60%** | 65.95 → **66.01%** | 85.97 → **86.35%** | 89.00 → **85.40%** | 97.56 → **96.34%** | 82.40 → **81.80%** | 84.22 → **83.42%** (-0.80 pp) |
+| `Qwen3.5-35B-A3B` (source → conv) | **30m 28s** | 82.82 → **82.72%** | 62.09 → **61.87%** | 85.67 → **85.29%** | 89.20 → **86.60%** | 92.68 → **92.07%** | 80.40 → **78.00%** | 82.14 → **81.09%** (-1.05 pp) |
