@@ -57,9 +57,12 @@ examples/qwen3_5/scripts/convert_qwen35.sh \
 
 The evaluation launcher runs the full MMLU, MMLU-Pro, GSM8K, MATH-500, HumanEval, and MBPP
 suites through lm-eval 0.4.13. Multiple-choice suites, including optional C-Eval in the Python
-CLI, always use non-thinking loglikelihood. Generation uses non-thinking chat by default
-with an 8192-token context and up to 2048 new tokens. Pass `--thinking` for a 20480-token
-context, up to 16384 new tokens, and native reasoning-trace removal and sampling.
+CLI, always use non-thinking loglikelihood. The launcher defaults to Thinking mode
+(`--thinking`) for generation, with a 20480-token context and up to 16384 new tokens.
+It removes reasoning traces before scoring and samples with
+`do_sample=True,temperature=0.6,top_p=0.95,top_k=20,repetition_penalty=1.05`.
+Pass `--chat` or `--no-thinking` for non-thinking chat with an 8192-token context and
+up to 2048 new tokens.
 
 ```sh
 uv sync --group eval
@@ -68,7 +71,7 @@ examples/qwen3_5/scripts/eval_qwen35.sh \
   --model 27b \
   --source ~/Weights/Qwen/Qwen3.5-27B \
   --converted ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512/final \
-  --output ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512/eval-full-chat
+  --output ~/Weights/Qwen/Qwen3.5-27B-rwkv-frontend-w512/eval-full-thinking
 ```
 
 Use `--samples N` for a fixed-size subset, `--source-only` to save a reference report, and

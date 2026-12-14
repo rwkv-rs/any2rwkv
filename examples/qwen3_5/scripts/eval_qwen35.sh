@@ -23,10 +23,10 @@ Options:
   --nproc <N>                 GPUs for distributed eval (default: 8)
   --batch-size <B>            Per-GPU batch size (default: 8 for 2b, 4 for 35b-a3b, 2 for 27b)
   --samples <N>               Questions per suite; 0 evaluates every question (default: 0)
-  --chat, --no-thinking       Use non-thinking chat for generation (default)
-  --thinking                  Use thinking chat for generation
-  --context-length <L>        Context window (chat: 8192, thinking: 20480)
-  --max-gen-toks <G>           Generation token limit (chat: 2048, thinking: 16384)
+  --thinking                  Use Thinking mode for generation (default)
+  --chat, --no-thinking       Use non-thinking chat for generation
+  --context-length <L>        Context window (thinking: 20480, chat: 8192)
+  --max-gen-toks <G>          Generation token limit (thinking: 16384, chat: 2048)
   --gen-kwargs <options>      Override native lm-eval generation options (key=value,...)
   --source-only               Save source_eval.json without a converted checkpoint
   --source-report <path>      Reuse an existing source_eval.json
@@ -43,7 +43,7 @@ OUTPUT=""
 NPROC=8
 BATCH_SIZE=""
 SAMPLES=0
-THINKING=0
+THINKING=1
 CONTEXT_LENGTH=""
 MAX_GEN_TOKS=""
 GEN_KWARGS=""

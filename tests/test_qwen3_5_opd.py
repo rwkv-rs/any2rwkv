@@ -36,6 +36,7 @@ from skyrl_gym.envs import registration as gym  # noqa: E402
 from skyrl_gym.envs.base_text_env import BaseTextEnv  # noqa: E402
 from test_qwen3_5_example import tiny_qwen  # noqa: E402
 
+from any2rwkv.tmix.base import HybridFrontendRwkvAttention  # noqa: E402
 from any2rwkv.utils.eval import STANDARD_BENCHMARKS, compare_eval_reports  # noqa: E402
 from examples.qwen3_5 import modeling, opd  # noqa: E402
 from examples.qwen3_5.modeling import (  # noqa: E402
@@ -64,6 +65,21 @@ def student():
     model = Qwen35RWKVForCausalLM(config).eval()
     model.model.layers[1].tmix.r_scale.fill_(1.0001)
     return model
+
+
+def _hybrid_student(source):
+    config = Qwen35RWKVConfig(
+        source.config, keep_gdn=True, preserve_native_gdn_precision=True,
+        gqa_qk_norm=True, gqa_rope=True, gqa_local_window=8, gqa_sink_tokens=4,
+        gqa_far_agqa_rank=8,
+    )
+    model = Qwen35RWKVForCausalLM(config)
+    model.model.embed_tokens = source.model.embed_tokens
+    model.lm_head = source.lm_head
+    for layer, original in zip(model.model.layers, source.model.layers, strict=True):
+        layer.mlp = original.mlp
+    model.model.layers[0].tmix = source.model.layers[0].linear_attn
+    return model.eval()
 
 
 def _make_tokenizer(words, chat_template, *, eos_token="<eos>", **kwargs):
@@ -189,16 +205,56 @@ def test_recurrent_generation_and_weight_sync(student, tokenizer, tmp_path):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param("cuda", marks=pytest.mark.skipif(
-            not torch.cuda.is_available(), reason="requires CUDA"
-        )),
-    ],
-)
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@torch.no_grad()
+def test_hybrid_generation_matches_uncached_forward(tokenizer, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(63)
+    model = _hybrid_student(tiny_qwen("27b"))
+    mixer = model.model.layers[1].tmix
+    assert isinstance(mixer, HybridFrontendRwkvAttention) and mixer.far_agqa_rank == 8
+    mixer.far_k_up.weight.normal_(std=0.1)
+    mixer.far_v_up.weight.normal_(std=0.1)
+    if device == "cuda":
+        modeling.apply_mixed_precision(model)
+    engine = Qwen35RWKVInferenceEngine(model, tokenizer, device=device)
+    # Different prefix lengths exercise padded prefill and wrap the ring at different steps.
+    prompts = [[3, 5, 4], list(range(6, 16))]
+    result = engine._generate(prompts, {"temperature": 0, "max_tokens": 12, "ignore_eos": True})
+    assert engine._decode_graph is None
+    for prompt, tokens, scores in zip(
+        prompts, result["response_ids"], result["response_logprobs"], strict=True,
+    ):
+        ids = torch.tensor([prompt + tokens[:-1]], device=device)
+        logits = model(ids, use_cache=False).logits[0, len(prompt) - 1 :].float()
+        assert tokens == logits.argmax(-1).tolist()
+        torch.testing.assert_close(
+            torch.tensor(scores), logits.log_softmax(-1).amax(-1).cpu(),
+            rtol=0, atol=0.02 if device == "cuda" else 1e-4,
+        )
+
+
+@pytest.mark.parametrize("stop", [None, "unreachable"])
+def test_repetition_penalty_preserves_policy_logprobs(student, tokenizer, stop):
+    engine = Qwen35RWKVInferenceEngine(student, tokenizer)
+    logits = torch.full((2, 1, 32), -10.0)
+    logits[:, 0, [0, 5, 6, 7]] = torch.tensor([[3.5, 8, 6, 5], [-3.5, -2, -3, -5]])
+    student.forward = Mock(return_value=SimpleNamespace(logits=logits, cache=None))
+    result = engine._generate(
+        [[5, 5, 7], [5]],
+        {"max_tokens": 2, "temperature": 0, "repetition_penalty": 2.0, "stop": stop},
+    )
+    # Penalize each token once, including generated 6 but excluding left padding (0).
+    assert result["response_ids"] == [[6, 5], [6, 0]]
+    expected = logits[:, 0].log_softmax(-1).gather(1, torch.tensor(result["response_ids"]))
+    torch.testing.assert_close(torch.tensor(result["response_logprobs"]), expected)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_token_stop_matches_string_stop_path(student, tokenizer, monkeypatch, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
     engine = Qwen35RWKVInferenceEngine(student, tokenizer, device=device)
     prompts = [[3, 5, 4], [7], [8, 9]]
     tokens = torch.tensor([[5, 6, 7], [8, 6, 7], [2, 6, 9], [8, 6, 8], [8, 2, 8]], device=device)
@@ -555,9 +611,8 @@ def test_run_on_policy_gkd_rwkv_scope(
         torch.zeros((16, 4096), dtype=torch.int32).numpy().tofile(val_bin)
         validate = Mock(side_effect=[{"gkd/val_kl_4096": value} for value in (1.0, val_kl)])
         monkeypatch.setattr(opd, "_gkd_validate", validate)
-        monkeypatch.setattr(
-            Qwen35RWKVInferenceEngine, "_generate", Mock(return_value={"response_ids": [[6, 7]]}),
-        )
+        generate = Mock(return_value={"response_ids": [[6, 7]]})
+        monkeypatch.setattr(Qwen35RWKVInferenceEngine, "_generate", generate)
 
         teacher = opd.load_source(teacher_path, dtype=torch.float32).eval()
         reference = Qwen35RWKVForCausalLM.from_pretrained(student_path, dtype=None).float().train()
@@ -591,8 +646,14 @@ def test_run_on_policy_gkd_rwkv_scope(
             "--steps", "1", "--batch-per-gpu", "1", "--max-input-length", "2", "--lr", "1e-3",
             "--logit-chunk-size", "2", "--anchor-bin", str(anchor_bin),
             "--anchor-seqs-per-gpu", "2", "--anchor-seq-len", "4", "--anchor-weight", "0.35",
+            "--temperature", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.01",
+            "--repetition-penalty", "1.05", "--no-freeze-norms",
         ])
         opd.main()
+        generate.assert_called_once_with([[5, 4]], {
+            "max_tokens": 16384, "temperature": 0.6, "top_p": 0.95, "top_k": 20,
+            "min_p": 0.01, "repetition_penalty": 1.05,
+        })
         clip.assert_called_once()
 
     [record] = [
@@ -630,6 +691,67 @@ def test_run_on_policy_gkd_rwkv_scope(
         not torch.equal(before[name], after[name])
         for name in before if name.startswith("model.layers.1.tmix.")
     )
+
+
+@pytest.mark.parametrize(
+    "variant, scope, proj_scale",
+    [("2b", "rwkv", 1.0), ("27b", "rwkv", 0.0), ("35b", "rwkv", 0.1), ("2b", "all", 1.0)],
+)
+def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_path, monkeypatch):
+    torch.manual_seed(42)
+    source = tiny_qwen(variant)
+    initial = modeling.apply_mixed_precision(_hybrid_student(source))
+    student_path, teacher_path = tmp_path / "student", tmp_path / "teacher"
+    initial.save_pretrained(student_path)
+    tokenizer.save_pretrained(student_path)
+    source.save_pretrained(teacher_path)
+    train_data = tmp_path / "train.parquet"
+    prompt = [{"role": "user", "content": "question " * 8}]
+    pq.write_table(pa.table({"prompt": [prompt]}), train_data)
+    load = Mock(wraps=opd.load_source)
+    save = Mock(wraps=opd._gkd_save)
+    monkeypatch.setattr(opd, "load_source", load)
+    monkeypatch.setattr(opd, "_gkd_save", save)
+    monkeypatch.setattr(opd, "_gqa_recall", Mock(return_value={"recall_1024_hit_at_1": 1.0}))
+    output = tmp_path / "gkd"
+    opd.run_on_policy_gkd(
+        student_path, teacher_path, train_data, output, steps=1, batch_per_gpu=1,
+        max_generate_length=3, temperature=0, lr=1e-3, projection_lr_scale=proj_scale,
+        train_scope=scope, freeze_norms=scope == "rwkv", device="cpu",
+    )
+    load.assert_called_once_with(
+        teacher_path, device=torch.device("cpu"), dtype=torch.float32, preserve_gdn_precision=True,
+    )
+    teacher, student = save.call_args.args[:2]
+    torch.testing.assert_close(teacher.state_dict(), source.float().state_dict(), rtol=0, atol=0)
+    assert all(not p.requires_grad and p.grad is None for p in teacher.parameters())
+    assert (student.lm_head.weight is student.model.embed_tokens.weight) == (variant == "2b")
+    before = load_file(student_path / "model.safetensors")
+    after = load_file(output / "final" / "model.safetensors")
+    assert before.keys() == after.keys()
+    changed_key = "model.layers.1.tmix.far_router.weight"
+    assert not torch.equal(before[changed_key], after[changed_key])
+    if scope == "all":
+        pointers = {p.data_ptr() for p in teacher.parameters()}
+        assert all(p.data_ptr() not in pointers for p in student.parameters())
+        return
+
+    assert student.model.embed_tokens is teacher.model.embed_tokens
+    assert student.lm_head is teacher.lm_head
+    assert student.model.layers[0].tmix is teacher.model.layers[0].linear_attn
+    for layer, original in zip(student.model.layers, teacher.model.layers, strict=True):
+        assert layer.mlp is original.mlp
+    frozen_tmix = (
+        opd._HYBRID_NATIVE_PARAMS if proj_scale == 0.0
+        else ({"g2"} if proj_scale < 1.0 else set())
+    )
+    for name, param in student.named_parameters():
+        is_tmix = name.startswith("model.layers.1.tmix.")
+        suffix = name.removeprefix("model.layers.1.tmix.")
+        assert param.requires_grad == (is_tmix and suffix not in frozen_tmix), name
+        if not param.requires_grad:
+            assert before[name].dtype == after[name].dtype
+            assert torch.equal(before[name].view(torch.uint8), after[name].view(torch.uint8)), name
 
 
 @pytest.mark.parametrize("checkpointing", [False, True])
