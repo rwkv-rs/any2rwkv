@@ -48,12 +48,18 @@ from transformers.models.rwkv.generation_rwkv import _capture_graph
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
+from any2rwkv.tmix.base import HybridFrontendRwkvAttention
 from any2rwkv.utils.eval import STANDARD_BENCHMARKS
 from any2rwkv.utils.protocols import distill_lr_schedule
 
-from .convert import _gqa_recall, _on_primary, load_source
+from .convert import _gqa_recall, _load_global_kl_target, _on_primary, load_source
 from .eval import _flash_prefill, evaluate_qwen35
-from .modeling import Qwen35RWKVForCausalLM, apply_mixed_precision, register_qwen35_rwkv
+from .modeling import (
+    Qwen35RWKVConfig,
+    Qwen35RWKVForCausalLM,
+    apply_mixed_precision,
+    register_qwen35_rwkv,
+)
 
 
 class _ErwkvRewardSpec:
@@ -300,8 +306,12 @@ class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
         temperature = options.get("temperature", 1.0)
         top_k, top_p = options.get("top_k", -1), options.get("top_p", 1.0)
         min_p = options.get("min_p", 0.0)
+        repetition_penalty = options.get("repetition_penalty", 1.0)
         min_tokens = options.get("min_tokens", 0)
-        if max_tokens < 0 or temperature < 0 or not 0 < top_p <= 1 or not 0 <= min_p <= 1:
+        if (
+            max_tokens < 0 or not 0 <= temperature < math.inf or not 0 < top_p <= 1
+            or not 0 <= min_p <= 1 or not 0 < repetition_penalty < math.inf
+        ):
             raise ValueError("Invalid rollout sampling parameters")
         if any(not prompt for prompt in prompts):
             raise ValueError("Rollout prompts must contain at least one token")
@@ -326,9 +336,28 @@ class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
             )
             cache = _flash_prefill(self.model, context, mask)
             inputs = context if cache is None else context[:, -1:].contiguous()
-            sample = partial(
-                _sample, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p
-            )
+            seen = None
+            if repetition_penalty != 1.0:
+                seen = torch.zeros(
+                    (len(prompts), self.model.config.vocab_size),
+                    dtype=torch.bool, device=self.device,
+                )
+                # Replace left padding with an actual prompt token before marking the history.
+                seen.scatter_(1, torch.where(mask, context, context[:, -1:]), True)
+
+            def sample(logits):
+                if seen is not None:
+                    penalized = torch.where(
+                        logits < 0, logits * repetition_penalty, logits / repetition_penalty,
+                    )
+                    logits = torch.where(seen, penalized, logits)
+                tokens = _sample(
+                    logits, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p,
+                )
+                if seen is not None:
+                    seen.scatter_(1, tokens, True)
+                return tokens
+
             if not stop_strings:
                 response_ids, response_logprobs, reasons = self._generate_tokens(
                     inputs, cache, sample, stops, min_tokens, max_tokens
@@ -408,7 +437,11 @@ class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
             self._decode_graph = None
 
         for step in range(1, max_tokens + 1):
-            if step == 2 and inputs.is_cuda:
+            # Hybrid decode also advances the local ring buffer and per-row RoPE positions.
+            if (
+                step == 2 and inputs.is_cuda and cache is not None
+                and not getattr(cache, "frontend_states", None)
+            ):
                 # FP16 FlashRWKV2 handles can retain private state outside the cache tensors.
                 if all(
                     not handle.memory_layout["private_bytes_per_slot"]
@@ -692,14 +725,26 @@ class _OPDPolicyWorker(FSDPPolicyWorkerBase):
         return super().init_model(*args, **kwargs)
 
 
-def _set_rwkv_trainable(model):
+_HYBRID_NATIVE_PARAMS = frozenset({
+    "g1", "g2", "q_norm.weight", "k_norm.weight",
+    "r_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight",
+    "x_r", "x_k", "x_v", "x_g",
+})
+
+
+def _set_rwkv_trainable(model, *, freeze_norms=False, projection_lr_scale=1.0):
     model.requires_grad_(False)
-    model.model.norm.requires_grad_(True)
+    model.model.norm.requires_grad_(not freeze_norms)
     for layer in model.model.layers:
-        layer.input_layernorm.requires_grad_(True)
-        layer.post_attention_layernorm.requires_grad_(True)
+        layer.input_layernorm.requires_grad_(not freeze_norms)
+        layer.post_attention_layernorm.requires_grad_(not freeze_norms)
         if isinstance(layer.tmix, RwkvAttention):
             layer.tmix.requires_grad_(True)
+            if isinstance(layer.tmix, HybridFrontendRwkvAttention) and projection_lr_scale < 1.0:
+                frozen = _HYBRID_NATIVE_PARAMS if projection_lr_scale == 0.0 else {"g2"}
+                for name, param in layer.tmix.named_parameters():
+                    if name in frozen:
+                        param.requires_grad_(False)
 
 
 class _OPDRwkvPolicyWorker(_OPDPolicyWorker):
@@ -1126,9 +1171,11 @@ def _gkd_save(teacher, student, tokenizer, student_path, outputs, *, final=None)
 
 def run_on_policy_gkd(
     student_path, teacher_path, train_data, output, *, val_bin=None, steps=16, batch_per_gpu=32,
-    max_input_length=2048, max_generate_length=16384, temperature=1.0, lr=5e-5, warmup_steps=2,
-    logit_chunk_size=1024, train_scope="rwkv", save_interval=4, seed=42, enable_thinking=True,
-    anchor_bin=None, anchor_seqs_per_gpu=16, anchor_seq_len=4096, anchor_weight=0.5, device=None,
+    max_input_length=2048, max_generate_length=16384, temperature=1.0, top_p=1.0, top_k=-1,
+    min_p=0.0, repetition_penalty=1.0, lr=5e-5, projection_lr_scale=1.0, warmup_steps=2,
+    logit_chunk_size=1024, train_scope="rwkv", freeze_norms=False, save_interval=4, seed=42,
+    enable_thinking=True, anchor_bin=None, anchor_seqs_per_gpu=16, anchor_seq_len=4096,
+    anchor_weight=0.5, device=None,
 ):
     """Train on sampled student prefixes using the full teacher distribution at each position."""
     sizes = (steps, batch_per_gpu, max_input_length, max_generate_length, logit_chunk_size,
@@ -1136,6 +1183,8 @@ def run_on_policy_gkd(
     if (
         min(sizes) < 1 or warmup_steps < 0
         or not (0 <= temperature < math.inf and 0 < lr < math.inf)
+        or not (0 <= projection_lr_scale < math.inf)
+        or not (0 < top_p <= 1 and 0 <= min_p <= 1 and 0 < repetition_penalty < math.inf)
     ):
         raise ValueError("Invalid GKD batch, length, schedule, or sampling arguments")
     if train_scope not in {"rwkv", "all"}:
@@ -1155,7 +1204,7 @@ def run_on_policy_gkd(
         torch.cuda.set_device(device)
     initialize_dist = world_size > 1 and not dist.is_initialized()
     if initialize_dist:
-        dist.init_process_group("nccl" if cuda else "gloo", timeout=timedelta(minutes=30))
+        dist.init_process_group("nccl" if cuda else "gloo", timeout=timedelta(minutes=120))
     if dist.is_initialized():
         rank, world_size = dist.get_rank(), dist.get_world_size()
     else:
@@ -1186,32 +1235,74 @@ def run_on_policy_gkd(
             indices = torch.tensor(random.Random(seed).sample(range(rows), requested))
             anchor_batches = indices.reshape(steps, world_size, anchor_seqs_per_gpu)[:, rank]
 
-        teacher = load_source(teacher_path, dtype=torch.bfloat16 if cuda else torch.float32)
-        teacher.to(device).eval().requires_grad_(False)
-        student = Qwen35RWKVForCausalLM.from_pretrained(student_path, dtype=None).to(device)
-        if cuda:
-            apply_mixed_precision(student)
+        dtype = torch.bfloat16 if cuda else torch.float32
+        student_config = Qwen35RWKVConfig.from_pretrained(student_path)
+        teacher = load_source(
+            teacher_path, device=device, dtype=dtype,
+            preserve_gdn_precision=bool(
+                getattr(student_config, "preserve_native_gdn_precision", False)
+            ),
+        ).eval().requires_grad_(False)
+        if train_scope == "rwkv":
+            student = _load_global_kl_target(student_path, teacher, device, dtype)
+            _set_rwkv_trainable(
+                student, freeze_norms=freeze_norms, projection_lr_scale=projection_lr_scale,
+            )
         else:
-            student.float()
+            student = Qwen35RWKVForCausalLM.from_pretrained(
+                student_path, config=student_config, dtype=None,
+            ).to(device)
+            if cuda:
+                apply_mixed_precision(student)
+            else:
+                student.float()
         if student.config.tie_word_embeddings and (
             student.model.embed_tokens.weight is not student.lm_head.weight
         ):
             student.tie_weights()
-        if train_scope == "rwkv":
-            _set_rwkv_trainable(student)
-        student.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs={"use_reentrant": False},
+        student.activation_checkpointing_enable(
+            activation_checkpointing_kwargs={"use_reentrant": False},
         )
+        # Non-reentrant checkpointing needs no gradient hook on the shared embedding.
+        student.disable_input_require_grads()
 
-        params = [param for param in student.parameters() if param.requires_grad]
+        named = [(name, param) for name, param in student.named_parameters() if param.requires_grad]
+        params = [param for _, param in named]
         masters = [param.detach().to(dtype=torch.float32, copy=True) for param in params]
-        optimizer = torch.optim.AdamW(masters, lr=lr, weight_decay=0.0, fused=cuda)
+        native, main_masters = [], []
+        if train_scope == "rwkv" and 0 < projection_lr_scale < 1.0:
+            hybrid_prefixes = tuple(
+                f"model.layers.{i}.tmix."
+                for i, layer in enumerate(student.model.layers)
+                if isinstance(layer.tmix, HybridFrontendRwkvAttention)
+            )
+            for (name, _), master in zip(named, masters, strict=True):
+                is_native = (
+                    name.startswith(hybrid_prefixes)
+                    and name.rpartition(".tmix.")[2] in _HYBRID_NATIVE_PARAMS
+                )
+                (native if is_native else main_masters).append(master)
+        else:
+            main_masters = masters
+        opt_groups = [
+            group for group in (
+                {"params": main_masters, "lr": lr},
+                {"params": native, "lr": lr * projection_lr_scale},
+            )
+            if group["params"]
+        ]
+        optimizer = torch.optim.AdamW(opt_groups, lr=lr, weight_decay=0.0, fused=cuda)
         scheduler = distill_lr_schedule(optimizer, steps, warmup_steps / steps)
         tokenizer = get_tokenizer(student_path, trust_remote_code=True, padding_side="left")
         engine = Qwen35RWKVInferenceEngine(
             student, tokenizer, device=device,
             chat_template_kwargs={"enable_thinking": enable_thinking},
         )
+        sampling = {
+            "max_tokens": max_generate_length, "temperature": temperature,
+            "top_p": top_p, "top_k": top_k, "min_p": min_p,
+            "repetition_penalty": repetition_penalty,
+        }
         eos = student.generation_config.eos_token_id
         if eos is None:
             eos = tokenizer.eos_token_id
@@ -1233,9 +1324,7 @@ def run_on_policy_gkd(
                 engine._render(prompts[i].as_py())[-max_input_length:]
                 for i in rng.sample(shard, batch_per_gpu)
             ]
-            responses = engine._generate(
-                prompt_ids, {"max_tokens": max_generate_length, "temperature": temperature},
-            )["response_ids"]
+            responses = engine._generate(prompt_ids, sampling)["response_ids"]
             engine._decode_graph = None
             if cuda:
                 torch.cuda.empty_cache()
@@ -1245,6 +1334,7 @@ def run_on_policy_gkd(
             generated = time.perf_counter()
 
             student.train()
+            teacher.eval()  # Keep shared frozen modules in evaluation mode.
             anchors = () if anchor is None else anchor[anchor_batches[step - 1]].tolist()
             train_metrics, grad_norm = _gkd_train_batch(
                 teacher, student, prompt_ids, responses, params, masters, logit_chunk_size,
@@ -1327,10 +1417,22 @@ def main():
     gkd.add_argument("--max-input-length", type=int, default=2048)
     gkd.add_argument("--max-generate-length", type=int, default=16384)
     gkd.add_argument("--temperature", type=float, default=1.0)
+    gkd.add_argument("--top-p", type=float, default=1.0)
+    gkd.add_argument("--top-k", type=int, default=-1)
+    gkd.add_argument("--min-p", type=float, default=0.0)
+    gkd.add_argument("--repetition-penalty", type=float, default=1.0)
     gkd.add_argument("--lr", type=float, default=5e-5)
+    gkd.add_argument(
+        "--projection-lr-scale", type=float, default=1.0,
+        help="Scale LR on native local-attention frontend weights (0.0 locks local W window)",
+    )
     gkd.add_argument("--warmup-steps", type=int, default=2)
     gkd.add_argument("--logit-chunk-size", type=int, default=1024)
     gkd.add_argument("--train-scope", choices=("rwkv", "all"), default="rwkv")
+    gkd.add_argument(
+        "--freeze-norms", action=argparse.BooleanOptionalAction, default=False,
+        help="Freeze decoder norms when training only RWKV layers (--train-scope rwkv)",
+    )
     gkd.add_argument("--save-interval", type=int, default=4)
     gkd.add_argument("--seed", type=int, default=42)
     gkd.add_argument("--enable-thinking", action=argparse.BooleanOptionalAction, default=True)

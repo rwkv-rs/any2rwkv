@@ -1655,9 +1655,10 @@ def test_conversion_launch_script(model, batch_size, grad_ckpt, far, polish, ski
     assert link == ["ln", "-sfnT", stages[-1][1], "/out/final"]
 
 
-@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("mode", [None, "--thinking", "--no-thinking", "--chat"])
 @pytest.mark.parametrize(("model", "batch_size"), [("2b", "8"), ("35b-a3b", "4"), ("27b", "2")])
-def test_eval_launch_script(model, batch_size, thinking):
+def test_eval_launch_script(model, batch_size, mode):
+    thinking = mode in (None, "--thinking")
     script = Path(__file__).resolve().parents[1] / "examples/qwen3_5/scripts/eval_qwen35.sh"
     output = subprocess.check_output(
         [
@@ -1667,7 +1668,7 @@ def test_eval_launch_script(model, batch_size, thinking):
             "--converted", "/conv",
             "--output", "/eval",
             "--dry-run",
-            *(["--thinking"] if thinking else []),
+            *([mode] if mode else []),
         ],
         text=True, timeout=10,
     )
