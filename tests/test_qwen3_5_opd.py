@@ -221,8 +221,18 @@ def test_hybrid_generation_matches_uncached_forward(tokenizer, device):
     engine = Qwen35RWKVInferenceEngine(model, tokenizer, device=device)
     # Different prefix lengths exercise padded prefill and wrap the ring at different steps.
     prompts = [[3, 5, 4], list(range(6, 16))]
-    result = engine._generate(prompts, {"temperature": 0, "max_tokens": 12, "ignore_eos": True})
-    assert engine._decode_graph is None
+    options = {"temperature": 0, "max_tokens": 12, "ignore_eos": True}
+    result = engine._generate(prompts, options)
+    graph = engine._decode_graph
+    assert (graph is not None) == (device == "cuda")
+    if graph is not None:
+        assert graph.cache.get_seq_length() == 21
+        assert graph.cache.frontend_states[1].row_pos.tolist() == [14, 21]
+        for batch in (prompts[::-1], prompts[:1]):
+            eager = engine._generate(batch, options | {"stop": "unreachable"})
+            assert engine._generate(batch, options) == eager
+            assert (engine._decode_graph is graph) == (len(batch) == len(prompts))
+            assert engine._decode_graph.cache.get_seq_length() == max(map(len, batch)) + 11
     for prompt, tokens, scores in zip(
         prompts, result["response_ids"], result["response_logprobs"], strict=True,
     ):
@@ -579,6 +589,34 @@ def test_gkd_analytical_gradient_matches_autograd():
     torch.testing.assert_close(head_grad, expected_head)
     expected_entropy = torch.stack([-(p.exp() * p).sum() for p in (s_logp, t_logp)])
     torch.testing.assert_close(entropy.float(), expected_entropy)
+
+
+def test_gkd_validation_interval(student, tokenizer, tmp_path, monkeypatch, capsys):
+    student_path, teacher_path = tmp_path / "student", tmp_path / "teacher"
+    student.save_pretrained(student_path)
+    tokenizer.save_pretrained(student_path)
+    tiny_qwen("2b").save_pretrained(teacher_path)
+    train_data, val_bin = tmp_path / "train.parquet", tmp_path / "validation.bin"
+    pq.write_table(pa.table({"prompt": [[{"role": "user", "content": "question"}]]}), train_data)
+    torch.zeros((16, 4096), dtype=torch.int32).numpy().tofile(val_bin)
+    validate = Mock(return_value={"gkd/val_kl_4096": 1.0})
+    monkeypatch.setattr(opd, "_gkd_validate", validate)
+    monkeypatch.setattr(opd, "_gkd_save", Mock(return_value=({}, True)))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(sys, "argv", [
+        "opd", "gkd", "--student", str(student_path), "--teacher", str(teacher_path),
+        "--train-data", str(train_data), "--val-bin", str(val_bin), "--output", str(tmp_path),
+        "--steps", "5", "--val-interval", "2", "--batch-per-gpu", "1",
+        "--max-generate-length", "2", "--temperature", "0",
+    ])
+    opd.main()
+    history = [
+        json.loads(line.removeprefix("GKD_STEP ")) for line in capsys.readouterr().out.splitlines()
+        if line.startswith("GKD_STEP ")
+    ]
+    assert [row["step"] for row in history] == [1, 2, 3, 4, 5]
+    assert [row["step"] for row in history if "gkd/val_kl_4096" in row] == [2, 4, 5]
+    assert validate.call_count == 4  # Baseline, interval steps and the final step.
 
 
 @pytest.mark.parametrize("val_kl, bank_recall", [(None, 1.0), (0.8, 1.0), (1.2, 1.0), (0.8, 0.8)])

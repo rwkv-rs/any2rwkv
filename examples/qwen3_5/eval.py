@@ -97,11 +97,10 @@ def _measure_model(
         think_end_token = "</think>"
     report = {}
     if tasks or benchmarks:
-        prefill = (
-            partial(_flash_prefill, model)
-            if isinstance(model, Qwen35RWKVForCausalLM) and model.device.type == "cuda"
-            else None
-        )
+        prefill = None
+        if isinstance(model, Qwen35RWKVForCausalLM) and model.device.type == "cuda":
+            model.enable_decode_cuda_graph()
+            prefill = partial(_flash_prefill, model)
         benchmark_options = {}
         if benchmarks:
             benchmark_options.update(

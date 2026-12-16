@@ -44,7 +44,6 @@ from skyrl.train.utils import initialize_ray, validate_cfg
 from skyrl.utils.tok import get_tokenizer
 from torch.nn import functional as F
 from transformers import AutoConfig
-from transformers.models.rwkv.generation_rwkv import _capture_graph
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
@@ -57,6 +56,7 @@ from .eval import _flash_prefill, evaluate_qwen35
 from .modeling import (
     Qwen35RWKVConfig,
     Qwen35RWKVForCausalLM,
+    _DecodeGraph,
     apply_mixed_precision,
     register_qwen35_rwkv,
 )
@@ -178,38 +178,6 @@ def _checkpoint_shards(path):
     if index.is_file():
         return sorted(set(json.loads(index.read_text())["weight_map"].values()))
     return [SAFE_WEIGHTS_NAME]
-
-
-class _Qwen35DecodeGraph:
-    def __init__(self, model, inputs, cache):
-        self.inputs = torch.empty_like(inputs)
-        self.cache = cache.clone()
-        self.inputs.copy_(inputs)
-
-        def forward():
-            # Single-token decode uses the layer states without reading the sequence counters.
-            self.logits = model(
-                input_ids=self.inputs, cache=self.cache, use_cache=True, logits_to_keep=1
-            ).logits
-
-        device = inputs.device
-        self.graph = _capture_graph(
-            device, torch.cuda.Stream(device=device), None, forward, lambda: self.restore(cache)
-        )
-
-    def restore(self, cache):
-        for source, target in zip(cache.layers, self.cache.layers, strict=True):
-            # FP32 FlashRWKV2 handles update these tensors directly. Keep the handles alive.
-            for state in ("conv_states", "_recurrent_states"):
-                source_states = getattr(source, state)
-                for index, value in getattr(target, state).items():
-                    if value is not None:
-                        value.copy_(source_states[index])
-
-    def __call__(self, inputs):
-        self.inputs.copy_(inputs)
-        self.graph.replay()
-        return self.logits
 
 
 class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
@@ -437,26 +405,17 @@ class Qwen35RWKVInferenceEngine(InferenceEngineInterface):
             self._decode_graph = None
 
         for step in range(1, max_tokens + 1):
-            # Hybrid decode also advances the local ring buffer and per-row RoPE positions.
-            if (
-                step == 2 and inputs.is_cuda and cache is not None
-                and not getattr(cache, "frontend_states", None)
-            ):
-                # FP16 FlashRWKV2 handles can retain private state outside the cache tensors.
-                if all(
-                    not handle.memory_layout["private_bytes_per_slot"]
-                    for handle in cache._inference_recurrent_states.values()
-                ):
-                    graph = self._decode_graph
-                    if graph is None:
-                        graph = self._decode_graph = _Qwen35DecodeGraph(self.model, inputs, cache)
-                    else:
-                        graph.restore(cache)
+            if step == 2:
+                graph = self._decode_graph = _DecodeGraph.prepare(
+                    self.model, inputs, cache, self._decode_graph, reuse_cache=True,
+                )
+                if graph is not None:
                     cache = None
             if graph is None:
                 output = self.model(input_ids=inputs, cache=cache, use_cache=True, logits_to_keep=1)
                 cache = output.cache
                 logits = output.logits[:, -1].float()
+                del output
             else:
                 logits = graph(inputs)[:, -1].float()
 
@@ -1173,13 +1132,13 @@ def run_on_policy_gkd(
     student_path, teacher_path, train_data, output, *, val_bin=None, steps=16, batch_per_gpu=32,
     max_input_length=2048, max_generate_length=16384, temperature=1.0, top_p=1.0, top_k=-1,
     min_p=0.0, repetition_penalty=1.0, lr=5e-5, projection_lr_scale=1.0, warmup_steps=2,
-    logit_chunk_size=1024, train_scope="rwkv", freeze_norms=False, save_interval=4, seed=42,
-    enable_thinking=True, anchor_bin=None, anchor_seqs_per_gpu=16, anchor_seq_len=4096,
-    anchor_weight=0.5, device=None,
+    logit_chunk_size=1024, train_scope="rwkv", freeze_norms=False, save_interval=4,
+    val_interval=1, seed=42, enable_thinking=True, anchor_bin=None, anchor_seqs_per_gpu=16,
+    anchor_seq_len=4096, anchor_weight=0.5, device=None,
 ):
     """Train on sampled student prefixes using the full teacher distribution at each position."""
     sizes = (steps, batch_per_gpu, max_input_length, max_generate_length, logit_chunk_size,
-             save_interval)
+             save_interval, val_interval)
     if (
         min(sizes) < 1 or warmup_steps < 0
         or not (0 <= temperature < math.inf and 0 < lr < math.inf)
@@ -1351,9 +1310,11 @@ def run_on_policy_gkd(
             trained = time.perf_counter()
 
             student.eval()
-            val_metrics = {} if validation is None else _gkd_validate(
-                teacher, student, validation, logit_chunk_size, world_size, device,
-            )
+            val_metrics = {}
+            if validation is not None and (step % val_interval == 0 or step == steps):
+                val_metrics = _gkd_validate(
+                    teacher, student, validation, logit_chunk_size, world_size, device,
+                )
             val_kl = val_metrics.get("gkd/val_kl_4096", math.inf)
             improved = val_kl < best_kl
             outputs = [output / "best"] if improved else []
@@ -1407,6 +1368,10 @@ def main():
     gkd.add_argument("--teacher", dest="teacher_path", required=True)
     gkd.add_argument("--train-data", type=Path, required=True)
     gkd.add_argument("--val-bin", type=Path)
+    gkd.add_argument(
+        "--val-interval", type=int, default=1,
+        help="Validate every N steps and on the final step when --val-bin is provided",
+    )
     gkd.add_argument("--anchor-bin", type=Path)
     gkd.add_argument("--anchor-seqs-per-gpu", type=int, default=16)
     gkd.add_argument("--anchor-seq-len", type=int, default=4096)

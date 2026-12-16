@@ -322,41 +322,33 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 chunks.append(chunk)
         return torch.cat(chunks, dim=3).flatten(1, 2).transpose(1, 2)
 
-    def _update_frontend_state_step(self, k, v, row_pos, previous):
+    def _update_frontend_state_step(self, k, v, previous):
         """O(1) in-place single-token ring and sink update for inference decode."""
+        row_pos = previous.row_pos
         rows = torch.arange(len(row_pos), device=k.device)
         k_step = k[:, 0].to(previous.win_k.dtype)
         v_step = v[:, 0].to(previous.win_v.dtype)
-        if self.local_window:
-            slot = row_pos % self.local_window
-            previous.win_k[rows, :, slot] = k_step
-            previous.win_v[rows, :, slot] = v_step
-            previous.win_pos[rows, slot] = row_pos
-            if self.sink_tokens:
-                s_slot = row_pos.clamp(max=self.sink_tokens - 1)
-                in_sink = row_pos < self.sink_tokens
-                mask = in_sink[:, None, None]
-                previous.sink_k[rows, :, s_slot] = torch.where(
-                    mask, k_step, previous.sink_k[rows, :, s_slot],
-                )
-                previous.sink_v[rows, :, s_slot] = torch.where(
-                    mask, v_step, previous.sink_v[rows, :, s_slot],
-                )
-                previous.sink_pos[rows, s_slot] = torch.where(
-                    in_sink, row_pos, previous.sink_pos[rows, s_slot],
-                )
-        return HybridFrontendState(
-            row_pos + 1,
-            previous.sink_k,
-            previous.sink_v,
-            previous.sink_pos,
-            previous.win_k,
-            previous.win_v,
-            previous.win_pos,
-        )
+        slot = row_pos % self.local_window
+        previous.win_k[rows, :, slot] = k_step
+        previous.win_v[rows, :, slot] = v_step
+        previous.win_pos[rows, slot] = row_pos
+        if self.sink_tokens:
+            s_slot = row_pos.clamp(max=self.sink_tokens - 1)
+            in_sink = row_pos < self.sink_tokens
+            mask = in_sink[:, None, None]
+            previous.sink_k[rows, :, s_slot] = torch.where(
+                mask, k_step, previous.sink_k[rows, :, s_slot],
+            )
+            previous.sink_v[rows, :, s_slot] = torch.where(
+                mask, v_step, previous.sink_v[rows, :, s_slot],
+            )
+            previous.sink_pos[rows, s_slot] = torch.where(
+                in_sink, row_pos, previous.sink_pos[rows, s_slot],
+            )
 
-    def _local_attention_step(self, q, state, row_pos):
+    def _local_attention_step(self, q, state):
         """Zero-copy single-token local window + sink attention using the updated ring buffer."""
+        row_pos = state.row_pos
         q_step = q[:, 0].unflatten(1, (self.num_kv_heads, self.kv_groups)).to(state.win_k.dtype)
         win_score = torch.matmul(q_step, state.win_k.transpose(-1, -2)).float() * self.attn_scaling
         win_valid = (state.win_pos >= 0) & (row_pos[:, None] - state.win_pos < self.local_window)
@@ -403,8 +395,21 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
 
     def forward(self, hidden, v_first=None, *, cache=None, position_ids=None, attention_mask=None):
         batch, length = hidden.shape[:2]
-        steps = torch.arange(length, device=hidden.device).expand(batch, -1)
         mask = attention_mask if attention_mask is None else attention_mask.bool()
+        training = torch.is_grad_enabled()
+        shift = state = previous = None
+        if cache is not None:
+            cache = cache.for_layer(self.layer_idx)
+            previous = cache.frontend_states.get(self.layer_idx)
+        step_fast = previous is not None and length == 1 and mask is None and not training
+        row_pos = (
+            previous.row_pos if previous is not None
+            else torch.zeros(batch, device=hidden.device, dtype=torch.long)
+        )
+        pos = row_pos[:, None]
+        if not step_fast:
+            steps = torch.arange(length, device=hidden.device).expand(batch, -1)
+            pos = pos + steps
         order = None
         if mask is not None:
             # Compact valid tokens so shifts, window indices and cache positions agree.
@@ -420,42 +425,23 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             if position_ids is not None:
                 position_ids = position_ids.expand_as(steps).gather(1, order)
             mask = steps < count[:, None]
-        else:
-            count = steps.new_full((batch,), length)
-        shift = state = previous = None
-        row_pos = steps.new_zeros(batch)
         if cache is not None:
-            cache = cache.for_layer(self.layer_idx)
-            previous = cache.frontend_states.get(self.layer_idx)
-            if previous is not None:
-                row_pos = previous.row_pos
-            training = torch.is_grad_enabled()
             shift, state, _ = cache.layer_states(
                 self.layer_idx, hidden, training=training,
                 materialize=training or not (hidden.is_cuda and hidden.dtype == torch.bfloat16),
             )
-        pos = row_pos[:, None] + steps
-        if cache is None and position_ids is not None:
-            pos = position_ids.expand_as(steps)
+        elif position_ids is not None:
+            pos = position_ids.expand_as(pos)
         inputs, gate, first, q, k, v = self._frontend_inputs(hidden, pos, v_first, shift)
         raw, next_state = self._scan(inputs, hidden, state, cache, mask)
         r, _, write, value, _, _ = inputs
         far = _readout_boundary(self, raw, r, write, value).unflatten(
             -1, (self.num_heads, self.head_size),
         )
-        step_fast = (
-            cache is not None
-            and previous is not None
-            and length == 1
-            and mask is None
-            and not torch.is_grad_enabled()
-        )
-        next_frontend = None
-        if step_fast:
-            next_frontend = self._update_frontend_state_step(k, v, row_pos, previous)
         if self.local_window:
             if step_fast:
-                local = self._local_attention_step(q, next_frontend, row_pos)
+                self._update_frontend_state_step(k, v, previous)
+                local = self._local_attention_step(q, previous)
             else:
                 local_grad = q.requires_grad or k.requires_grad or v.requires_grad
                 if previous is not None:
@@ -472,14 +458,14 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             else:
                 last = hidden[rows.squeeze(1), (count - 1).clamp_min(0)]
                 next_shift = torch.where(count[:, None] > 0, last, shift)
-            cache.update_layer(
-                self.layer_idx, next_shift, next_state, training=torch.is_grad_enabled(),
-            )
-            cache.frontend_states[self.layer_idx] = (
-                next_frontend
-                if next_frontend is not None
-                else self._next_frontend_state(k, v, row_pos, count, previous)
-            )
+            cache.update_layer(self.layer_idx, next_shift, next_state, training=training)
+            if step_fast:
+                # pos aliases row_pos through RoPE, window masking and the far-field gate.
+                row_pos.add_(1)
+            else:
+                cache.frontend_states[self.layer_idx] = self._next_frontend_state(
+                    k, v, row_pos, length if mask is None else count, previous,
+                )
         if order is not None:
             out = out.masked_fill(~mask.unsqueeze(-1), 0)[rows, destination]
             first = first.masked_fill(~mask.unsqueeze(-1), 0)[rows, destination]
@@ -588,11 +574,12 @@ def dplr_forward(r, k, v, left, right, log_decay, *, flash=False, decay_scale=8.
 
 
 def _shift_inputs(attn, hidden, shift):
-    previous = (
-        F.pad(hidden[:, :-1], (0, 0, 1, 0))
-        if shift is None
-        else torch.cat((shift[:, None], hidden[:, :-1]), dim=1)
-    )
+    if shift is None:
+        previous = F.pad(hidden[:, :-1], (0, 0, 1, 0))
+    elif hidden.shape[1] == 1:
+        previous = shift[:, None]
+    else:
+        previous = torch.cat((shift[:, None], hidden[:, :-1]), dim=1)
     if isinstance(attn, GaugeRwkvAttention) and attn.x_w.dtype == torch.float32:
         delta = previous.float() - hidden.float()
         return tuple(

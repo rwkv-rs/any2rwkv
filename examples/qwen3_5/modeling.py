@@ -27,6 +27,7 @@ from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeSparseMoeBlock,
 )
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
+from transformers.models.rwkv.generation_rwkv import _capture_graph
 from transformers.models.rwkv.modeling_rwkv import RwkvAttention, RwkvCache
 from transformers.utils.deprecation import deprecate_kwarg
 
@@ -328,6 +329,8 @@ class Qwen35RWKVCache(RwkvCache):
         shared.num_hidden_layers = config.num_hidden_layers
         super().__init__(shared)
         self.frontend_states = {}
+        # Eager forwards, resets and beam reordering can replace captured buffers.
+        self._state_version = 0
         views = []
         for index in range(config.num_hidden_layers):
             if not config.is_rwkv_layer(index):
@@ -348,6 +351,16 @@ class Qwen35RWKVCache(RwkvCache):
 
     def layer_states(self, layer_idx, hidden_states, **kwargs):
         return RwkvCache.layer_states(self.for_layer(layer_idx), layer_idx, hidden_states, **kwargs)
+
+    def advance(self, num_tokens, batch_size, device):
+        self._state_version += 1
+        self._seen_tokens += num_tokens
+        if self._stream_lengths is None:
+            self._stream_lengths = torch.full(
+                (batch_size,), self._seen_tokens, dtype=torch.long, device=device,
+            )
+        else:
+            self._stream_lengths.add_(num_tokens)
 
     def copy_frontend_rows(self, prefix, indices, batch):
         for layer, state in prefix.frontend_states.items():
@@ -370,6 +383,7 @@ class Qwen35RWKVCache(RwkvCache):
         return copied
 
     def reset(self, batch_indices=None):
+        self._state_version += 1
         super().reset(batch_indices)
         if batch_indices is None:
             self.frontend_states.clear()
@@ -382,6 +396,7 @@ class Qwen35RWKVCache(RwkvCache):
                 ))
 
     def batch_repeat_interleave(self, repeats):
+        self._state_version += 1
         super().batch_repeat_interleave(repeats)
         for layer, state in self.frontend_states.items():
             self.frontend_states[layer] = HybridFrontendState(*(
@@ -389,11 +404,104 @@ class Qwen35RWKVCache(RwkvCache):
             ))
 
     def batch_select_indices(self, indices):
+        self._state_version += 1
         super().batch_select_indices(indices)
         for layer, state in self.frontend_states.items():
             self.frontend_states[layer] = HybridFrontendState(*(
                 tensor.index_select(0, indices.to(tensor.device)) for tensor in state
             ))
+
+
+class _DecodeGraph:
+    """Capture on the caller's cache so replay needs no per-token state copies."""
+
+    @classmethod
+    def prepare(cls, model, inputs, cache, graph=None, *, reuse_cache=False):
+        if (
+            inputs is None or not inputs.is_cuda or inputs.shape[1] != 1
+            or model.training or torch.is_grad_enabled()
+            or not isinstance(cache, Qwen35RWKVCache) or not cache.get_seq_length()
+            or cache.batch_size != inputs.shape[0]
+        ):
+            return None
+        if graph is not None and (
+            graph.inputs.shape != inputs.shape or graph.inputs.device != inputs.device
+            or graph.inputs.dtype != inputs.dtype or graph.version != graph.cache._state_version
+        ):
+            graph = None
+        if graph is not None and graph.cache is cache:
+            return graph
+
+        handles = cache._inference_recurrent_states
+        if any(handle.memory_layout["private_bytes_per_slot"] for handle in handles.values()):
+            return None
+        for index, (block, layer) in enumerate(zip(model.model.layers, cache.layers, strict=True)):
+            # GDN selects its in-place conv and recurrent kernels only with a populated cache.
+            if (
+                layer.record_past or not layer.has_previous_state[0]
+                or layer.conv_states[0] is None or layer._recurrent_states[0] is None
+            ):
+                return None
+            if isinstance(block.tmix, RwkvAttention) and layer.dtype == torch.bfloat16:
+                # Bucketed prefill can supply raw states before FlashRWKV2 creates its handles.
+                if layer._recurrent_states[0].data_ptr() not in handles:
+                    return None
+            if isinstance(block.tmix, HybridFrontendRwkvAttention):
+                if index not in cache.frontend_states:
+                    return None
+                rotary = block.tmix.rotary
+                if rotary is not None and (
+                    "dynamic" in rotary.rope_type or rotary.rope_type == "longrope"
+                ):
+                    return None
+            if (
+                isinstance(block.mlp, Qwen3_5MoeSparseMoeBlock)
+                and block.mlp.experts.config._experts_implementation != "batched_mm"
+            ):
+                # Eager routing reads nonzero hits, and grouped_mm can copy offsets to the CPU.
+                return None
+        if graph is not None and reuse_cache:
+            # Rollout caches are private. Native generate can return its cache to the caller.
+            graph.restore(cache)
+            return graph
+        return cls(model, inputs, cache)
+
+    def __init__(self, model, inputs, cache):
+        self.inputs = inputs.clone(memory_format=torch.contiguous_format)
+        self.cache = cache
+        backup = cache.clone()
+
+        def forward():
+            self.logits = model(
+                input_ids=self.inputs, cache=self.cache, use_cache=True, logits_to_keep=1,
+                return_dict=True, _capturing_decode=True,
+            ).logits
+
+        device = inputs.device
+        self.graph = _capture_graph(
+            device, torch.cuda.Stream(device=device), None, forward, lambda: self.restore(backup),
+        )
+        self.version = cache._state_version
+
+    def restore(self, cache):
+        self.cache._seen_tokens = cache.get_seq_length()
+        self.cache._stream_lengths.copy_(cache._stream_lengths)
+        for source, target in zip(cache.layers, self.cache.layers, strict=True):
+            # Access raw tensors to keep the captured FlashRWKV2 handles alive.
+            for name in ("conv_states", "_recurrent_states"):
+                for index, value in getattr(target, name).items():
+                    if value is not None:
+                        value.copy_(getattr(source, name)[index])
+        for index, state in self.cache.frontend_states.items():
+            for target, source in zip(state, cache.frontend_states[index], strict=True):
+                target.copy_(source)
+
+    def __call__(self, inputs):
+        self.inputs.copy_(inputs)
+        self.graph.replay()
+        # advance()'s in-place GPU add replays, its Python bookkeeping does not.
+        self.cache._seen_tokens += 1
+        return self.logits
 
 
 class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
@@ -612,11 +720,47 @@ class Qwen35RWKVForCausalLM(_Qwen35RWKVPreTrainedModel, GenerationMixin):
         super().__init__(config)
         self.model = Qwen35RWKVModel(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self._use_decode_cuda_graph = False
+        self._decode_graph = None
         self.post_init()
+
+    def enable_decode_cuda_graph(self, enabled=True):
+        self._use_decode_cuda_graph = enabled
+        if not enabled:
+            self.clear_decode_graph()
+
+    def clear_decode_graph(self):
+        self._decode_graph = None
+
+    def train(self, mode=True):
+        if mode:
+            self.enable_decode_cuda_graph(False)
+        return super().train(mode)
+
+    def _apply(self, fn, recurse=True):
+        self.clear_decode_graph()
+        return super()._apply(fn, recurse)
 
     @classmethod
     def _supports_default_dynamic_cache(cls):
         return False
+
+    def prepare_inputs_for_generation(
+        self, input_ids, next_sequence_length=None, cache=None, attention_mask=None,
+        inputs_embeds=None, **kwargs,
+    ):
+        inputs = super().prepare_inputs_for_generation(
+            input_ids, next_sequence_length=next_sequence_length, cache=cache,
+            attention_mask=attention_mask, inputs_embeds=inputs_embeds, **kwargs,
+        )
+        tokens = inputs["input_ids"]
+        if (
+            cache is not None and cache.get_seq_length() > 0
+            and tokens is not None and tokens.shape[1] == 1
+        ):
+            # Generated tokens are unmasked. Keep the full mask in generation's own kwargs.
+            inputs["attention_mask"] = None
+        return inputs
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -638,6 +782,26 @@ class Qwen35RWKVForCausalLM(_Qwen35RWKVPreTrainedModel, GenerationMixin):
         return_dict=None,
         **kwargs,
     ):
+        return_dict = self.config.return_dict if return_dict is None else return_dict
+        if self._use_decode_cuda_graph and not kwargs.pop("_capturing_decode", False):
+            if (
+                attention_mask is None and inputs_embeds is None and labels is None
+                and use_cache is not False
+                and isinstance(logits_to_keep, int) and logits_to_keep in (0, 1)
+                and not (kwargs.get("output_hidden_states") or self.config.output_hidden_states)
+                and not kwargs.get("output_attentions")
+            ):
+                self._decode_graph = _DecodeGraph.prepare(
+                    self, input_ids, cache, self._decode_graph,
+                )
+                if self._decode_graph is not None:
+                    # Direct callers may retain logits across subsequent replays.
+                    result = CausalLMOutputWithPast(
+                        logits=self._decode_graph(input_ids).clone(), cache=cache,
+                    )
+                    return result if return_dict else result.to_tuple()
+            else:
+                self.clear_decode_graph()
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -667,7 +831,6 @@ class Qwen35RWKVForCausalLM(_Qwen35RWKVPreTrainedModel, GenerationMixin):
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
         )
-        return_dict = self.config.return_dict if return_dict is None else return_dict
         return result if return_dict else result.to_tuple()
 
 
