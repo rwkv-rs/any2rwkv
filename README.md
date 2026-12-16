@@ -57,12 +57,13 @@ examples/qwen3_5/scripts/convert_qwen35.sh \
 
 The evaluation launcher runs the full MMLU, MMLU-Pro, GSM8K, MATH-500, HumanEval, and MBPP
 suites through lm-eval 0.4.13. Multiple-choice suites, including optional C-Eval in the Python
-CLI, always use non-thinking loglikelihood. The launcher defaults to Thinking mode
-(`--thinking`) for generation, with a 20480-token context and up to 16384 new tokens.
-It removes reasoning traces before scoring and samples with
+CLI, always use non-thinking loglikelihood. Code suites (HumanEval, MBPP) use non-thinking chat
+(up to 2048 new tokens, greedy) to stay compatible with lm-eval's instruct `gen_prefix`. Reasoning
+suites (GSM8K, MATH-500) default to Thinking mode (`--thinking`) with a 20480-token context, up to
+16384 new tokens, native reasoning-trace removal, and
 `do_sample=True,temperature=0.6,top_p=0.95,top_k=20,repetition_penalty=1.05`.
-Pass `--chat` or `--no-thinking` for non-thinking chat with an 8192-token context and
-up to 2048 new tokens.
+Pass `--chat` or `--no-thinking` for non-thinking chat across all generative suites (8192-token
+context, up to 2048 new tokens).
 
 ```sh
 uv sync --group eval

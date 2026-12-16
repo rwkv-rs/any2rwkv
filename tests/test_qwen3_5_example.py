@@ -1497,6 +1497,7 @@ def test_evaluation_uses_native_likelihood_and_generation(
 ):
     mc_tasks = ("mmlu", "leaderboard_mmlu_pro", "ceval-valid")
     gen_task = "gsm8k_cot_zeroshot" if chat else "gsm8k_cot"
+    code_task = "humaneval_instruct" if chat else "humaneval"
     calls = []
 
     class TaskManager:
@@ -1511,15 +1512,22 @@ def test_evaluation_uses_native_likelihood_and_generation(
                         **options):
         names = tuple(task.name for task in tasks)
         calls.append(names)
-        chat_group = chat and names == (gen_task,)
+        chat_group = chat and names != mc_tasks
+        thinking_group = chat_group and thinking and names == (gen_task,)
         assert apply_chat_template is fewshot_as_multiturn is chat_group
         assert model["max_length"] == 64 and model["device"] == "cpu"
         if chat_group:
-            assert model["enable_thinking"] is thinking
-            assert model["think_end_token"] == (delimiter or ("</think>" if thinking else None))
+            assert model["enable_thinking"] is thinking_group
+            assert model["think_end_token"] == (
+                (delimiter or "</think>") if thinking_group else None
+            )
         else:
             assert "enable_thinking" not in model and "think_end_token" not in model
-        if gen_task in names:
+        if chat_group and thinking and not thinking_group:
+            assert options["gen_kwargs"] == {
+                "max_gen_toks": min(budget, 2048) if budget is not None else 2048,
+            }
+        elif gen_task in names:
             assert options["gen_kwargs"] == expected_kwargs
         else:
             assert "gen_kwargs" not in options
@@ -1530,6 +1538,9 @@ def test_evaluation_uses_native_likelihood_and_generation(
                 name: [
                     {"doc_id": doc, "doc_hash": str(doc), "filter": "none", "acc": 0.75}
                     if name in mc_tasks else
+                    {"doc_id": doc, "doc_hash": str(doc),
+                     "filter": "create_test", "pass@1": 0.75}
+                    if name == code_task else
                     {"doc_id": doc, "doc_hash": str(doc),
                      "filter": "flexible-extract", "exact_match": 0.75}
                     for doc in indices
@@ -1552,14 +1563,19 @@ def test_evaluation_uses_native_likelihood_and_generation(
         vars(module).update(attrs)
         monkeypatch.setitem(sys.modules, name, module)
 
-    suites = ("MMLU", "MMLU-Pro", "C-Eval", "GSM8K")
+    suites = ("MMLU", "MMLU-Pro", "C-Eval", "GSM8K", "HumanEval")
     result = run_lm_eval(
         "checkpoint", benchmarks=suites, samples_per_suite=0, device="cpu", max_length=64,
         apply_chat_template=chat, fewshot_as_multiturn=chat, enable_thinking=thinking,
         think_end_token=delimiter, max_gen_toks=budget, gen_kwargs=gen_kwargs,
     )
-    assert calls == ([mc_tasks, (gen_task,)] if chat else [(*mc_tasks, gen_task)])
-    assert set(result["results"]) == set(result["samples"]) == {*mc_tasks, gen_task}
+    expected_calls = (
+        [mc_tasks, (code_task,), (gen_task,)] if (chat and thinking)
+        else [mc_tasks, (gen_task, code_task)] if chat
+        else [(*mc_tasks, gen_task, code_task)]
+    )
+    assert calls == expected_calls
+    assert set(result["results"]) == set(result["samples"]) == {*mc_tasks, gen_task, code_task}
     assert result["benchmarks"].keys() == set(suites)
     assert all(score["count"] == 3 and score["score"] == 0.75
                for score in result["benchmarks"].values())

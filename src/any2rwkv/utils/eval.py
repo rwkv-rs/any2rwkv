@@ -18,6 +18,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 DEFAULT_UNCHEATABLE_PATH = Path.home() / "Projects/MachineLearning/uncheatable-eval"
 MULTIPLE_CHOICE_SUITES = frozenset({"MMLU", "MMLU-Pro", "C-Eval"})
+NON_THINKING_CHAT_SUITES = frozenset({"HumanEval", "MBPP"})
 STANDARD_BENCHMARKS = {
     "MMLU": ("mmlu", "acc", "none"),
     "MMLU-Pro": ("leaderboard_mmlu_pro", "acc", "none"),
@@ -193,10 +194,13 @@ def run_lm_eval(
         if value is not None
     }
 
-    def evaluate_group(suites, *, chat):
+    def evaluate_group(suites, *, chat, thinking):
         options = model_options.copy()
         if chat:
-            options.update(enable_thinking=enable_thinking, think_end_token=think_end_token)
+            options.update(
+                enable_thinking=thinking,
+                think_end_token=think_end_token if thinking else None,
+            )
         wrapper = HFLM(
             pretrained=model, tokenizer=tokenizer, backend="causal", batch_size=batch_size,
             **options,
@@ -219,8 +223,15 @@ def run_lm_eval(
             kwargs, num_fewshot=num_fewshot, apply_chat_template=chat,
             fewshot_as_multiturn=chat and fewshot_as_multiturn,
         )
-        if gen_kwargs is not None and (chat or not apply_chat_template):
+        if gen_kwargs is not None and (
+            not apply_chat_template or (chat and thinking == enable_thinking)
+        ):
             eval_options["gen_kwargs"] = gen_kwargs
+        elif chat and enable_thinking and not thinking:
+            # Instruct code tasks prefill gen_prefix (```python), so run them non-thinking.
+            eval_options["gen_kwargs"] = {
+                "max_gen_toks": min(max_gen_toks, 2048) if max_gen_toks is not None else 2048,
+            }
 
         def evaluate(lm):
             if not suites:
@@ -253,20 +264,35 @@ def run_lm_eval(
         return evaluate(wrapper)
 
     if not apply_chat_template or not benchmarks:
-        return evaluate_group(benchmarks, chat=apply_chat_template)
+        return evaluate_group(benchmarks, chat=apply_chat_template, thinking=enable_thinking)
 
     mc_suites = [suite for suite in benchmarks if suite in MULTIPLE_CHOICE_SUITES]
-    gen_suites = [suite for suite in benchmarks if suite not in MULTIPLE_CHOICE_SUITES]
-    if not mc_suites:
-        return evaluate_group(gen_suites, chat=True)
-    result = evaluate_group(mc_suites, chat=False)
-    if gen_suites:
-        generated = evaluate_group(gen_suites, chat=True)
-        if result is not None:
+    non_thinking_gen = [
+        suite for suite in benchmarks
+        if suite not in MULTIPLE_CHOICE_SUITES
+        and (not enable_thinking or suite in NON_THINKING_CHAT_SUITES)
+    ]
+    thinking_gen = [
+        suite for suite in benchmarks
+        if suite not in MULTIPLE_CHOICE_SUITES
+        and enable_thinking and suite not in NON_THINKING_CHAT_SUITES
+    ]
+    result = None
+    for suites, chat, thinking in (
+        (mc_suites, False, False),
+        (non_thinking_gen, True, False),
+        (thinking_gen, True, True),
+    ):
+        if not suites:
+            continue
+        part = evaluate_group(suites, chat=chat, thinking=thinking)
+        if result is None:
+            result = part
+        elif part is not None:
             for key in ("results", "samples", "benchmarks"):
-                result[key].update(generated[key])
-            if "workers" in generated:
-                result["workers"].extend(generated["workers"])
+                result[key].update(part[key])
+            if "workers" in part:
+                result["workers"].extend(part["workers"])
     return result
 
 

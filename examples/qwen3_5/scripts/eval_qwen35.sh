@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Evaluate Qwen3.5 and Qwen3.5-RWKV7 with native lm-eval settings.
 # Multiple-choice suites (MMLU, MMLU-Pro, C-Eval) always use non-thinking
-# loglikelihood with the original task prompts. Chat and thinking modes apply
-# to generative suites.
+# loglikelihood with the original task prompts. Code suites (HumanEval, MBPP)
+# use non-thinking chat because lm-eval's instruct templates inject gen_prefix.
+# Reasoning suites (GSM8K, MATH-500) use Thinking mode by default.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
