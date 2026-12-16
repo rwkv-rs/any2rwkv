@@ -328,9 +328,12 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device, far_agqa_rank):
         suffix = model(ids[:, prefix_length:], cache=prefix.cache)
         check(suffix.logits, full[:, prefix_length:])
     cache = model(ids[:, :2]).cache
+    states = cache.frontend_states.copy()
     for index in range(2, ids.shape[1]):
         output = model(ids[:, index : index + 1], cache=cache)
         check(output.logits, full[:, index : index + 1])
+        assert cache.get_seq_length() == index + 1
+        assert all(cache.frontend_states[i] is state for i, state in states.items())
     state = cache.frontend_states[1]
     kv_heads = source.config.num_key_value_heads
     assert kv_heads < source.config.num_attention_heads
@@ -365,6 +368,96 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device, far_agqa_rank):
     bucketed.reset(torch.tensor([0], device=device))
     assert bucketed.frontend_states[1].row_pos[0] == 0
     assert (bucketed.frontend_states[1].win_pos[0] == -1).all()
+
+
+@pytest.mark.parametrize(("variant", "device"), [("27b", "cpu"), ("27b", "cuda"), ("35b", "cuda")])
+@torch.no_grad()
+def test_hybrid_decode_graph_and_generate(variant, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(75)
+    source = tiny_qwen(variant)
+    config = Qwen35RWKVConfig(
+        source.config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
+        gqa_local_window=8, gqa_sink_tokens=4, gqa_far_agqa_rank=8,
+    )
+    model = Qwen35RWKVForCausalLM(config)
+    model.model.layers[0].tmix = source.model.layers[0].linear_attn
+    for layer, original in zip(model.model.layers, source.model.layers, strict=True):
+        layer.mlp = original.mlp
+    model.eval().to(device)
+    if device == "cuda":
+        apply_mixed_precision(model)
+    if variant == "35b":
+        model.enable_decode_cuda_graph()
+        prefix = torch.tensor([[3, 4, 5]], device=device)
+        cache = model(prefix, use_cache=True).cache
+        model(prefix[:, -1:], cache=cache)
+        assert model._decode_graph is None  # grouped_mm reads expert offsets on the host.
+        for layer in model.model.layers:
+            layer.mlp.experts.config._experts_implementation = "batched_mm"
+    mixer = model.model.layers[1].tmix
+    mixer.far_k_up.weight.normal_(std=0.1)
+    mixer.far_v_up.weight.normal_(std=0.1)
+    options = dict(
+        max_new_tokens=12, do_sample=False, eos_token_id=None,
+        output_logits=True, return_dict_in_generate=True,
+    )
+    for batch in (3, 1, 2):
+        ids = torch.randint(3, 32, (batch, 20), device=device)
+        prompt = ids[:, :5].clone()
+        if batch > 1:
+            prompt[0, :3] = 0
+        mask = prompt.ne(0)
+        model.enable_decode_cuda_graph(False)
+        eager = model.generate(prompt, attention_mask=mask, **options)
+        full = model(ids, use_cache=False).logits
+        model.enable_decode_cuda_graph()
+        generated = model.generate(prompt, attention_mask=mask, **options)
+        assert (model._decode_graph is not None) == (device == "cuda")
+        assert torch.equal(generated.sequences, eager.sequences)
+        assert torch.equal(torch.stack(generated.logits), torch.stack(eager.logits))
+        assert generated.cache.get_seq_length() == generated.sequences.shape[1] - 1
+        assert torch.equal(generated.cache.frontend_states[1].row_pos, mask.sum(1) + 11)
+        for actual, expected in zip(
+            generated.cache.frontend_states[1], eager.cache.frontend_states[1], strict=True,
+        ):
+            assert torch.equal(actual, expected)
+
+        cache = model(ids[:, :2], use_cache=True).cache
+        state = cache.frontend_states[1]
+        lengths = cache._stream_lengths
+        outputs = []
+        for i in range(2, ids.shape[1]):
+            result = model(ids[:, i : i + 1], cache=cache)
+            outputs.append(result.logits)
+            assert result.cache is cache and cache.get_seq_length() == i + 1
+            assert cache._stream_lengths is lengths and cache.frontend_states[1] is state
+            if i == 2:
+                graph = model._decode_graph
+                assert (graph is not None) == (device == "cuda")
+            assert model._decode_graph is graph
+        assert lengths.tolist() == state.row_pos.tolist() == [20] * batch
+        atol, rtol = (0.035, 0.05) if device == "cuda" else (1e-5, 1e-4)
+        torch.testing.assert_close(torch.cat(outputs, 1), full[:, 2:], atol=atol, rtol=rtol)
+
+        # Only generation can assume the last token is active.
+        masked = torch.zeros_like(ids[:, :1])
+        prepared = model.prepare_inputs_for_generation(
+            ids, next_sequence_length=1, cache=cache, attention_mask=torch.ones_like(ids),
+        )
+        assert prepared["attention_mask"] is None
+        model(ids[:, :1], cache=cache, attention_mask=masked)
+        assert model._decode_graph is None
+        assert cache.frontend_states[1].row_pos.tolist() == [20] * batch
+    model(ids[:, :1], cache=cache)
+    cache.reset(torch.tensor([0], device=device))
+    model(ids[:, :1], cache=cache)
+    assert cache.frontend_states[1].row_pos.tolist() == [1, 22]
+    model(ids[:, :1], cache=cache)
+    assert (model._decode_graph is not None) == (device == "cuda")
+    model.train()
+    assert not model._use_decode_cuda_graph and model._decode_graph is None
 
 
 @pytest.mark.parametrize(("variant", "q_heads", "kv_heads"), [("27b", 24, 4), ("35b", 16, 2)])
