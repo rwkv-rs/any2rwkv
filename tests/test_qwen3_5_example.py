@@ -1516,6 +1516,7 @@ def test_evaluation_uses_native_likelihood_and_generation(
         thinking_group = chat_group and thinking and names == (gen_task,)
         assert apply_chat_template is fewshot_as_multiturn is chat_group
         assert model["max_length"] == 64 and model["device"] == "cpu"
+        assert model["batch_size"] == (4 if chat_group else 2)
         if chat_group:
             assert model["enable_thinking"] is thinking_group
             assert model["think_end_token"] == (
@@ -1566,6 +1567,7 @@ def test_evaluation_uses_native_likelihood_and_generation(
     suites = ("MMLU", "MMLU-Pro", "C-Eval", "GSM8K", "HumanEval")
     result = run_lm_eval(
         "checkpoint", benchmarks=suites, samples_per_suite=0, device="cpu", max_length=64,
+        batch_size=2, gen_batch_size=4,
         apply_chat_template=chat, fewshot_as_multiturn=chat, enable_thinking=thinking,
         think_end_token=delimiter, max_gen_toks=budget, gen_kwargs=gen_kwargs,
     )
@@ -1672,8 +1674,11 @@ def test_conversion_launch_script(model, batch_size, grad_ckpt, far, polish, ski
 
 
 @pytest.mark.parametrize("mode", [None, "--thinking", "--no-thinking", "--chat"])
-@pytest.mark.parametrize(("model", "batch_size"), [("2b", "8"), ("35b-a3b", "4"), ("27b", "2")])
-def test_eval_launch_script(model, batch_size, mode):
+@pytest.mark.parametrize(
+    ("model", "batch_size", "gen_batch_size"),
+    [("2b", "16", "128"), ("35b-a3b", "4", "32"), ("27b", "4", "16")],
+)
+def test_eval_launch_script(model, batch_size, gen_batch_size, mode):
     thinking = mode in (None, "--thinking")
     script = Path(__file__).resolve().parents[1] / "examples/qwen3_5/scripts/eval_qwen35.sh"
     output = subprocess.check_output(
@@ -1691,7 +1696,7 @@ def test_eval_launch_script(model, batch_size, mode):
     cmd = shlex.split(output)
     assert {"--apply-chat-template", "--confirm-run-code"} <= set(cmd)
     for flag, value in {
-        "--batch-size": batch_size, "--samples-per-suite": "0",
+        "--batch-size": batch_size, "--gen-batch-size": gen_batch_size, "--samples-per-suite": "0",
         "--context-length": "20480" if thinking else "8192",
         "--max-gen-toks": "16384" if thinking else "2048",
     }.items():

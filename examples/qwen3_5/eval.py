@@ -1,6 +1,7 @@
 """Compare Qwen3.5 and a converted Qwen3.5-RWKV checkpoint."""
 
 import argparse
+import gc
 import json
 import os
 from collections import defaultdict
@@ -40,29 +41,31 @@ def _flash_prefill(model, context, attention_mask):
     cache = Qwen35RWKVCache(model.config)
     template = model.get_input_embeddings().weight.new_empty(batch, 1, model.config.hidden_size)
     for start, rows in buckets.items():
-        index = torch.tensor(rows, device=context.device)
-        tokens = context.index_select(0, index)[:, start:-1].contiguous()
-        prefix = model.model(input_ids=tokens, use_cache=True).cache
-        cache.copy_frontend_rows(prefix, index, batch)
-        for layer in range(model.config.num_hidden_layers):
-            if not model.config.is_rwkv_layer(layer):
-                conv = prefix.get_conv_state(layer)
-                recurrent = prefix.get_recurrent_state(layer)
-                if cache.get_conv_state(layer) is None:
-                    cache.update_conv_state(conv.new_zeros(batch, *conv.shape[1:]), layer)
-                    cache.update_recurrent_state(
-                        recurrent.new_zeros(batch, *recurrent.shape[1:]), layer
-                    )
-                cache.get_conv_state(layer).index_copy_(0, index, conv)
-                cache.get_recurrent_state(layer).index_copy_(0, index, recurrent)
-                continue
-            shift, state, _ = cache.layer_states(layer, template, training=False)
-            prefix_shift, prefix_state, _ = prefix.layer_states(
-                layer, template[: len(rows)], training=False
-            )
-            shift.index_copy_(0, index, prefix_shift)
-            state.index_copy_(0, index, prefix_state)
-            cache.mark_layer_updated(layer)
+        for chunk_start in range(0, len(rows), 16):
+            chunk = rows[chunk_start : chunk_start + 16]
+            index = torch.tensor(chunk, device=context.device)
+            tokens = context.index_select(0, index)[:, start:-1].contiguous()
+            prefix = model.model(input_ids=tokens, use_cache=True).cache
+            cache.copy_frontend_rows(prefix, index, batch)
+            for layer in range(model.config.num_hidden_layers):
+                if not model.config.is_rwkv_layer(layer):
+                    conv = prefix.get_conv_state(layer)
+                    recurrent = prefix.get_recurrent_state(layer)
+                    if cache.get_conv_state(layer) is None:
+                        cache.update_conv_state(conv.new_zeros(batch, *conv.shape[1:]), layer)
+                        cache.update_recurrent_state(
+                            recurrent.new_zeros(batch, *recurrent.shape[1:]), layer
+                        )
+                    cache.get_conv_state(layer).index_copy_(0, index, conv)
+                    cache.get_recurrent_state(layer).index_copy_(0, index, recurrent)
+                    continue
+                shift, state, _ = cache.layer_states(layer, template, training=False)
+                prefix_shift, prefix_state, _ = prefix.layer_states(
+                    layer, template[: len(chunk)], training=False
+                )
+                shift.index_copy_(0, index, prefix_shift)
+                state.index_copy_(0, index, prefix_state)
+                cache.mark_layer_updated(layer)
     cache.advance(width - 1, batch, context.device)
     return cache
 
@@ -76,6 +79,7 @@ def _measure_model(
     num_fewshot=None,
     limit=None,
     batch_size=1,
+    gen_batch_size=None,
     context_length=None,
     stride=None,
     benchmarks=(),
@@ -111,6 +115,7 @@ def _measure_model(
             tokenizer,
             tasks,
             batch_size=batch_size,
+            gen_batch_size=gen_batch_size,
             num_fewshot=num_fewshot,
             limit=limit,
             max_length=context_length,
@@ -133,6 +138,7 @@ def _measure_model(
                 "samples_per_suite": samples_per_suite,
                 "context_length": context_length,
                 "batch_size": batch_size,
+                "gen_batch_size": gen_batch_size if gen_batch_size is not None else batch_size,
                 "wall_seconds": perf_counter() - start,
                 "num_fewshot_override": num_fewshot,
                 "workers": results.get("workers", []),
@@ -174,6 +180,7 @@ def evaluate_qwen35(
     num_fewshot=None,
     limit=None,
     batch_size=1,
+    gen_batch_size=None,
     context_length=None,
     stride=None,
     benchmarks=(),
@@ -193,6 +200,7 @@ def evaluate_qwen35(
         num_fewshot=num_fewshot,
         limit=limit,
         batch_size=batch_size,
+        gen_batch_size=gen_batch_size,
         context_length=context_length,
         stride=stride,
         benchmarks=benchmarks,
@@ -231,6 +239,10 @@ def main():
     parser.add_argument("--num-fewshot", type=int)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument(
+        "--gen-batch-size", type=int,
+        help="Per-GPU batch size for generative suites (defaults to --batch-size)",
+    )
     parser.add_argument("--context-length", type=int, help="Override the evaluation context length")
     parser.add_argument(
         "--apply-chat-template", action="store_true",
@@ -287,6 +299,7 @@ def main():
         num_fewshot=args.num_fewshot,
         limit=args.limit,
         batch_size=args.batch_size,
+        gen_batch_size=args.gen_batch_size,
         context_length=args.context_length,
         stride=args.stride,
         benchmarks=benchmarks,
@@ -311,6 +324,9 @@ def main():
             source = load_source(args.source, dtype=dtype, device=args.device).to(args.device)
             before = _measure_model(source, AutoTokenizer.from_pretrained(args.source), **options)
             del source
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             if rank == 0:
                 args.output.mkdir(parents=True, exist_ok=True)
                 (args.output / "source_eval.json").write_text(json.dumps(before, indent=2) + "\n")

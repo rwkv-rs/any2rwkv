@@ -22,7 +22,8 @@ Usage:
 
 Options:
   --nproc <N>                 GPUs for distributed eval (default: 8)
-  --batch-size <B>            Per-GPU batch size (default: 8 for 2b, 4 for 35b-a3b, 2 for 27b)
+  --batch-size <B>            Per-GPU loglikelihood batch size (default: 16 for 2b, 4 for 35b-a3b/27b)
+  --gen-batch-size <B>        Per-GPU generation batch size (default: 128 for 2b, 32 for 35b-a3b, 16 for 27b)
   --samples <N>               Questions per suite; 0 evaluates every question (default: 0)
   --thinking                  Use Thinking mode for generation (default)
   --chat, --no-thinking       Use non-thinking chat for generation
@@ -43,6 +44,7 @@ CONVERTED=""
 OUTPUT=""
 NPROC=8
 BATCH_SIZE=""
+GEN_BATCH_SIZE=""
 SAMPLES=0
 THINKING=1
 CONTEXT_LENGTH=""
@@ -61,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --output) OUTPUT="$2"; shift 2 ;;
     --nproc) NPROC="$2"; shift 2 ;;
     --batch-size) BATCH_SIZE="$2"; shift 2 ;;
+    --gen-batch-size) GEN_BATCH_SIZE="$2"; shift 2 ;;
     --samples) SAMPLES="$2"; shift 2 ;;
     --chat|--no-thinking) THINKING=0; shift ;;
     --thinking) THINKING=1; shift ;;
@@ -83,9 +86,9 @@ if [[ -z "$MODEL" || -z "$SOURCE" || -z "$OUTPUT" || ( -z "$CONVERTED" && "$SOUR
 fi
 
 case "$MODEL" in
-  2b) DEFAULT_BATCH_SIZE=8 ;;
-  35b-a3b) DEFAULT_BATCH_SIZE=4 ;;
-  27b) DEFAULT_BATCH_SIZE=2 ;;
+  2b) DEFAULT_BATCH_SIZE=16; DEFAULT_GEN_BATCH_SIZE=128 ;;
+  35b-a3b) DEFAULT_BATCH_SIZE=4; DEFAULT_GEN_BATCH_SIZE=32 ;;
+  27b) DEFAULT_BATCH_SIZE=4; DEFAULT_GEN_BATCH_SIZE=16 ;;
   *)
     echo "Error: --model must be one of: 2b, 35b-a3b, 27b (got '$MODEL')" >&2
     exit 2
@@ -93,6 +96,7 @@ case "$MODEL" in
 esac
 
 BATCH_SIZE="${BATCH_SIZE:-$DEFAULT_BATCH_SIZE}"
+GEN_BATCH_SIZE="${GEN_BATCH_SIZE:-$DEFAULT_GEN_BATCH_SIZE}"
 if (( THINKING )); then
   CONTEXT_LENGTH="${CONTEXT_LENGTH:-20480}"
   MAX_GEN_TOKS="${MAX_GEN_TOKS:-16384}"
@@ -130,6 +134,7 @@ cmd+=(
   --benchmarks MMLU MMLU-Pro GSM8K MATH-500 HumanEval MBPP
   --samples-per-suite "$SAMPLES"
   --batch-size "$BATCH_SIZE"
+  --gen-batch-size "$GEN_BATCH_SIZE"
   --context-length "$CONTEXT_LENGTH"
   --max-gen-toks "$MAX_GEN_TOKS"
   --apply-chat-template

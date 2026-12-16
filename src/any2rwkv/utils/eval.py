@@ -1,5 +1,6 @@
 """Standard lm-eval and compression-based language model evaluation."""
 
+import gc
 import json
 import math
 import random
@@ -148,6 +149,7 @@ def run_lm_eval(
     tasks=(),
     *,
     batch_size=1,
+    gen_batch_size=None,
     num_fewshot=None,
     limit=None,
     device=None,
@@ -201,8 +203,9 @@ def run_lm_eval(
                 enable_thinking=thinking,
                 think_end_token=think_end_token if thinking else None,
             )
+        group_batch_size = gen_batch_size if (chat and gen_batch_size is not None) else batch_size
         wrapper = HFLM(
-            pretrained=model, tokenizer=tokenizer, backend="causal", batch_size=batch_size,
+            pretrained=model, tokenizer=tokenizer, backend="causal", batch_size=group_batch_size,
             **options,
         )
         if prefill is not None:
@@ -286,6 +289,9 @@ def run_lm_eval(
         if not suites:
             continue
         part = evaluate_group(suites, chat=chat, thinking=thinking)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         if result is None:
             result = part
         elif part is not None:
@@ -440,7 +446,7 @@ def compare_eval_reports(source_report, converted_report, output_dir=None):
         )
     result = {"metrics": metrics, "markdown": "\n".join(lines) + "\n"}
     if "benchmarks" in source_report:
-        telemetry = {"workers", "wall_seconds", "batch_size"}
+        telemetry = {"workers", "wall_seconds", "batch_size", "gen_batch_size"}
         before_options = {
             k: v for k, v in source_report["evaluation"].items() if k not in telemetry
         }
