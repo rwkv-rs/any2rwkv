@@ -994,7 +994,7 @@ def _gkd_rollout_metrics(responses, eos, max_length, rank, world_size, device):
 
 def _gkd_train_batch(
     teacher, student, prompts, responses, params, masters, chunk_size, world_size, device,
-    *, anchors=(), anchor_weight=0.0,
+    *, anchors=(), anchor_weight=0.0, hidden_weight=0.0,
 ):
     counts = torch.tensor(
         [sum(map(len, responses)), sum(len(ids) - 1 for ids in anchors)], device=device,
@@ -1003,7 +1003,7 @@ def _gkd_train_batch(
         dist.all_reduce(counts)
     weights = (1.0 - anchor_weight, anchor_weight)
     batches = (zip(prompts, responses, strict=True), ((ids[:1], ids[1:]) for ids in anchors))
-    totals = torch.zeros((2, 3), device=device, dtype=torch.float64)
+    totals = torch.zeros((2, 4), device=device, dtype=torch.float64)
     counts = counts.tolist()
     for batch, stats, count, weight in zip(batches, totals, counts, weights, strict=True):
         if not count:
@@ -1018,10 +1018,18 @@ def _gkd_train_batch(
             with torch.no_grad():
                 t_hidden = teacher.model(input_ids=ids, use_cache=False).last_hidden_state
             s_hidden = student.model(input_ids=ids, use_cache=False).last_hidden_state[0, start:]
+            t_slice = t_hidden[0, start:]
             kl, entropy, hidden_grad, head_grad = _gkd_token_kl(
-                t_hidden[0, start:], s_hidden.detach(), teacher.lm_head.weight,
+                t_slice, s_hidden.detach(), teacher.lm_head.weight,
                 student.lm_head.weight, chunk_size, backward=True,
             )
+            if hidden_weight > 0.0:
+                t_f = t_slice.float()
+                diff = s_hidden.detach().float() - t_f
+                denom = t_f.pow(2).sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                stats[3] += (diff.pow(2).sum(dim=-1) / denom.squeeze(-1)).sum(dtype=torch.float64)
+                hidden_grad = hidden_grad + (2.0 * hidden_weight * diff / denom).to(s_hidden.dtype)
+                del t_f, diff, denom
             if weight:
                 if head_grad is None:
                     s_hidden.backward(hidden_grad)
@@ -1038,17 +1046,21 @@ def _gkd_train_batch(
                     master.grad.add_(param.grad, alpha=scale)
                     param.grad = None
             stats[0] += kl.sum(dtype=torch.float64)
-            stats[1:] += entropy
-            del t_hidden, s_hidden, hidden_grad, head_grad
+            stats[1:3] += entropy
+            del t_hidden, t_slice, s_hidden, hidden_grad, head_grad
 
     if world_size > 1:
         dist.all_reduce(totals)
     names = ("gkd/on_policy_kl", "gkd/student_entropy", "gkd/teacher_entropy")
     metrics = dict.fromkeys(names)
     if counts[0]:
-        metrics.update(zip(names, (totals[0] / counts[0]).tolist(), strict=True))
+        metrics.update(zip(names, (totals[0, :3] / counts[0]).tolist(), strict=True))
+        if hidden_weight > 0.0:
+            metrics["gkd/on_policy_hidden_nmse"] = (totals[0, 3] / counts[0]).item()
     if counts[1]:
         metrics["gkd/anchor_kl"] = (totals[1, 0] / counts[1]).item()
+        if hidden_weight > 0.0:
+            metrics["gkd/anchor_hidden_nmse"] = (totals[1, 3] / counts[1]).item()
     if not all(math.isfinite(value) for value in metrics.values() if value is not None):
         raise FloatingPointError(f"Non-finite GKD training metrics: {metrics}")
     if not any(count and weight for count, weight in zip(counts, weights, strict=True)):
@@ -1132,19 +1144,24 @@ def _gkd_save(teacher, student, tokenizer, student_path, outputs, *, final=None)
 
 def run_on_policy_gkd(
     student_path, teacher_path, train_data, output, *, val_bin=None, steps=16, batch_per_gpu=32,
-    max_input_length=2048, max_generate_length=16384, temperature=1.0, top_p=1.0, top_k=-1,
-    min_p=0.0, repetition_penalty=1.0, lr=5e-5, projection_lr_scale=1.0, warmup_steps=2,
-    logit_chunk_size=1024, train_scope="rwkv", freeze_norms=False, save_interval=4,
-    val_interval=1, seed=42, enable_thinking=True, anchor_bin=None, anchor_seqs_per_gpu=16,
-    anchor_seq_len=4096, anchor_weight=0.5, device=None,
+    mini_batch_per_gpu=None, max_input_length=2048, max_generate_length=16384, temperature=1.0,
+    top_p=1.0, top_k=-1, min_p=0.0, repetition_penalty=1.0, lr=5e-5, projection_lr_scale=1.0,
+    gdn_lr_scale=1.0, hidden_weight=0.0, warmup_steps=2, logit_chunk_size=1024,
+    train_scope="rwkv", freeze_norms=False, save_interval=4, val_interval=1, seed=42,
+    enable_thinking=True, anchor_bin=None, anchor_seqs_per_gpu=16, anchor_seq_len=4096,
+    anchor_weight=0.5, device=None,
 ):
     """Train on sampled student prefixes using the full teacher distribution at each position."""
-    sizes = (steps, batch_per_gpu, max_input_length, max_generate_length, logit_chunk_size,
-             save_interval, val_interval)
+    if mini_batch_per_gpu is None:
+        mini_batch_per_gpu = batch_per_gpu
+    sizes = (steps, batch_per_gpu, mini_batch_per_gpu, max_input_length, max_generate_length,
+             logit_chunk_size, save_interval, val_interval)
     if (
         min(sizes) < 1 or warmup_steps < 0
+        or mini_batch_per_gpu > batch_per_gpu or batch_per_gpu % mini_batch_per_gpu != 0
         or not (0 <= temperature < math.inf and 0 < lr < math.inf)
-        or not (0 <= projection_lr_scale < math.inf)
+        or not (0 <= projection_lr_scale < math.inf and 0 <= gdn_lr_scale < math.inf)
+        or not (0 <= hidden_weight < math.inf)
         or not (0 < top_p <= 1 and 0 <= min_p <= 1 and 0 < repetition_penalty < math.inf)
     ):
         raise ValueError("Invalid GKD batch, length, schedule, or sampling arguments")
@@ -1240,33 +1257,54 @@ def run_on_policy_gkd(
         # Non-reentrant checkpointing needs no gradient hook on the shared embedding.
         student.disable_input_require_grads()
 
+        if gdn_lr_scale == 0.0:
+            for index, layer in enumerate(student.model.layers):
+                if not student.config.is_rwkv_layer(index):
+                    layer.tmix.requires_grad_(False)
         named = [(name, param) for name, param in student.named_parameters() if param.requires_grad]
         params = [param for _, param in named]
         masters = [param.detach().to(dtype=torch.float32, copy=True) for param in params]
-        native, main_masters = [], []
-        if 0 < projection_lr_scale < 1.0:
-            hybrid_prefixes = tuple(
+        native, gdn_masters, main_masters = [], [], []
+        hybrid_prefixes = (
+            tuple(
                 f"model.layers.{i}.tmix."
                 for i, layer in enumerate(student.model.layers)
                 if isinstance(layer.tmix, HybridFrontendRwkvAttention)
             )
-            for (name, _), master in zip(named, masters, strict=True):
-                is_native = (
-                    name.startswith(hybrid_prefixes)
-                    and name.rpartition(".tmix.")[2] in _HYBRID_NATIVE_PARAMS
-                )
-                (native if is_native else main_masters).append(master)
-        else:
-            main_masters = masters
+            if 0 < projection_lr_scale < 1.0
+            else ()
+        )
+        gdn_prefixes = (
+            tuple(
+                f"model.layers.{i}.tmix."
+                for i, layer in enumerate(student.model.layers)
+                if not student.config.is_rwkv_layer(i)
+            )
+            if gdn_lr_scale != 1.0 and gdn_lr_scale > 0.0
+            else ()
+        )
+        for (name, _), master in zip(named, masters, strict=True):
+            if (
+                hybrid_prefixes
+                and name.startswith(hybrid_prefixes)
+                and name.rpartition(".tmix.")[2] in _HYBRID_NATIVE_PARAMS
+            ):
+                native.append(master)
+            elif gdn_prefixes and name.startswith(gdn_prefixes):
+                gdn_masters.append(master)
+            else:
+                main_masters.append(master)
         opt_groups = [
             group for group in (
                 {"params": main_masters, "lr": lr},
                 {"params": native, "lr": lr * projection_lr_scale},
+                {"params": gdn_masters, "lr": lr * gdn_lr_scale},
             )
             if group["params"]
         ]
+        updates_per_step = batch_per_gpu // mini_batch_per_gpu
         optimizer = torch.optim.AdamW(opt_groups, lr=lr, weight_decay=0.0, fused=cuda)
-        scheduler = distill_lr_schedule(optimizer, steps, warmup_steps / steps)
+        scheduler = distill_lr_schedule(optimizer, steps * updates_per_step, warmup_steps / steps)
         tokenizer = get_tokenizer(student_path, trust_remote_code=True, padding_side="left")
         engine = Qwen35RWKVInferenceEngine(
             student, tokenizer, device=device,
@@ -1310,18 +1348,33 @@ def run_on_policy_gkd(
             student.train()
             teacher.eval()  # Keep shared frozen modules in evaluation mode.
             anchors = () if anchor is None else anchor[anchor_batches[step - 1]].tolist()
-            train_metrics, grad_norm = _gkd_train_batch(
-                teacher, student, prompt_ids, responses, params, masters, logit_chunk_size,
-                world_size, device, anchors=anchors,
-                anchor_weight=anchor_weight if anchor is not None else 0.0,
-            )
-            if grad_norm is not None:
-                optimizer.step()
-                scheduler.step()
-                with torch.no_grad():
-                    for param, master in zip(params, masters, strict=True):
-                        param.copy_(master)
-                optimizer.zero_grad(set_to_none=True)
+            mb_metrics, grad_norms = [], []
+            for mb in range(updates_per_step):
+                p_start = mb * mini_batch_per_gpu
+                p_end = p_start + mini_batch_per_gpu
+                a_start = (mb * len(anchors)) // updates_per_step
+                a_end = ((mb + 1) * len(anchors)) // updates_per_step
+                part_metrics, part_grad_norm = _gkd_train_batch(
+                    teacher, student, prompt_ids[p_start:p_end], responses[p_start:p_end],
+                    params, masters, logit_chunk_size, world_size, device,
+                    anchors=anchors[a_start:a_end],
+                    anchor_weight=anchor_weight if anchor is not None else 0.0,
+                    hidden_weight=hidden_weight,
+                )
+                mb_metrics.append(part_metrics)
+                if part_grad_norm is not None:
+                    grad_norms.append(part_grad_norm)
+                    optimizer.step()
+                    scheduler.step()
+                    with torch.no_grad():
+                        for param, master in zip(params, masters, strict=True):
+                            param.copy_(master)
+                    optimizer.zero_grad(set_to_none=True)
+            train_metrics = {}
+            for key in dict.fromkeys(k for m in mb_metrics for k in m):
+                values = [m[key] for m in mb_metrics if m.get(key) is not None]
+                train_metrics[key] = sum(values) / len(values) if values else None
+            grad_norm = sum(grad_norms) / len(grad_norms) if grad_norms else None
             trained = time.perf_counter()
 
             student.eval()
@@ -1394,6 +1447,10 @@ def main():
     gkd.add_argument("--output", type=Path, required=True)
     gkd.add_argument("--steps", type=int, default=16)
     gkd.add_argument("--batch-per-gpu", type=int, default=32)
+    gkd.add_argument(
+        "--mini-batch-per-gpu", type=int,
+        help="Split each rollout batch into sequential optimizer updates of this size",
+    )
     gkd.add_argument("--max-input-length", type=int, default=2048)
     gkd.add_argument("--max-generate-length", type=int, default=16384)
     gkd.add_argument("--temperature", type=float, default=1.0)
@@ -1405,6 +1462,14 @@ def main():
     gkd.add_argument(
         "--projection-lr-scale", type=float, default=1.0,
         help="Scale LR on native local-attention frontend weights (0.0 locks local W window)",
+    )
+    gkd.add_argument(
+        "--gdn-lr-scale", type=float, default=1.0,
+        help="Scale LR on retained GDN layer weights when training tmix/all",
+    )
+    gkd.add_argument(
+        "--hidden-weight", type=float, default=0.0,
+        help="Auxiliary final hidden-state normalized MSE weight alongside logit KL",
     )
     gkd.add_argument("--warmup-steps", type=int, default=2)
     gkd.add_argument("--logit-chunk-size", type=int, default=1024)

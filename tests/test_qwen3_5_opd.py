@@ -1015,3 +1015,93 @@ def test_generate_tokens_stops_repetition_loops_early(tokenizer):
     assert trainer.all_metrics["opd/natural_stop_rate"] == pytest.approx(1 / 3)
     assert trainer.all_metrics["opd/early_loop_stop_rate"] == pytest.approx(1 / 3)
     assert trainer.all_metrics["opd/length_hit_rate"] == pytest.approx(1 / 3)
+
+
+def test_gkd_hidden_weight_matches_autograd():
+    torch.manual_seed(7)
+    source = tiny_qwen("2b").float().eval().requires_grad_(False)
+    student = _hybrid_student(source).float().train()
+    student.model.layers[0].tmix = deepcopy(student.model.layers[0].tmix)
+    for param in student.parameters():
+        param.requires_grad_(False)
+    for param in student.model.layers[1].tmix.parameters():
+        param.requires_grad_(True)
+    params = [p for p in student.parameters() if p.requires_grad]
+    masters = [p.detach().clone() for p in params]
+    prompt = [1, 2, 3, 4]
+    response = [5, 6, 7]
+    hidden_weight = 0.5
+
+    metrics, grad_norm = opd._gkd_train_batch(
+        source, student, [prompt], [response], params, masters,
+        chunk_size=2, world_size=1, device=torch.device("cpu"), hidden_weight=hidden_weight,
+    )
+    assert grad_norm is not None and metrics["gkd/on_policy_hidden_nmse"] > 0
+
+    ids = torch.tensor([prompt + response[:-1]], dtype=torch.long)
+    start = len(prompt) - 1
+    with torch.no_grad():
+        t_hidden = source.model(input_ids=ids, use_cache=False).last_hidden_state[0, start:]
+        t_logp = F.linear(t_hidden, source.lm_head.weight).log_softmax(-1)
+    s_hidden = student.model(input_ids=ids, use_cache=False).last_hidden_state[0, start:]
+    s_logp = F.linear(s_hidden, student.lm_head.weight).log_softmax(-1)
+    kl = (t_logp.exp() * (t_logp - s_logp)).sum(dim=-1)
+    denom = t_hidden.pow(2).sum(dim=-1).clamp_min(1e-6)
+    nmse = (s_hidden - t_hidden).pow(2).sum(dim=-1) / denom
+    loss = (kl + hidden_weight * nmse).mean()
+    ref_grads = torch.autograd.grad(loss, params, allow_unused=True)
+    # Match clip_grad_norm_(..., 1.0) applied inside _gkd_train_batch.
+    ref_total = torch.linalg.vector_norm(
+        torch.stack([torch.linalg.vector_norm(g) for g in ref_grads if g is not None])
+    )
+    clip = min(1.0, 1.0 / (ref_total.item() + 1e-6))
+    assert metrics["gkd/on_policy_hidden_nmse"] == pytest.approx(nmse.mean().item(), rel=1e-5)
+    for master, ref_grad in zip(masters, ref_grads, strict=True):
+        if ref_grad is None:
+            assert master.grad is None
+        else:
+            torch.testing.assert_close(master.grad, ref_grad * clip, rtol=1e-4, atol=1e-5)
+
+
+def test_gkd_mini_batch_and_gdn_lr_scale(tokenizer, tmp_path, monkeypatch):
+    torch.manual_seed(42)
+    source = tiny_qwen("2b")
+    initial = modeling.apply_mixed_precision(_hybrid_student(source))
+    student_path, teacher_path = tmp_path / "student", tmp_path / "teacher"
+    initial.save_pretrained(student_path)
+    tokenizer.save_pretrained(student_path)
+    source.save_pretrained(teacher_path)
+    train_data = tmp_path / "train.parquet"
+    prompt = [{"role": "user", "content": "question " * 4}]
+    pq.write_table(pa.table({"prompt": [prompt] * 4}), train_data)
+
+    captured_groups = []
+    step_calls = []
+    orig_adamw = torch.optim.AdamW
+
+    class _SpyAdamW(orig_adamw):
+        def __init__(self, param_groups, **kwargs):
+            captured_groups.extend(param_groups)
+            super().__init__(param_groups, **kwargs)
+
+        def step(self, *a, **kw):
+            step_calls.append(1)
+            return super().step(*a, **kw)
+
+    monkeypatch.setattr(torch.optim, "AdamW", _SpyAdamW)
+    monkeypatch.setattr(opd, "_gqa_recall", Mock(return_value={"recall_1024_hit_at_1": 1.0}))
+    with pytest.raises(ValueError, match="Invalid GKD"):
+        opd.run_on_policy_gkd(
+            student_path, teacher_path, train_data, tmp_path / "bad",
+            steps=1, batch_per_gpu=4, mini_batch_per_gpu=3, device="cpu",
+        )
+
+    history = opd.run_on_policy_gkd(
+        student_path, teacher_path, train_data, tmp_path / "out",
+        steps=1, batch_per_gpu=4, mini_batch_per_gpu=2, max_generate_length=3,
+        temperature=0, lr=1e-3, projection_lr_scale=0.0, gdn_lr_scale=0.05,
+        hidden_weight=0.25, train_scope="tmix", freeze_norms=True, device="cpu",
+    )
+    assert len(step_calls) == 2
+    assert sorted(g["initial_lr"] for g in captured_groups) == pytest.approx([5e-5, 1e-3])
+    assert history[0]["gkd/on_policy_hidden_nmse"] > 0
