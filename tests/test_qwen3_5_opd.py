@@ -733,7 +733,13 @@ def test_run_on_policy_gkd_rwkv_scope(
 
 @pytest.mark.parametrize(
     "variant, scope, proj_scale",
-    [("2b", "rwkv", 1.0), ("27b", "rwkv", 0.0), ("35b", "rwkv", 0.1), ("2b", "all", 1.0)],
+    [
+        ("2b", "rwkv", 1.0),
+        ("27b", "rwkv", 0.0),
+        ("35b", "rwkv", 0.1),
+        ("2b", "tmix", 0.0),
+        ("2b", "all", 1.0),
+    ],
 )
 def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_path, monkeypatch):
     torch.manual_seed(42)
@@ -755,7 +761,7 @@ def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_pa
     opd.run_on_policy_gkd(
         student_path, teacher_path, train_data, output, steps=1, batch_per_gpu=1,
         max_generate_length=3, temperature=0, lr=1e-3, projection_lr_scale=proj_scale,
-        train_scope=scope, freeze_norms=scope == "rwkv", device="cpu",
+        train_scope=scope, freeze_norms=scope != "all", device="cpu",
     )
     load.assert_called_once_with(
         teacher_path, device=torch.device("cpu"), dtype=torch.float32, preserve_gdn_precision=True,
@@ -776,7 +782,14 @@ def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_pa
 
     assert student.model.embed_tokens is teacher.model.embed_tokens
     assert student.lm_head is teacher.lm_head
-    assert student.model.layers[0].tmix is teacher.model.layers[0].linear_attn
+    if scope == "rwkv":
+        assert student.model.layers[0].tmix is teacher.model.layers[0].linear_attn
+    else:
+        assert student.model.layers[0].tmix is not teacher.model.layers[0].linear_attn
+        assert not torch.equal(
+            before["model.layers.0.tmix.in_proj_qkv.weight"],
+            after["model.layers.0.tmix.in_proj_qkv.weight"],
+        )
     for layer, original in zip(student.model.layers, teacher.model.layers, strict=True):
         assert layer.mlp is original.mlp
     frozen_tmix = (
@@ -784,9 +797,11 @@ def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_pa
         else ({"g2"} if proj_scale < 1.0 else set())
     )
     for name, param in student.named_parameters():
-        is_tmix = name.startswith("model.layers.1.tmix.")
+        is_rwkv = name.startswith("model.layers.1.tmix.")
+        is_gdn = name.startswith("model.layers.0.tmix.")
         suffix = name.removeprefix("model.layers.1.tmix.")
-        assert param.requires_grad == (is_tmix and suffix not in frozen_tmix), name
+        expected = (is_rwkv and suffix not in frozen_tmix) or (scope == "tmix" and is_gdn)
+        assert param.requires_grad == expected, name
         if not param.requires_grad:
             assert before[name].dtype == after[name].dtype
             assert torch.equal(before[name].view(torch.uint8), after[name].view(torch.uint8)), name

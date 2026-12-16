@@ -691,7 +691,7 @@ _HYBRID_NATIVE_PARAMS = frozenset({
 })
 
 
-def _set_rwkv_trainable(model, *, freeze_norms=False, projection_lr_scale=1.0):
+def _set_rwkv_trainable(model, *, freeze_norms=False, projection_lr_scale=1.0, include_gdn=False):
     model.requires_grad_(False)
     model.model.norm.requires_grad_(not freeze_norms)
     for layer in model.model.layers:
@@ -704,6 +704,8 @@ def _set_rwkv_trainable(model, *, freeze_norms=False, projection_lr_scale=1.0):
                 for name, param in layer.tmix.named_parameters():
                     if name in frozen:
                         param.requires_grad_(False)
+        elif include_gdn:
+            layer.tmix.requires_grad_(True)
 
 
 class _OPDRwkvPolicyWorker(_OPDPolicyWorker):
@@ -1146,7 +1148,7 @@ def run_on_policy_gkd(
         or not (0 < top_p <= 1 and 0 <= min_p <= 1 and 0 < repetition_penalty < math.inf)
     ):
         raise ValueError("Invalid GKD batch, length, schedule, or sampling arguments")
-    if train_scope not in {"rwkv", "all"}:
+    if train_scope not in {"rwkv", "tmix", "all"}:
         raise ValueError(f"Unknown GKD train scope: {train_scope}")
     if anchor_bin is not None and (
         anchor_seqs_per_gpu < 1 or anchor_seq_len < 2 or not (0 <= anchor_weight <= 1)
@@ -1202,10 +1204,16 @@ def run_on_policy_gkd(
                 getattr(student_config, "preserve_native_gdn_precision", False)
             ),
         ).eval().requires_grad_(False)
-        if train_scope == "rwkv":
+        if train_scope in {"rwkv", "tmix"}:
             student = _load_global_kl_target(student_path, teacher, device, dtype)
+            if train_scope == "tmix":
+                # Detach retained GDN modules from the teacher while keeping Cmix/MoE/embed shared.
+                for index, layer in enumerate(student.model.layers):
+                    if not student.config.is_rwkv_layer(index):
+                        layer.tmix = deepcopy(layer.tmix)
             _set_rwkv_trainable(
                 student, freeze_norms=freeze_norms, projection_lr_scale=projection_lr_scale,
+                include_gdn=train_scope == "tmix",
             )
         else:
             student = Qwen35RWKVForCausalLM.from_pretrained(
@@ -1215,6 +1223,13 @@ def run_on_policy_gkd(
                 apply_mixed_precision(student)
             else:
                 student.float()
+            if projection_lr_scale < 1.0:
+                frozen = _HYBRID_NATIVE_PARAMS if projection_lr_scale == 0.0 else {"g2"}
+                for layer in student.model.layers:
+                    if isinstance(layer.tmix, HybridFrontendRwkvAttention):
+                        for name, param in layer.tmix.named_parameters():
+                            if name in frozen:
+                                param.requires_grad_(False)
         if student.config.tie_word_embeddings and (
             student.model.embed_tokens.weight is not student.lm_head.weight
         ):
@@ -1229,7 +1244,7 @@ def run_on_policy_gkd(
         params = [param for _, param in named]
         masters = [param.detach().to(dtype=torch.float32, copy=True) for param in params]
         native, main_masters = [], []
-        if train_scope == "rwkv" and 0 < projection_lr_scale < 1.0:
+        if 0 < projection_lr_scale < 1.0:
             hybrid_prefixes = tuple(
                 f"model.layers.{i}.tmix."
                 for i, layer in enumerate(student.model.layers)
@@ -1393,7 +1408,7 @@ def main():
     )
     gkd.add_argument("--warmup-steps", type=int, default=2)
     gkd.add_argument("--logit-chunk-size", type=int, default=1024)
-    gkd.add_argument("--train-scope", choices=("rwkv", "all"), default="rwkv")
+    gkd.add_argument("--train-scope", choices=("rwkv", "tmix", "all"), default="rwkv")
     gkd.add_argument(
         "--freeze-norms", action=argparse.BooleanOptionalAction, default=False,
         help="Freeze decoder norms when training only RWKV layers (--train-scope rwkv)",
