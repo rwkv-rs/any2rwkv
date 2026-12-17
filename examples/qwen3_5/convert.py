@@ -6,6 +6,7 @@ import json
 import math
 import os
 from collections import defaultdict
+from contextlib import ExitStack
 from copy import copy, deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -28,7 +29,7 @@ from transformers.utils import logging as transformers_logging
 from any2rwkv.cmix import IdentityCmixSurgeon
 from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, evaluate_gqa_recall
 from any2rwkv.tmix.base import GaugeRwkvAttention, HybridFrontendRwkvAttention, rebalance_rwkv_gauge
-from any2rwkv.tmix.gqa2rwkv import require_gqa_acceptance
+from any2rwkv.tmix.gqa2rwkv import _parts, _project_output, require_gqa_acceptance
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.datasets import build_packed_sequences
 from any2rwkv.utils.metrics import ErrorReport
@@ -111,9 +112,18 @@ def _matches_checkpoint(weight, reference, dtype):
 
 
 @torch.no_grad()
-def _load_global_kl_target(checkpoint, source, device, dtype, *, restore_gdn=False):
+def _load_global_kl_target(
+    checkpoint, source, device, dtype, *, restore_gdn=False, gqa_far_readout_rank=0,
+):
     """Load a student while reusing matching weights from its resident teacher."""
     config = Qwen35RWKVConfig.from_pretrained(checkpoint)
+    add_readout = gqa_far_readout_rank > 0 and not config.gqa_far_readout_rank
+    if add_readout:
+        if not config.gqa_frontend_kwargs():
+            raise ValueError("Adding a far readout requires a GQA frontend checkpoint")
+        config.gqa_far_readout_rank = gqa_far_readout_rank
+    elif gqa_far_readout_rank and gqa_far_readout_rank != config.gqa_far_readout_rank:
+        raise ValueError("Far readout rank differs from the checkpoint")
     config.preserve_native_gdn_precision = (
         restore_gdn or getattr(config, "preserve_native_gdn_precision", False)
     )
@@ -178,6 +188,12 @@ def _load_global_kl_target(checkpoint, source, device, dtype, *, restore_gdn=Fal
             if name in missing_keys:
                 mixer.r_scale = torch.ones_like(mixer.r_scale, device=device)
                 missing_keys.remove(name)
+            if add_readout and isinstance(mixer, HybridFrontendRwkvAttention):
+                for key in ("far_readout_a", "far_readout_c", "far_readout_b"):
+                    weight = torch.empty_like(getattr(mixer, key), device=device)
+                    setattr(mixer, key, nn.Parameter(weight))
+                    missing_keys.remove(f"model.layers.{index}.tmix.{key}")
+                mixer._initialize_far_readout()
             if isinstance(mixer, HybridFrontendRwkvAttention) and mixer.rotary is not None:
                 # RoPE buffers are non-persistent and were constructed on meta.
                 with torch.device(device):
@@ -311,6 +327,39 @@ def _decoder_states(model, ids, *, capture):
     return outputs.last_hidden_state, (*outputs.hidden_states[1:-1], final_layer[0])
 
 
+def _far_query_positions(ids, start, count, generator=None):
+    """Sample one query per stratum in each document, or a fixed grid for validation."""
+    length = ids.size(1)
+    count = min(count, length - start)
+    if generator is None:
+        grid = torch.linspace(start, length - 1, count, device=ids.device)
+        return grid.round().long().expand(len(ids), -1)
+    edges = start + torch.arange(count + 1, device=ids.device) * (length - start) // count
+    jitter = torch.rand(len(ids), count, device=ids.device, generator=generator)
+    return edges[:-1] + (jitter * edges.diff()).long()
+
+
+@torch.no_grad()
+def _sampled_far_targets(attn, rotary, hidden, queries, window, sink):
+    """Project full and local teacher attention on the same normalized student inputs."""
+    hidden = hidden.to(attn.q_proj.weight)
+    query, key, value, gate = _parts(attn, hidden, rotary)[-4:]
+    rows = torch.arange(len(hidden), device=hidden.device)[:, None]
+    query = query.transpose(1, 2)[rows, queries].transpose(1, 2)
+    gate = gate[rows, queries]
+    scores = (query @ key.mT) * attn.scaling
+    positions = torch.arange(hidden.size(1), device=hidden.device)
+    delta = queries[:, :, None] - positions
+    causal = delta >= 0
+    local = causal & ((delta < window) | (positions < sink))
+
+    def project(mask):
+        probability = scores.masked_fill(~mask[:, None], -torch.inf).softmax(-1)
+        return _project_output(attn, probability @ value, gate)
+
+    return project(causal), project(local)
+
+
 class _CmixLoRALinear(nn.Module):
     def __init__(self, base, rank, alpha, generator):
         super().__init__()
@@ -409,6 +458,8 @@ def global_kl_polish(
     logit_weight=1.0,
     logit_chunk_size: int = 1024,
     final_hidden_weight=0.0,
+    far_weight: float = 0.0,
+    far_queries: int = 256,
     batch_size=2,
     grad_accum_steps: int = 1,
     gradient_checkpointing: bool = False,
@@ -426,6 +477,8 @@ def global_kl_polish(
     """Fit TimeMix and optional decoder norms and Cmix LoRA to the teacher."""
     if logit_chunk_size < 1 or grad_accum_steps < 1:
         raise ValueError("Global KL chunk size and gradient accumulation steps must be positive")
+    if far_weight > 0 and far_queries < 1:
+        raise ValueError("Global KL far supervision requires at least one query")
     if not math.isfinite(gdn_lr_scale) or gdn_lr_scale < 0:
         raise ValueError("Global KL GDN LR scale must be finite and nonnegative")
     if steps <= 0:
@@ -443,7 +496,7 @@ def global_kl_polish(
     training_count = sum(map(len, packs))
     if batch_size < 1 or not 0 <= warmup_ratio <= 1:
         raise ValueError("Global KL requires a positive batch size and warmup ratio in [0, 1]")
-    weights = (logit_weight, final_hidden_weight, hidden_weight)
+    weights = (logit_weight, final_hidden_weight, hidden_weight, far_weight)
     if any(not math.isfinite(weight) or weight < 0 for weight in weights) or not any(weights):
         raise ValueError("Global KL loss weights must be finite, nonnegative, and not all zero")
     if init_gqa_decay and freeze_gqa_recall:
@@ -517,6 +570,15 @@ def global_kl_polish(
     frontend_gqa = {
         index for index, mixer in gqa.items() if isinstance(mixer, HybridFrontendRwkvAttention)
     }
+    far_starts = {
+        i: mixer.local_window + mixer.sink_tokens
+        for i, mixer in gqa.items()
+        if far_weight and i in frontend_gqa and mixer.local_window > 0
+    }
+    far_generator = torch.Generator(device=device).manual_seed(seed + rank) if far_starts else None
+    far_only = not (logit_weight or hidden_weight or final_hidden_weight)
+    if far_only and not any(start < input_ids.size(1) for start in far_starts.values()):
+        raise ValueError("Far-only Global KL requires far-active training queries")
     recall_at_1024 = "recall_1024_hit_at_1"
     for index, mixer in mixers.items():
         if projection_lr_scale and not (freeze_gqa_recall and index in gqa):
@@ -648,13 +710,15 @@ def global_kl_polish(
         distill_lr_schedule(optimizer, steps, warmup_ratio) if optimizer is not None else None
     )
 
+    enforce_recall = min_gqa_recall is not None and min_gqa_recall > 0
+
     def recall_metrics():
-        if min_gqa_recall <= 0:
+        if not enforce_recall and not frontend_gqa:
             return {}
         return _on_primary(
             lambda: {
                 index: _gqa_recall(mixer, bank_width=gqa_bank_widths[index])
-                for index, mixer in gqa.items()
+                for index, mixer in gqa.items() if enforce_recall or index in frontend_gqa
             },
             rank=rank, distributed=world_size > 1, device=device,
         )
@@ -662,11 +726,55 @@ def global_kl_polish(
     def batch_losses(ids, *, training):
         ids = ids.to(device=device, dtype=torch.long)
         capture = not training or hidden_weight > 0
-        with torch.no_grad():
-            teacher, teacher_layers = _decoder_states(source.model, ids, capture=capture)
-            teacher, teacher_layers = teacher.detach(), tuple(h.detach() for h in teacher_layers)
-        student, student_layers = _decoder_states(target.model, ids, capture=capture)
-        student, teacher = student.flatten(0, 1), teacher.flatten(0, 1)
+        if not training or not far_only:
+            with torch.no_grad():
+                teacher, teacher_layers = _decoder_states(source.model, ids, capture=capture)
+                teacher = teacher.detach().flatten(0, 1)
+                teacher_layers = tuple(h.detach() for h in teacher_layers)
+        captured = {}
+        errors, energies = [], []
+
+        def capture_far(mixer, args, output):
+            captured[mixer.layer_idx] = args[0].detach(), output[0]
+
+        def supervise_far(layer, *_):
+            # The decoder hook runs outside the checkpoint. Keep the sampled graph and
+            # release the full TimeMix tensors before the next layer starts.
+            mixer = layer.tmix
+            index = mixer.layer_idx
+            hidden, prediction = captured.pop(index)
+            queries = _far_query_positions(
+                ids, far_starts[index], far_queries, far_generator if training else None,
+            )
+            rows = torch.arange(len(ids), device=device)[:, None]
+            sampled = prediction[rows, queries]
+            full, local = _sampled_far_targets(
+                source.model.layers[index].self_attn, source.model.rotary_emb, hidden,
+                queries, mixer.local_window, mixer.sink_tokens,
+            )
+            errors.append((sampled.float() - full.float()).square().sum())
+            energies.append((full.float() - local.float()).square().sum())
+
+        # Remove hooks before autograd triggers non-reentrant checkpoint recomputation.
+        with ExitStack() as hooks:
+            for index, start in far_starts.items():
+                if start < ids.size(1):
+                    layer = target.model.layers[index]
+                    hooks.enter_context(layer.tmix.register_forward_hook(capture_far))
+                    hooks.enter_context(layer.register_forward_hook(supervise_far))
+            student, student_layers = _decoder_states(target.model, ids, capture=capture)
+        student = student.flatten(0, 1)
+        far_totals = far_nmse = None
+        if errors:
+            far_errors = torch.stack(errors)
+            far_totals = torch.stack((far_errors.detach(), torch.stack(energies)), dim=1)
+            if training:
+                if world_size > 1:
+                    dist.all_reduce(far_totals)
+                energy = far_totals[:, 1].clamp_min(1e-8)
+                far_nmse = (far_totals[:, 0] / energy).mean()
+                # Gradients are averaged over ranks after the global energy reduction.
+                far_loss = far_weight * world_size * (far_errors / energy).mean()
         hidden_totals = None
         hidden_gradients = ()
         if capture:
@@ -730,12 +838,15 @@ def global_kl_polish(
                         logit_gradient.add_(final_gradient)
                     final_gradient = logit_gradient
         if not training:
-            return token_kl.view_as(ids), hidden_totals
+            return token_kl.view_as(ids), hidden_totals, far_totals
         outputs = student_layers
         output_gradients = hidden_gradients
         if final_gradient is not None:
             outputs = (student, *outputs)
             output_gradients = (final_gradient, *output_gradients)
+        if far_nmse is not None:
+            outputs = (*outputs, far_loss)
+            output_gradients = (*output_gradients, None)
         # The frozen native GDN prefix can produce states before any trainable module runs.
         outputs, output_gradients = zip(*(
             (output, grad) for output, grad in zip(outputs, output_gradients, strict=True)
@@ -745,7 +856,7 @@ def global_kl_polish(
             outputs, params, output_gradients, allow_unused=True
         )
         sum_kl = token_kl.sum(dtype=torch.float64) if token_kl is not None else None
-        return (sum_kl, final_nmse, hidden_totals), gradients
+        return (sum_kl, final_nmse, hidden_totals, far_nmse), gradients
 
     def reduce_gradients(losses, step_grads):
         flags = torch.tensor(
@@ -800,29 +911,44 @@ def global_kl_polish(
         prefix_length = min(512, validation_length)
         total = torch.zeros(len(band_slices) + 1, device=device, dtype=torch.float64)
         hidden = torch.zeros((len(target.model.layers), 2), device=device, dtype=torch.float64)
+        far_layers = [i for i, start in far_starts.items() if start < validation_length]
+        far = torch.zeros((len(far_layers), 2), device=device, dtype=torch.float64)
         for ids in validation_ids[rank::world_size].split(batch_size):
             if ids.numel():
-                values, hidden_totals = batch_losses(ids, training=False)
+                values, hidden_totals, far_totals = batch_losses(ids, training=False)
                 total[:-1] += torch.stack([
                     values[:, band].sum(dtype=torch.float64) for band in band_slices
                 ])
                 total[-1] += values[:, :prefix_length].sum(dtype=torch.float64)
                 hidden += hidden_totals
+                if far_layers:
+                    far += far_totals
         if world_size > 1:
             dist.all_reduce(total)
             dist.all_reduce(hidden)
+            if far_layers:
+                dist.all_reduce(far)
         score = (total[:-1].sum() / validation_ids.numel()).item()
         prefix_kl = (total[-1] / (len(validation_ids) * prefix_length)).item()
         min_energy = 1e-12 * validation_ids.numel() * target.config.hidden_size
         hidden_nmse = (hidden[:, 0] / hidden[:, 1].clamp_min(min_energy)).mean().item()
         if not math.isfinite(score) or not math.isfinite(hidden_nmse):
             raise FloatingPointError("non-finite Global KL validation metric")
+        far_metrics = {}
+        if far_layers:
+            nmse = far[:, 0] / far[:, 1].clamp_min(1e-8)
+            if not nmse.isfinite().all():
+                raise FloatingPointError("non-finite Global KL validation far NMSE")
+            far_metrics = {
+                "validation_far_nmse": nmse.mean().item(),
+                "validation_far_nmse_by_layer": dict(zip(far_layers, nmse.tolist(), strict=True)),
+            }
         means = (total[:-1] / (len(validation_ids) * band_lengths)).tolist()
         bands = [
             {"start": band.start + 1, "end": band.stop, "kl": mean}
             for band, mean in zip(band_slices, means, strict=True)
         ]
-        return score, bands, hidden_nmse, prefix_kl
+        return score, bands, hidden_nmse, prefix_kl, far_metrics
 
     def save_best():
         if checkpoint is None or rank != 0:
@@ -854,10 +980,12 @@ def global_kl_polish(
     training_kl = []
     training_final_hidden_nmse = []
     training_hidden_nmse = []
+    training_far_nmse = []
     training_metrics = (
         ("training_kl", training_kl),
         ("training_final_hidden_nmse", training_final_hidden_nmse),
         ("training_hidden_nmse", training_hidden_nmse),
+        ("training_far_nmse", training_far_nmse),
     )
     history = []
     original_requires_grad = [(param, param.requires_grad) for param in target.parameters()]
@@ -868,11 +996,13 @@ def global_kl_polish(
         for layer, _, mlp in modules:
             layer.mlp = mlp
         recall_before = recall_metrics()
-        for index in frontend_gqa.intersection(recall_before):
-            require_gqa_acceptance(
-                {recall_at_1024: recall_before[index][recall_at_1024]}, min_gqa_recall,
-            )
-        before, before_bands, before_hidden, before_prefix_kl = validation_losses()
+        if enforce_recall:
+            for index in frontend_gqa:
+                require_gqa_acceptance(
+                    {recall_at_1024: recall_before[index][recall_at_1024]}, min_gqa_recall,
+                )
+        before, before_bands, before_hidden, before_prefix_kl, before_far = validation_losses()
+        best_far = candidate_far = before_far
         best_kl, best_bands, best_hidden, best_prefix_kl = (
             before, before_bands, before_hidden, before_prefix_kl
         )
@@ -896,6 +1026,8 @@ def global_kl_polish(
                 flush=True,
             )
             print(f"Global KL initial GQA w0 {json.dumps(decay_before)}", flush=True)
+            if before_far:
+                print(f"Global KL initial {json.dumps(before_far)}", flush=True)
             if frontend_gqa and recall_before:
                 scores = {i: recall_before[i][recall_at_1024] for i in sorted(frontend_gqa)}
                 print(f"Global KL initial frontend Recall@1024 {json.dumps(scores)}", flush=True)
@@ -979,10 +1111,14 @@ def global_kl_polish(
                     dist.broadcast(param.data, src=owner)
             if step % validation_interval and step not in (first_validation_step, steps):
                 continue
-            candidate, candidate_bands, candidate_hidden, candidate_prefix_kl = validation_losses()
+            candidate, candidate_bands, candidate_hidden, candidate_prefix_kl, candidate_far = (
+                validation_losses()
+            )
             recall_candidate = recall_metrics()
             failures = {}
             for index, metrics in recall_candidate.items():
+                if not enforce_recall:
+                    continue
                 try:
                     if index in frontend_gqa:
                         require_gqa_acceptance(
@@ -1013,6 +1149,8 @@ def global_kl_polish(
                 "kl_by_position": candidate_bands,
                 "kl_first_512": candidate_prefix_kl,
                 "hidden_nmse": candidate_hidden,
+                **({"training_far_nmse": training_far_nmse[-1]} if training_far_nmse else {}),
+                **candidate_far,
                 "gqa_w0": decay_stats,
                 **({"frontend_recall_at_1024": frontend_recall} if frontend_recall else {}),
                 "recall_failures": failures,
@@ -1021,6 +1159,7 @@ def global_kl_polish(
                 best_step, best_kl, best_recall = step, candidate, recall_candidate
                 best_bands, best_hidden = candidate_bands, candidate_hidden
                 best_prefix_kl = candidate_prefix_kl
+                best_far = candidate_far
                 for snapshot, param in zip(best, params, strict=True):
                     snapshot.copy_(param)
                 save_best()
@@ -1035,6 +1174,8 @@ def global_kl_polish(
                     flush=True,
                 )
                 print(f"Global KL step {step}/{steps} GQA w0 {json.dumps(decay_stats)}", flush=True)
+                if candidate_far:
+                    print(f"Global KL step {step}/{steps} {json.dumps(candidate_far)}", flush=True)
                 if frontend_recall:
                     print(
                         f"Global KL step {step}/{steps} frontend Recall@1024 "
@@ -1074,6 +1215,9 @@ def global_kl_polish(
         "validation_hidden_nmse_before": before_hidden,
         "validation_hidden_nmse_candidate": candidate_hidden,
         "validation_hidden_nmse_after": best_hidden,
+        **{f"{name}_before": value for name, value in before_far.items()},
+        **{f"{name}_candidate": value for name, value in candidate_far.items()},
+        **{f"{name}_after": value for name, value in best_far.items()},
         "gqa_w0_before": decay_before,
         "best_step": best_step,
         "stop_reason": stop_reason,
@@ -1101,12 +1245,15 @@ def global_kl_polish(
         "logit_chunk_size": logit_chunk_size,
         "final_hidden_weight": final_hidden_weight,
         "hidden_weight": hidden_weight,
+        "far_weight": far_weight,
+        "far_queries": far_queries,
         "warmup_ratio": warmup_ratio,
         "seed": seed,
         "freeze_gqa_recall": freeze_gqa_recall,
         "training_kl": training_kl,
         "training_final_hidden_nmse": training_final_hidden_nmse,
         "training_hidden_nmse": training_hidden_nmse,
+        "training_far_nmse": training_far_nmse,
         "accepted": best_step > 0,
         "recall_before": recall_before,
         "recall_after": best_recall,
@@ -1235,6 +1382,7 @@ def convert_qwen35(
     gqa_far_q_rank: int = 0,
     gqa_far_write_gate: bool = False,
     gqa_far_router_stats: bool = False,
+    gqa_far_readout_rank: int = 0,
     gqa_static_init=False,
     global_kl_steps=0,
     global_kl_lr=DEFAULT_GLOBAL_KL_LR,
@@ -1279,6 +1427,7 @@ def convert_qwen35(
         gqa_far_q_rank=gqa_far_q_rank,
         gqa_far_write_gate=gqa_far_write_gate,
         gqa_far_router_stats=gqa_far_router_stats,
+        gqa_far_readout_rank=gqa_far_readout_rank,
     )
     frontend = config.gqa_frontend_kwargs()
     config.rwkv_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
@@ -1754,6 +1903,7 @@ def main():
     parser.add_argument("--gqa-far-q-rank", type=int, default=0)
     parser.add_argument("--gqa-far-write-gate", action="store_true")
     parser.add_argument("--gqa-far-router-stats", action="store_true")
+    parser.add_argument("--gqa-far-readout-rank", type=int, default=0)
     parser.add_argument("--gqa-static-init", action="store_true",
                         help="Use static GQA decay and erase for the Stage 1 baseline")
     parser.add_argument("--decay-scale", type=float, default=8.0)
@@ -1783,6 +1933,10 @@ def main():
     parser.add_argument("--global-kl-lr", type=float, default=DEFAULT_GLOBAL_KL_LR)
     parser.add_argument("--global-kl-decay-lr-scale", type=float, default=0.075)
     parser.add_argument("--global-kl-projection-lr-scale", type=float, default=1.0)
+    parser.add_argument("--global-kl-far-weight", type=float, default=0.0,
+                        help="Weight on projected far-attention correction NMSE")
+    parser.add_argument("--global-kl-far-queries", type=int, default=256,
+                        help="Far-active query positions sampled per document")
     parser.add_argument("--global-kl-gdn-lr-scale", type=float, default=0.0,
                         help="LR multiplier for retained native GDN TimeMix (zero freezes it)")
     parser.add_argument(
@@ -1855,6 +2009,12 @@ def main():
         parser.error("Restoring source GDN precision requires --global-kl-from with frozen GDN")
     if args.global_kl_logit_chunk_size < 1:
         parser.error("--global-kl-logit-chunk-size must be positive")
+    if args.gqa_far_readout_rank < 0:
+        parser.error("--gqa-far-readout-rank must be nonnegative")
+    if not 0 <= args.global_kl_far_weight < math.inf:
+        parser.error("--global-kl-far-weight must be finite and nonnegative")
+    if args.global_kl_far_weight and args.global_kl_far_queries < 1:
+        parser.error("--global-kl-far-queries must be positive with far supervision")
     if args.global_kl_grad_accum_steps < 1:
         parser.error("--global-kl-grad-accum-steps must be positive")
     if not math.isfinite(args.global_kl_gdn_lr_scale) or args.global_kl_gdn_lr_scale < 0:
@@ -1910,6 +2070,8 @@ def _run_conversion(args, parser, rank):
         logit_chunk_size=args.global_kl_logit_chunk_size,
         final_hidden_weight=args.global_kl_final_hidden_weight,
         hidden_weight=args.global_kl_hidden_weight,
+        far_weight=args.global_kl_far_weight,
+        far_queries=args.global_kl_far_queries,
         warmup_ratio=args.global_kl_warmup_ratio,
         validation_interval=args.global_kl_validation_interval,
         first_validation_step=args.global_kl_first_validation_step,
@@ -1955,6 +2117,7 @@ def _run_conversion(args, parser, rank):
         target = _load_global_kl_target(
             args.global_kl_from, source.to(args.device), args.device, dtype,
             restore_gdn=restore_gdn,
+            gqa_far_readout_rank=args.gqa_far_readout_rank,
         )
         result = global_kl_polish(
             source,
@@ -1964,7 +2127,7 @@ def _run_conversion(args, parser, rank):
             validation_ids=validation_ids,
             steps=args.global_kl_steps,
             lr=args.global_kl_lr,
-            min_gqa_recall=args.min_gqa_recall or 0.0,
+            min_gqa_recall=args.min_gqa_recall,
             **global_options,
         )
         if rank == 0:
@@ -2023,6 +2186,7 @@ def _run_conversion(args, parser, rank):
         gqa_far_q_rank=args.gqa_far_q_rank,
         gqa_far_write_gate=args.gqa_far_write_gate,
         gqa_far_router_stats=args.gqa_far_router_stats,
+        gqa_far_readout_rank=args.gqa_far_readout_rank,
         gqa_static_init=args.gqa_static_init,
         global_kl_steps=args.global_kl_steps,
         global_kl_lr=args.global_kl_lr,
