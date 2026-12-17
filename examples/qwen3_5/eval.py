@@ -145,6 +145,7 @@ def _measure_model(
             if apply_chat_template:
                 report["evaluation"].update(
                     apply_chat_template=True,
+                    chat_num_fewshot=0 if num_fewshot is None else num_fewshot,
                     fewshot_as_multiturn=fewshot_as_multiturn,
                     enable_thinking=enable_thinking,
                     tasks={suite: CHAT_BENCHMARKS[suite][0] for suite in benchmarks},

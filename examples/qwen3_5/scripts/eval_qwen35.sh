@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Evaluate Qwen3.5 and Qwen3.5-RWKV7 with native lm-eval settings.
-# Multiple-choice suites (MMLU, MMLU-Pro, C-Eval) always use non-thinking
+# Evaluate Qwen3.5 and Qwen3.5 PISA-RWKV7 with native lm-eval settings.
+# Multiple-choice suites (MMLU, MMLU-Pro) always use non-thinking
 # loglikelihood with the original task prompts. Code suites (HumanEval, MBPP)
 # use non-thinking chat because lm-eval's instruct templates inject gen_prefix.
 # Reasoning suites (GSM8K, MATH-500) use Thinking mode by default.
@@ -21,9 +21,12 @@ Usage:
     [options]
 
 Options:
+  --suites <spec>             all (default), math, mc-code, or comma-separated suite names
+                              math: GSM8K,MATH-500
+                              mc-code: MMLU,MMLU-Pro,HumanEval,MBPP
   --nproc <N>                 GPUs for distributed eval (default: 8)
   --batch-size <B>            Per-GPU loglikelihood batch size (default: 16 for 2b, 4 for 35b-a3b/27b)
-  --gen-batch-size <B>        Per-GPU generation batch size (default: 128 for 2b, 32 for 35b-a3b, 16 for 27b)
+  --gen-batch-size <B>        Per-GPU generation batch size (default: 128 for 2b, 32 for 35b-a3b/27b)
   --samples <N>               Questions per suite; 0 evaluates every question (default: 0)
   --thinking                  Use Thinking mode for generation (default)
   --chat, --no-thinking       Use non-thinking chat for generation
@@ -42,6 +45,7 @@ MODEL=""
 SOURCE=""
 CONVERTED=""
 OUTPUT=""
+SUITES="all"
 NPROC=8
 BATCH_SIZE=""
 GEN_BATCH_SIZE=""
@@ -61,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     --source) SOURCE="$2"; shift 2 ;;
     --converted) CONVERTED="$2"; shift 2 ;;
     --output) OUTPUT="$2"; shift 2 ;;
+    --suites) SUITES="$2"; shift 2 ;;
     --nproc) NPROC="$2"; shift 2 ;;
     --batch-size) BATCH_SIZE="$2"; shift 2 ;;
     --gen-batch-size) GEN_BATCH_SIZE="$2"; shift 2 ;;
@@ -87,13 +92,42 @@ fi
 
 case "$MODEL" in
   2b) DEFAULT_BATCH_SIZE=16; DEFAULT_GEN_BATCH_SIZE=128 ;;
-  35b-a3b) DEFAULT_BATCH_SIZE=4; DEFAULT_GEN_BATCH_SIZE=32 ;;
-  27b) DEFAULT_BATCH_SIZE=4; DEFAULT_GEN_BATCH_SIZE=16 ;;
+  35b-a3b|27b) DEFAULT_BATCH_SIZE=4; DEFAULT_GEN_BATCH_SIZE=32 ;;
   *)
     echo "Error: --model must be one of: 2b, 35b-a3b, 27b (got '$MODEL')" >&2
     exit 2
     ;;
 esac
+
+case "$SUITES" in
+  all) BENCHMARKS=(MMLU MMLU-Pro GSM8K MATH-500 HumanEval MBPP) ;;
+  math) BENCHMARKS=(GSM8K MATH-500) ;;
+  mc-code) BENCHMARKS=(MMLU MMLU-Pro HumanEval MBPP) ;;
+  ""|*,|*$'\n'*) echo "Error: invalid --suites '$SUITES'" >&2; exit 2 ;;
+  *) IFS=, read -r -a BENCHMARKS <<< "$SUITES" ;;
+esac
+
+RUN_CODE=0
+for suite in "${BENCHMARKS[@]}"; do
+  case "$suite" in
+    MMLU|MMLU-Pro|GSM8K|MATH-500) ;;
+    HumanEval|MBPP) RUN_CODE=1 ;;
+    *) echo "Error: unknown suite '$suite'" >&2; exit 2 ;;
+  esac
+done
+
+if (( ! DRY_RUN )); then
+  [[ -d "$SOURCE" ]] || { echo "Error: source directory not found: $SOURCE" >&2; exit 2; }
+  if [[ "$SOURCE_ONLY" -eq 0 && ! -d "$CONVERTED" ]]; then
+    echo "Error: converted checkpoint directory not found: $CONVERTED" >&2
+    exit 2
+  fi
+  if [[ -n "$SOURCE_REPORT" && ! -f "$SOURCE_REPORT" ]]; then
+    echo "Error: source report not found: $SOURCE_REPORT" >&2
+    exit 2
+  fi
+fi
+cd "$REPO_ROOT"
 
 BATCH_SIZE="${BATCH_SIZE:-$DEFAULT_BATCH_SIZE}"
 GEN_BATCH_SIZE="${GEN_BATCH_SIZE:-$DEFAULT_GEN_BATCH_SIZE}"
@@ -111,7 +145,6 @@ fi
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export HF_DATASETS_OFFLINE="${HF_DATASETS_OFFLINE:-1}"
 export HF_EVALUATE_OFFLINE="${HF_EVALUATE_OFFLINE:-1}"
-export HF_ALLOW_CODE_EVAL=1
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 
@@ -131,7 +164,7 @@ cmd+=(
   "$SOURCE"
   "${CONVERTED:-$SOURCE}"
   "$OUTPUT"
-  --benchmarks MMLU MMLU-Pro GSM8K MATH-500 HumanEval MBPP
+  --benchmarks "${BENCHMARKS[@]}"
   --samples-per-suite "$SAMPLES"
   --batch-size "$BATCH_SIZE"
   --gen-batch-size "$GEN_BATCH_SIZE"
@@ -139,9 +172,12 @@ cmd+=(
   --max-gen-toks "$MAX_GEN_TOKS"
   --apply-chat-template
   "$THINKING_FLAG"
-  --confirm-run-code
 )
 
+if (( RUN_CODE )); then
+  export HF_ALLOW_CODE_EVAL=1
+  cmd+=(--confirm-run-code)
+fi
 if [[ -n "$GEN_KWARGS" ]]; then
   cmd+=(--gen-kwargs "$GEN_KWARGS")
 fi
@@ -158,4 +194,4 @@ if (( DRY_RUN )); then
   exit 0
 fi
 
-(cd "$REPO_ROOT" && "${cmd[@]}")
+"${cmd[@]}"

@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Canonical reproducible conversion pipeline for Qwen3.5 -> Qwen3.5-RWKV7.
-#
-# Initialize the 4096-token frontend, align the RWKV-7 far field, and optionally
-# polish the frontend projections. Global KL uses a global batch of 16 and
-# leaves native GDN and Cmix frozen.
+# Initialize Qwen3.5 PISA-RWKV7, then calibrate Bank-1 and align the far field
+# at 8192 tokens. Frozen projections keep [0:1412] exact with 384 salience slots.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
@@ -17,17 +14,16 @@ Usage:
     --model {2b|35b-a3b|27b} \
     --source <hf_model_dir> \
     --output <output_root_dir> \
-    --train-tokens <true_long_4096.bin> \
-    --val-tokens <validation_4096.bin> \
+    --train-tokens <train.bin> \
+    --val-tokens <validation.bin> \
     [options]
 
 Options:
-  --stage <name>       all (default) | step1_3 | far | polish
-  --skip-polish        Finish after far-field alignment
-  --from <dir>         Override input checkpoint when running a single Global KL stage
+  --stage <name>       all (default) | step1_3 | far
+  --from <dir>         Input for --stage far (default: <output>/step1_3)
   --nproc <N>          GPUs for Global KL torchrun (default: 8)
   --init-device <dev>  CUDA device for single-GPU step1_3 init (default: cuda:0)
-  --agqa-rank <R>      Override far-field AGQA rank (default: 64)
+  --salience-slots <N> Salience slots for step1_3 (default: 384)
   --master-port <P>    torchrun rendezvous port (default: 29501)
   --dry-run            Print the exact commands without executing them
   -h, --help           Show this help message
@@ -40,11 +36,10 @@ OUTPUT=""
 TRAIN_TOKENS=""
 VAL_TOKENS=""
 STAGE="all"
-SKIP_POLISH=0
 FROM_DIR=""
 NPROC=8
 INIT_DEVICE="cuda:0"
-AGQA_RANK=64
+SALIENCE_SLOTS=384
 MASTER_PORT=29501
 DRY_RUN=0
 
@@ -56,11 +51,10 @@ while [[ $# -gt 0 ]]; do
     --train-tokens) TRAIN_TOKENS="$2"; shift 2 ;;
     --val-tokens) VAL_TOKENS="$2"; shift 2 ;;
     --stage) STAGE="$2"; shift 2 ;;
-    --skip-polish) SKIP_POLISH=1; shift ;;
     --from) FROM_DIR="$2"; shift 2 ;;
     --nproc) NPROC="$2"; shift 2 ;;
     --init-device) INIT_DEVICE="$2"; shift 2 ;;
-    --agqa-rank) AGQA_RANK="$2"; shift 2 ;;
+    --salience-slots) SALIENCE_SLOTS="$2"; shift 2 ;;
     --master-port) MASTER_PORT="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -75,48 +69,37 @@ if [[ -z "$MODEL" || -z "$SOURCE" || -z "$OUTPUT" || -z "$TRAIN_TOKENS" || -z "$
 fi
 
 case "$STAGE" in
-  all|step1_3|far|polish) ;;
+  all|step1_3|far) ;;
   *) echo "Error: invalid --stage '$STAGE'" >&2; exit 2 ;;
 esac
 
-if [[ -n "$FROM_DIR" && "$STAGE" != "far" && "$STAGE" != "polish" ]]; then
-  echo "Error: --from requires --stage far or --stage polish." >&2
-  exit 2
-fi
-if [[ "$STAGE" == "polish" && "$SKIP_POLISH" -eq 1 ]]; then
-  echo "Error: --skip-polish cannot be used with --stage polish." >&2
+if [[ -n "$FROM_DIR" && "$STAGE" != "far" ]]; then
+  echo "Error: --from requires --stage far." >&2
   exit 2
 fi
 
 # Defaults for 8 RTX PRO 6000 GPUs.
-GLOBAL_BATCH=16
 case "$MODEL" in
   2b)
+    GLOBAL_BATCH=16
     KL_BATCH_SIZE=2
     GRAD_CKPT=0
-    FAR_STEPS=200
-    POLISH_STEPS=200
-    FAR_VAL_INTERVAL=100
-    POLISH_VAL_INTERVAL=100
+    FAR_STEPS=300
+    FAR_VAL_INTERVAL=150
     ;;
   35b-a3b)
+    GLOBAL_BATCH=8
     KL_BATCH_SIZE=1
     GRAD_CKPT=1
-    FAR_STEPS=100
-    POLISH_STEPS=100
-    FAR_VAL_INTERVAL=50
-    POLISH_VAL_INTERVAL=50
+    FAR_STEPS=160
+    FAR_VAL_INTERVAL=80
     ;;
   27b)
+    GLOBAL_BATCH=8
     KL_BATCH_SIZE=1
     GRAD_CKPT=1
-    FAR_STEPS=60
-    if (( SKIP_POLISH )); then
-      FAR_STEPS=80
-    fi
-    POLISH_STEPS=40
-    FAR_VAL_INTERVAL=60
-    POLISH_VAL_INTERVAL=40
+    FAR_STEPS=50
+    FAR_VAL_INTERVAL=50
     ;;
   *)
     echo "Error: --model must be one of: 2b, 35b-a3b, 27b (got '$MODEL')" >&2
@@ -124,15 +107,26 @@ case "$MODEL" in
     ;;
 esac
 
-if (( NPROC <= 0 || GLOBAL_BATCH % (NPROC * KL_BATCH_SIZE) != 0 )); then
+if [[ ! "$NPROC" =~ ^[1-9][0-9]*$ ]] || (( GLOBAL_BATCH % (NPROC * KL_BATCH_SIZE) != 0 )); then
   echo "Error: GLOBAL_BATCH=${GLOBAL_BATCH} must be divisible by nproc (${NPROC}) * batch_size (${KL_BATCH_SIZE})." >&2
   exit 2
 fi
 KL_GRAD_ACCUM=$(( GLOBAL_BATCH / (NPROC * KL_BATCH_SIZE) ))
 
 STEP1_3_DIR="${OUTPUT}/step1_3"
-FAR_DIR="${OUTPUT}/aligned-4096-far"
-POLISH_DIR="${OUTPUT}/aligned-4096-polish"
+FAR_DIR="${OUTPUT}/aligned-8192-pisa"
+
+if (( ! DRY_RUN )); then
+  [[ -d "$SOURCE" ]] || { echo "Error: source directory not found: $SOURCE" >&2; exit 2; }
+  for tokens in "$TRAIN_TOKENS" "$VAL_TOKENS"; do
+    [[ -f "$tokens" ]] || { echo "Error: token file not found: $tokens" >&2; exit 2; }
+  done
+  if [[ "$STAGE" == "far" && ! -d "${FROM_DIR:-$STEP1_3_DIR}" ]]; then
+    echo "Error: checkpoint directory not found: ${FROM_DIR:-$STEP1_3_DIR}" >&2
+    exit 2
+  fi
+fi
+cd "$REPO_ROOT"
 
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
@@ -143,24 +137,33 @@ run_cmd() {
   if (( DRY_RUN )); then
     printf '%q ' "$@"
     printf '\n'
-    return 0
+  else
+    "$@"
   fi
-  (cd "$REPO_ROOT" && "$@")
 }
 
-run_step1_3() {
-  local -a cmd=(
+if [[ "$STAGE" == "all" || "$STAGE" == "step1_3" ]]; then
+  cmd=(
     uv run --no-sync python -m examples.qwen3_5.convert
     "$SOURCE"
     "$STEP1_3_DIR"
     --mode init_only
     --device "$INIT_DEVICE"
     --keep-gdn
-    --gqa-local-window 512
+    --gqa-local-window 1024
     --gqa-sink-tokens 4
     --gqa-qk-norm
     --gqa-rope
-    --gqa-far-agqa-rank "$AGQA_RANK"
+    --gqa-far-agqa-rank 128
+    --gqa-far-q-rank 128
+    --gqa-far-readout-rank 32
+    --gqa-far-write-gate
+    --gqa-far-eviction-only
+    --gqa-far-router-stats
+    --gqa-far-positive-bank
+    --gqa-far-salience-slots "$SALIENCE_SLOTS"
+    --no-gqa-far-rope
+    --no-gqa-far-shortcut
     --calibration-tokens "$TRAIN_TOKENS"
     --calibration-count 32
     --context-length 4096
@@ -168,51 +171,46 @@ run_step1_3() {
     --min-gqa-recall 0.9
   )
   run_cmd "${cmd[@]}"
-}
+fi
 
-run_global_kl() {
-  local in_dir="$1"
-  local out_dir="$2"
-  local steps="$3"
-  local lr="$4"
-  local proj_scale="$5"
-  local gqa_decay_scale="$6"
-  local val_interval="$7"
-
-  local -a cmd=()
+if [[ "$STAGE" == "all" || "$STAGE" == "far" ]]; then
   if (( NPROC > 1 )); then
-    cmd+=(
+    cmd=(
       uv run --no-sync torchrun
       --nproc_per_node="$NPROC"
       --master_port="$MASTER_PORT"
       -m examples.qwen3_5.convert
     )
   else
-    cmd+=(uv run --no-sync python -m examples.qwen3_5.convert)
+    cmd=(uv run --no-sync python -m examples.qwen3_5.convert)
   fi
 
   cmd+=(
     "$SOURCE"
-    "$out_dir"
-    --global-kl-from "$in_dir"
+    "$FAR_DIR"
+    --global-kl-from "${FROM_DIR:-$STEP1_3_DIR}"
+    --calibrate-positive-bank
+    --positive-bank-calibration-seqs 32
     --device cuda
     --keep-gdn
     --calibration-tokens "$TRAIN_TOKENS"
-    --context-length 4096
+    --context-length 8192
     --global-kl-validation-tokens "$VAL_TOKENS"
-    --global-kl-validation-context-length 4096
-    --global-kl-steps "$steps"
+    --global-kl-validation-context-length 8192
+    --global-kl-steps "$FAR_STEPS"
     --global-kl-batch-size "$KL_BATCH_SIZE"
     --global-kl-grad-accum-steps "$KL_GRAD_ACCUM"
-    --global-kl-lr "$lr"
-    --global-kl-projection-lr-scale "$proj_scale"
+    --global-kl-lr 1.5e-3
+    --global-kl-projection-lr-scale 0.0
     --global-kl-decay-lr-scale 0.075
-    --global-kl-gqa-decay-lr-scale "$gqa_decay_scale"
+    --global-kl-gqa-decay-lr-scale 0.3
     --global-kl-gdn-lr-scale 0.0
     --global-kl-hidden-weight 0.25
+    --global-kl-far-weight 0.25
+    --global-kl-pos-aux-weight 0.25
     --global-kl-logit-chunk-size 1024
-    --global-kl-validation-interval "$val_interval"
-    --global-kl-first-validation-step "$val_interval"
+    --global-kl-validation-interval "$FAR_VAL_INTERVAL"
+    --global-kl-first-validation-step "$FAR_VAL_INTERVAL"
     --min-gqa-recall 0.9
   )
 
@@ -221,20 +219,5 @@ run_global_kl() {
   fi
 
   run_cmd "${cmd[@]}"
-}
-
-if [[ "$STAGE" == "all" || "$STAGE" == "step1_3" ]]; then
-  run_step1_3
-fi
-
-if [[ "$STAGE" == "all" || "$STAGE" == "far" ]]; then
-  run_global_kl "${FROM_DIR:-$STEP1_3_DIR}" "$FAR_DIR" "$FAR_STEPS" "3e-4" "0.0" "0.3" "$FAR_VAL_INTERVAL"
-  if (( SKIP_POLISH )); then
-    run_cmd ln -sfnT "${FAR_DIR##*/}" "${OUTPUT}/final"
-  fi
-fi
-
-if [[ "$SKIP_POLISH" -eq 0 && ( "$STAGE" == "all" || "$STAGE" == "polish" ) ]]; then
-  run_global_kl "${FROM_DIR:-$FAR_DIR}" "$POLISH_DIR" "$POLISH_STEPS" "1e-4" "0.10" "0.2" "$POLISH_VAL_INTERVAL"
-  run_cmd ln -sfnT "${POLISH_DIR##*/}" "${OUTPUT}/final"
+  run_cmd ln -sfnT "${FAR_DIR##*/}" "${OUTPUT}/final"
 fi
