@@ -571,6 +571,21 @@ def test_rwkv_policy_train_scope(student, tmp_path):
             torch.testing.assert_close(param, before[name], rtol=0, atol=0)
 
 
+def test_positive_bank_opd_projection_freeze():
+    config = Qwen35RWKVConfig(
+        tiny_qwen("2b").config, keep_gdn=True, gqa_local_window=1024, gqa_sink_tokens=4,
+        gqa_far_positive_bank=True, gqa_far_eviction_only=True,
+    )
+    student = modeling.apply_mixed_precision(Qwen35RWKVForCausalLM(config))
+    opd._set_rwkv_trainable(student, freeze_norms=True, projection_lr_scale=0.0)
+    mixer = student.model.layers[1].tmix
+    positive = {n: p for n, p in mixer.named_parameters() if n.startswith("far_pos_")}
+    assert {"far_pos_mu_k", "far_pos_p", "far_pos_res_logit"} <= positive.keys()
+    assert positive.keys().isdisjoint(opd._HYBRID_NATIVE_PARAMS | opd._RWKV_DECAY_PARAMS)
+    assert all(p.requires_grad and p.dtype == torch.float32 for p in positive.values())
+    assert not mixer.k_proj.weight.requires_grad and not mixer.o_proj.weight.requires_grad
+
+
 def test_gkd_analytical_gradient_matches_autograd():
     rng = torch.Generator().manual_seed(42)
     t_hidden = torch.randn(7, 5, generator=rng)

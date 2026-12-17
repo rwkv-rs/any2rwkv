@@ -135,6 +135,33 @@ class HybridFrontendState(NamedTuple):
     win_w_lr: torch.Tensor
     win_a_lr: torch.Tensor
     win_k_raw: torch.Tensor
+    pos_z: torch.Tensor
+
+
+class _HeadMLP(nn.Module):
+    """Independent scalar corrections for each head."""
+
+    def __init__(self, heads, features):
+        super().__init__()
+        self.weight_in = nn.Parameter(torch.empty(heads, features, 24))
+        self.bias_in = nn.Parameter(torch.zeros(heads, 24))
+        self.weight_out = nn.Parameter(torch.zeros(heads, 24))
+
+    def forward(self, features):
+        hidden = torch.einsum("bthf,hfm->bthm", features, self.weight_in)
+        return (F.silu(hidden + self.bias_in) * self.weight_out).sum(-1)
+
+
+class _PositiveMass(_HeadMLP):
+    def __init__(self, heads, width):
+        super().__init__(heads, 13)
+        self.q_summary = nn.Parameter(torch.empty(heads, width, 8))
+        self.bias = nn.Parameter(torch.zeros(heads))
+
+    def forward(self, log_plus, log_z_l, q, log_n, log_rms):
+        summary = torch.einsum("bthd,hdm->bthm", q, self.q_summary)
+        stats = torch.stack((log_plus, log_z_l, log_plus - log_z_l, log_n, log_rms), -1)
+        return log_plus + super().forward(torch.cat((summary, stats), -1)) + self.bias
 
 
 class HybridFrontendRwkvAttention(GaugeRwkvAttention):
@@ -146,7 +173,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         norm_eps: float = 1e-6, num_kv_heads: int | None = None, far_agqa_rank: int = 0,
         far_eviction_only: bool = False, far_rope: bool = True, far_shortcut: bool = True,
         far_q_rank: int = 0, far_write_gate: bool = False, far_router_stats: bool = False,
-        far_readout_rank: int = 0,
+        far_readout_rank: int = 0, far_positive_bank: bool = False,
     ):
         if far_agqa_rank < 0:
             raise ValueError("far_agqa_rank must be nonnegative")
@@ -154,6 +181,8 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             raise ValueError("far_q_rank must be nonnegative")
         if far_readout_rank < 0:
             raise ValueError("far_readout_rank must be nonnegative")
+        if far_positive_bank and local_window <= 0:
+            raise ValueError("far_positive_bank requires a positive local_window")
         super().__init__(config, layer_idx)
         self.num_kv_heads = self.num_heads if num_kv_heads is None else num_kv_heads
         if self.num_kv_heads <= 0 or self.num_heads % self.num_kv_heads:
@@ -206,6 +235,103 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             self.far_write_gate = nn.Linear(self.w1.shape[1] + self.a1.shape[1], self.num_heads)
             nn.init.zeros_(self.far_write_gate.weight)
             nn.init.zeros_(self.far_write_gate.bias)
+        self.far_positive_bank = far_positive_bank
+        if far_positive_bank:
+            h, d = self.num_heads, self.head_size
+            self.far_pos_mu_k = nn.Parameter(torch.zeros(h, d))
+            self.far_pos_p = nn.Parameter(torch.empty(h, d, d))
+            self.far_pos_wq = nn.Parameter(torch.empty(h, d, d))
+            self.far_pos_bq = nn.Parameter(torch.zeros(h, d))
+            self.far_pos_c = nn.Parameter(torch.zeros(h, d))
+            self.far_pos_b = nn.Parameter(torch.zeros(h))
+            self.far_pos_mass = _PositiveMass(h, d)
+            self.far_pos_content = _HeadMLP(h, 9)
+            self.far_pos_content_logit = nn.Parameter(torch.zeros(h))
+            self.far_pos_res = _HeadMLP(h, 9)
+            self.far_pos_res_logit = nn.Parameter(torch.empty(h))
+            self._initialize_positive_bank()
+
+    @torch.no_grad()
+    def _initialize_positive_bank(self):
+        if self.far_pos_p.is_meta:
+            return
+        generator = torch.Generator(device="cpu").manual_seed(0)
+        for name, param in self.named_parameters():
+            if not name.startswith("far_pos_"):
+                continue
+            if param.ndim == 3:
+                scale = 0.01 if name in ("far_pos_p", "far_pos_wq") else param.size(1) ** -0.5
+                weight = torch.randn(
+                    param.shape, device="cpu", generator=generator, dtype=torch.float32,
+                )
+                param.copy_(weight * scale)
+            else:
+                param.fill_(-10.0 if param is self.far_pos_res_logit else 0.0)
+
+    def _positive_query(self, q):
+        q = q.float()
+        logits = torch.einsum("bthd,hdj->bthj", q, self.far_pos_wq)
+        pi = (logits + self.far_pos_bq).softmax(-1)
+        scale = self.far_pos_mu_k * self.head_size ** -0.5 + self.far_pos_c
+        log_scale = (q * scale).sum(-1) + self.far_pos_b
+        return pi, log_scale.clamp(-20, 20)
+
+    def _positive_key(self, k):
+        centered = k.float() - self.far_pos_mu_k
+        logits = torch.einsum("bthd,hjd->bthj", centered, self.far_pos_p)
+        return (logits * self.head_size ** -0.5).clamp(-20, 20).exp()
+
+    def _positive_writes(self, k, v, pos, mask, previous):
+        # Read the native rotated key and value before overwriting the old ring slot.
+        window = self.local_window
+        n = min(window, k.size(1))
+        valid = pos >= window + self.sink_tokens
+        if mask is not None:
+            valid = valid & mask
+        if previous is None:
+            k, v = (F.pad(t[:, :-window], (0, 0, 0, 0, n, 0)) for t in (k, v))
+        else:
+            rows = torch.arange(len(k), device=k.device)[:, None]
+            slots = pos[:, :n] % window
+            old = previous.win_k[rows, :, slots], previous.win_v[rows, :, slots]
+            k, v = old if n == k.size(1) else (
+                torch.cat((prefix, current[:, :-window]), 1)
+                for prefix, current in zip(old, (k, v), strict=True)
+            )
+        if self.kv_groups > 1:
+            k = k.repeat_interleave(self.kv_groups, dim=2)
+            v = v.repeat_interleave(self.kv_groups, dim=2)
+        inactive = ~valid[..., None, None]
+        return self._positive_key(k).masked_fill(inactive, 0), v.masked_fill(inactive, 0)
+
+    @staticmethod
+    def _positive_read(pi, log_scale, phi, raw, previous, step_fast):
+        # exp(log_scale) cancels in the conditional read. Keep it in log space for mass.
+        if step_fast:
+            next_z = previous.pos_z.add_(phi[:, 0])
+            z = next_z[:, None]
+        else:
+            z = phi.cumsum(dim=1)
+            if previous is not None:
+                z = z + previous.pos_z[:, None]
+            next_z = z[:, -1].clone()
+        denom = (pi * z).sum(-1)
+        positive = raw.float() / denom.clamp_min(1e-8).unsqueeze(-1)
+        return positive, log_scale + (denom + 1e-8).log(), next_z
+
+    def _positive_route(self, log_z_f, log_plus, log_z_l, router, local, far, positive):
+        mass = (log_z_f - log_z_l).sigmoid().unsqueeze(-1)
+        delta_r, delta_p = far - local, positive - local
+        geometry = torch.stack((
+            router, log_plus, log_z_l, log_plus - log_z_l,
+            delta_r.norm(dim=-1).log1p(), delta_p.norm(dim=-1).log1p(),
+            F.cosine_similarity(delta_r, delta_p, dim=-1),
+            far.norm(dim=-1).log1p(), positive.norm(dim=-1).log1p(),
+        ), dim=-1)
+        beta = (self.far_pos_content_logit + self.far_pos_content(geometry)).sigmoid()
+        residual = (self.far_pos_res_logit + self.far_pos_res(geometry)).sigmoid()
+        candidate = torch.lerp(local, torch.lerp(far, positive, beta.unsqueeze(-1)), mass)
+        return candidate, residual.unsqueeze(-1)
 
     @torch.no_grad()
     def _initialize_far_q(self):
@@ -391,9 +517,11 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         inputs = (q_far.flatten(-2).to(hidden.dtype), *writes)
         return inputs, gate, first, q, key, local_value.unflatten(-1, kv_shape), controls, shortcut
 
-    def _scan(self, inputs, hidden, state=None, cache=None, mask=None):
+    def _scan(self, inputs, hidden, state=None, cache=None, mask=None, *, positive=None):
         flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
         training = torch.is_grad_enabled()
+        heads = self.num_heads
+        bias = self.w0.flatten()
         if mask is not None:
             # Compacted inactive tokens are identity transitions with no write.
             active = mask.unsqueeze(-1)
@@ -401,25 +529,36 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 tensor.masked_fill(~active, -torch.inf if index == 1 else 0)
                 for index, tensor in enumerate(inputs)
             )
+        if positive is not None:
+            pi, phi, value = positive
+            zeros = torch.zeros_like(inputs[0])
+            additive = (pi.flatten(-2), zeros, phi.flatten(-2), value.flatten(-2), zeros, zeros)
+            inputs = tuple(
+                torch.cat((base, extra.to(base.dtype) if flash else extra), -1)
+                for base, extra in zip(inputs, additive, strict=True)
+            )
+            # A finite saturated bias gives unit retention and a finite backward pass.
+            bias = torch.cat((bias, torch.full_like(bias, -100.0)))
+            heads *= 2
         if flash:
             backend = load_flash_rwkv2()
             if cache is not None and not training:
-                shape = (-1, self.num_heads, self.head_size)
+                shape = (-1, heads, self.head_size)
                 raw = cache.recurrent_forward(
                     backend, *(t.reshape(shape).contiguous() for t in inputs), state,
-                    self.w0.flatten(),
+                    bias,
                     cache.recurrent_metadata(backend, *hidden.shape[:2], hidden.device),
                 )
                 return raw, None
             result = backend.pretrain_tmix_wkv7_recurrent_bf16(
                 *(t.contiguous() for t in inputs), head_size=self.head_size,
                 initial_state=state, return_final_state=state is not None,
-                decay_bias=self.w0.flatten(), decay_scale=self.config.decay_scale,
+                decay_bias=bias, decay_scale=self.config.decay_scale,
             )
             return result if state is not None else (result, None)
         r, decay, k, v, left, right = inputs
-        decay = -self.config.decay_scale * (decay.float() + self.w0.flatten().float()).sigmoid()
-        shape = (self.num_heads, self.head_size)
+        decay = -self.config.decay_scale * (decay.float() + bias.float()).sigmoid()
+        shape = (heads, self.head_size)
         raw, next_state = dplr_scan(
             *(t.unflatten(-1, shape) for t in (r, k, v, left, right, decay)),
             None if state is None else state.transpose(-1, -2),
@@ -466,7 +605,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 score = (score * self.attn_scaling).masked_fill(~valid[:, None, None], -torch.inf)
                 if mask is not None:
                     score = score.masked_fill(~mask[:, None, None, start:end, None], 0)
-                if self.far_router_stats is not None:
+                if self.far_router_stats is not None or self.far_positive_bank:
                     normalizers.append(score.logsumexp(dim=-1))
                 chunk = (
                     score.softmax(-1).flatten(2, 3) @ torch.cat(values, dim=2)
@@ -474,7 +613,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 chunks.append(chunk)
         local = torch.cat(chunks, dim=3).flatten(1, 2).transpose(1, 2)
         log_z_l = None
-        if self.far_router_stats is not None:
+        if normalizers:
             log_z_l = torch.cat(normalizers, dim=3).flatten(1, 2).transpose(1, 2)
             if mask is not None:
                 log_z_l = log_z_l.masked_fill(~mask.unsqueeze(-1), 0)
@@ -514,8 +653,9 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         """Attend to the updated ring and non-overlapping sinks in place."""
         row_pos = state.row_pos
         # Accumulate in FP32 without materializing FP32 copies of the window on CUDA.
-        precise = self.far_eviction_only and q.is_cuda and state.win_k.dtype == torch.bfloat16
-        dtype = torch.float32 if self.far_eviction_only else state.win_k.dtype
+        fp32 = self.far_eviction_only or self.far_positive_bank
+        precise = fp32 and q.is_cuda and state.win_k.dtype == torch.bfloat16
+        dtype = torch.float32 if fp32 else state.win_k.dtype
         q_step = q[:, 0].unflatten(1, (self.num_kv_heads, self.kv_groups))
         if precise:
             win_score = torch.bmm(
@@ -553,19 +693,22 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             sink_w = probs[..., : self.sink_tokens].to(dtype)
             local = sink_w @ state.sink_v.to(dtype) + local
         log_z_l = None
-        if self.far_router_stats is not None:
+        if self.far_router_stats is not None or self.far_positive_bank:
             log_z_l = score.logsumexp(dim=-1).flatten(1, 2).unsqueeze(1)
         return local.float().flatten(1, 2).unsqueeze(1), log_z_l
 
-    def _router_stat_logits(self, log_z_l, pos, raw):
+    def _router_stats(self, log_z_l, pos, raw):
         far_n = (pos - self.local_window - self.sink_tokens + 1).clamp_min(0)
         log_far_n = far_n.float().log1p().unsqueeze(-1).expand_as(log_z_l)
         read = raw.float().reshape(*log_z_l.shape, self.head_size)
         log_read_rms = read.square().mean(dim=-1).add(1e-6).sqrt().log1p()
-        stats = torch.stack((log_z_l, log_far_n, log_read_rms), dim=-1)
+        return log_far_n, log_read_rms
+
+    def _router_stat_logits(self, log_z_l, log_n, log_rms):
+        stats = torch.stack((log_z_l, log_n, log_rms), dim=-1)
         return (stats * self.far_router_stats).sum(dim=-1)
 
-    def _next_frontend_state(self, k, v, row_pos, count, previous, controls):
+    def _next_frontend_state(self, k, v, row_pos, count, previous, controls, pos_z):
         end = row_pos + count
 
         def update(slots, old_pos, tensors):
@@ -600,7 +743,9 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             ((k, "win_k"), (v, "win_v"), (w_lr, "win_w_lr"), (a_lr, "win_a_lr"),
              (raw_key, "win_k_raw")),
         )
-        return HybridFrontendState(end, *sinks, win_k, win_v, win_pos, win_w, win_a, win_raw)
+        if pos_z is None:
+            pos_z = k.new_empty(len(k), self.num_heads, 0, dtype=torch.float32)
+        return HybridFrontendState(end, *sinks, win_k, win_v, win_pos, win_w, win_a, win_raw, pos_z)
 
     def forward(self, hidden, v_first=None, *, cache=None, position_ids=None, attention_mask=None):
         batch, length = hidden.shape[:2]
@@ -644,7 +789,19 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         inputs, gate, first, q, k, v, controls, shortcut = self._frontend_inputs(
             hidden, pos, v_first, shift, previous,
         )
-        raw, next_state = self._scan(inputs, hidden, state, cache, mask)
+        positive = pos_z = None
+        if self.far_positive_bank:
+            with torch.autocast(device_type=hidden.device.type, enabled=False):
+                pi, log_scale = self._positive_query(q)
+                phi, native = self._positive_writes(k, v, pos, mask, previous)
+            positive = pi, phi, native
+        raw, next_state = self._scan(inputs, hidden, state, cache, mask, positive=positive)
+        if self.far_positive_bank:
+            packed = raw.reshape(batch, length, 2 * self.num_heads, self.head_size)
+            raw, raw_pos = packed.chunk(2, 2)
+            pos_read, log_plus, pos_z = self._positive_read(
+                pi, log_scale, phi, raw_pos, previous, step_fast,
+            )
         far = _readout_boundary(self, raw, inputs[0], *shortcut).unflatten(
             -1, (self.num_heads, self.head_size),
         )
@@ -659,12 +816,23 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 with torch.set_grad_enabled(torch.is_grad_enabled() and local_grad):
                     local, log_z_l = self._local_attention(q, k, v, pos, mask, previous)
             router_logits = self.far_router(hidden.to(self.far_router.weight)).float()
+            if log_z_l is not None:
+                log_n, log_rms = self._router_stats(log_z_l, pos, raw)
             if self.far_router_stats is not None:
-                router_logits = router_logits + self._router_stat_logits(log_z_l, pos, raw)
+                router_logits = router_logits + self._router_stat_logits(log_z_l, log_n, log_rms)
             alpha = router_logits.sigmoid()
             far_active = (pos >= self.local_window + self.sink_tokens).unsqueeze(-1)
             alpha = (alpha * far_active).unsqueeze(-1)
-            far = (1 - alpha) * local + alpha * far
+            baseline = (1 - alpha) * local + alpha * far
+            if self.far_positive_bank:
+                with torch.autocast(device_type=hidden.device.type, enabled=False):
+                    log_z_f = self.far_pos_mass(log_plus, log_z_l, q.float(), log_n, log_rms)
+                    candidate, residual = self._positive_route(
+                        log_z_f, log_plus, log_z_l, router_logits, local, far, pos_read,
+                    )
+                far = torch.lerp(baseline, candidate, residual * far_active.unsqueeze(-1))
+            else:
+                far = baseline
         out = self.o_proj((far.flatten(-2) * gate.float()).to(self.o_proj.weight))
         if cache is not None:
             if mask is None:
@@ -678,7 +846,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 row_pos.add_(1)
             else:
                 cache.frontend_states[self.layer_idx] = self._next_frontend_state(
-                    k, v, row_pos, length if mask is None else count, previous, controls,
+                    k, v, row_pos, length if mask is None else count, previous, controls, pos_z,
                 )
         if order is not None:
             out = out.masked_fill(~mask.unsqueeze(-1), 0)[rows, destination]
@@ -961,6 +1129,8 @@ def initialize_controls(target: RwkvAttention):
                 target._initialize_far_q()
             if target.far_readout_rank:
                 target._initialize_far_readout()
+            if target.far_positive_bank:
+                target._initialize_positive_bank()
         if not getattr(target.g2, "_is_hf_initialized", False):
             target.g2[0].fill_(2)
     return assigned

@@ -29,7 +29,14 @@ from transformers.utils import logging as transformers_logging
 from any2rwkv.cmix import IdentityCmixSurgeon
 from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, evaluate_gqa_recall
 from any2rwkv.tmix.base import GaugeRwkvAttention, HybridFrontendRwkvAttention, rebalance_rwkv_gauge
-from any2rwkv.tmix.gqa2rwkv import _parts, _project_output, require_gqa_acceptance
+from any2rwkv.tmix.gqa2rwkv import (
+    SampledFarTargets,
+    _parts,
+    _project_output,
+    calibrate_positive_bank,
+    positive_mass_loss,
+    require_gqa_acceptance,
+)
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.datasets import build_packed_sequences
 from any2rwkv.utils.metrics import ErrorReport
@@ -114,9 +121,13 @@ def _matches_checkpoint(weight, reference, dtype):
 @torch.no_grad()
 def _load_global_kl_target(
     checkpoint, source, device, dtype, *, restore_gdn=False, gqa_far_readout_rank=0,
+    gqa_far_positive_bank=False,
 ):
     """Load a student while reusing matching weights from its resident teacher."""
     config = Qwen35RWKVConfig.from_pretrained(checkpoint)
+    add_positive = gqa_far_positive_bank and not config.gqa_far_positive_bank
+    if add_positive:
+        config.gqa_far_positive_bank = True
     add_readout = gqa_far_readout_rank > 0 and not config.gqa_far_readout_rank
     if add_readout:
         if not config.gqa_frontend_kwargs():
@@ -194,6 +205,14 @@ def _load_global_kl_target(
                     setattr(mixer, key, nn.Parameter(weight))
                     missing_keys.remove(f"model.layers.{index}.tmix.{key}")
                 mixer._initialize_far_readout()
+            if add_positive and isinstance(mixer, HybridFrontendRwkvAttention):
+                for key, param in list(mixer.named_parameters()):
+                    if key.startswith("far_pos_"):
+                        parent, _, leaf = key.rpartition(".")
+                        weight = torch.empty_like(param, device=device, dtype=torch.float32)
+                        setattr(mixer.get_submodule(parent), leaf, nn.Parameter(weight))
+                        missing_keys.remove(f"model.layers.{index}.tmix.{key}")
+                mixer._initialize_positive_bank()
             if isinstance(mixer, HybridFrontendRwkvAttention) and mixer.rotary is not None:
                 # RoPE buffers are non-persistent and were constructed on meta.
                 with torch.device(device):
@@ -340,7 +359,7 @@ def _far_query_positions(ids, start, count, generator=None):
 
 
 @torch.no_grad()
-def _sampled_far_targets(attn, rotary, hidden, queries, window, sink):
+def _sampled_far_targets(attn, rotary, hidden, queries, window, sink, *, positive=False):
     """Project full and local teacher attention on the same normalized student inputs."""
     hidden = hidden.to(attn.q_proj.weight)
     query, key, value, gate = _parts(attn, hidden, rotary)[-4:]
@@ -353,11 +372,23 @@ def _sampled_far_targets(attn, rotary, hidden, queries, window, sink):
     causal = delta >= 0
     local = causal & ((delta < window) | (positions < sink))
 
-    def project(mask):
-        probability = scores.masked_fill(~mask[:, None], -torch.inf).softmax(-1)
-        return _project_output(attn, probability @ value, gate)
-
-    return project(causal), project(local)
+    local_scores = scores.masked_fill(~local[:, None], -torch.inf)
+    local_heads = local_scores.softmax(-1) @ value
+    local_out = _project_output(attn, local_heads, gate)
+    if not positive:
+        full = scores.masked_fill_(~causal[:, None], -torch.inf).softmax(-1) @ value
+        return _project_output(attn, full, gate), local_out
+    log_z_l = local_scores.logsumexp(-1)
+    del local_scores
+    far_scores = scores.masked_fill_(~(causal & ~local)[:, None], -torch.inf)
+    log_z_f = far_scores.logsumexp(-1)
+    mass = (log_z_f - log_z_l).sigmoid()
+    far_probs = far_scores.softmax(-1)
+    full = torch.lerp(local_heads, far_probs @ value, mass.unsqueeze(-1))
+    return SampledFarTargets(
+        _project_output(attn, full, gate), local_out, log_z_f.transpose(1, 2),
+        log_z_l.transpose(1, 2), mass.transpose(1, 2), far_probs,
+    )
 
 
 class _CmixLoRALinear(nn.Module):
@@ -460,6 +491,8 @@ def global_kl_polish(
     final_hidden_weight=0.0,
     far_weight: float = 0.0,
     far_queries: int = 256,
+    pos_aux_weight: float = 0.0,
+    freeze_bank0: bool = False,
     batch_size=2,
     grad_accum_steps: int = 1,
     gradient_checkpointing: bool = False,
@@ -477,7 +510,10 @@ def global_kl_polish(
     """Fit TimeMix and optional decoder norms and Cmix LoRA to the teacher."""
     if logit_chunk_size < 1 or grad_accum_steps < 1:
         raise ValueError("Global KL chunk size and gradient accumulation steps must be positive")
-    if far_weight > 0 and far_queries < 1:
+    positive = target.config.gqa_far_positive_bank
+    if (pos_aux_weight or freeze_bank0) and not positive:
+        raise ValueError("Positive mass supervision and freezing Bank 0 require a positive bank")
+    if (far_weight > 0 or positive) and far_queries < 1:
         raise ValueError("Global KL far supervision requires at least one query")
     if not math.isfinite(gdn_lr_scale) or gdn_lr_scale < 0:
         raise ValueError("Global KL GDN LR scale must be finite and nonnegative")
@@ -496,10 +532,10 @@ def global_kl_polish(
     training_count = sum(map(len, packs))
     if batch_size < 1 or not 0 <= warmup_ratio <= 1:
         raise ValueError("Global KL requires a positive batch size and warmup ratio in [0, 1]")
-    weights = (logit_weight, final_hidden_weight, hidden_weight, far_weight)
+    weights = (logit_weight, final_hidden_weight, hidden_weight, far_weight, pos_aux_weight)
     if any(not math.isfinite(weight) or weight < 0 for weight in weights) or not any(weights):
         raise ValueError("Global KL loss weights must be finite, nonnegative, and not all zero")
-    if init_gqa_decay and freeze_gqa_recall:
+    if init_gqa_decay and (freeze_gqa_recall or freeze_bank0):
         raise ValueError("Global KL GQA decay initialization requires unfrozen recall parameters")
     if cmix_lora_rank < 0 or cmix_lora_layers not in ("all", "rwkv"):
         raise ValueError("Cmix LoRA requires a nonnegative rank and an all or rwkv layer selection")
@@ -573,7 +609,7 @@ def global_kl_polish(
     far_starts = {
         i: mixer.local_window + mixer.sink_tokens
         for i, mixer in gqa.items()
-        if far_weight and i in frontend_gqa and mixer.local_window > 0
+        if i in frontend_gqa and mixer.local_window > 0 and (far_weight or mixer.far_positive_bank)
     }
     far_generator = torch.Generator(device=device).manual_seed(seed + rank) if far_starts else None
     far_only = not (logit_weight or hidden_weight or final_hidden_weight)
@@ -614,6 +650,12 @@ def global_kl_polish(
     recall_parameters = recall_inputs | recall_rows | recall_channels | {"r_k"}
     named, bank_0_masks = [], {}
     for index, mixer in mixers.items():
+        if freeze_bank0 and index in frontend_gqa:
+            named.extend(
+                (f"{index}.{name}", param)
+                for name, param in mixer.named_parameters() if name.startswith("far_pos_")
+            )
+            continue
         frozen = {"g2"} if index in frontend_gqa else set()
         if freeze_gqa_recall and index in gqa:
             bank_width = gqa_bank_widths[index]
@@ -731,11 +773,15 @@ def global_kl_polish(
                 teacher, teacher_layers = _decoder_states(source.model, ids, capture=capture)
                 teacher = teacher.detach().flatten(0, 1)
                 teacher_layers = tuple(h.detach() for h in teacher_layers)
-        captured = {}
+        captured, masses = {}, {}
         errors, energies = [], []
+        aux_losses, logz_errors = [], []
 
         def capture_far(mixer, args, output):
             captured[mixer.layer_idx] = args[0].detach(), output[0]
+
+        def capture_mass(module, args, output):
+            masses[module] = output, args[1]
 
         def supervise_far(layer, *_):
             # The decoder hook runs outside the checkpoint. Keep the sampled graph and
@@ -748,33 +794,56 @@ def global_kl_polish(
             )
             rows = torch.arange(len(ids), device=device)[:, None]
             sampled = prediction[rows, queries]
-            full, local = _sampled_far_targets(
+            targets = _sampled_far_targets(
                 source.model.layers[index].self_attn, source.model.rotary_emb, hidden,
-                queries, mixer.local_window, mixer.sink_tokens,
+                queries, mixer.local_window, mixer.sink_tokens, positive=mixer.far_positive_bank,
             )
+            full, local = targets[:2]
             errors.append((sampled.float() - full.float()).square().sum())
             energies.append((full.float() - local.float()).square().sum())
+            if mixer.far_positive_bank:
+                log_z_f, log_z_l = masses.pop(mixer.far_pos_mass)
+                log_z_f = log_z_f[rows, queries]
+                if training:
+                    if pos_aux_weight:
+                        aux_losses.append(positive_mass_loss(
+                            log_z_f, log_z_l[rows, queries], targets,
+                        ))
+                else:
+                    logz_errors.append((log_z_f - targets.log_z_f).abs().mean() * len(ids))
 
         # Remove hooks before autograd triggers non-reentrant checkpoint recomputation.
         with ExitStack() as hooks:
             for index, start in far_starts.items():
-                if start < ids.size(1):
+                if start < ids.size(1) and (not training or far_weight or pos_aux_weight):
                     layer = target.model.layers[index]
+                    if layer.tmix.far_positive_bank:
+                        hooks.enter_context(layer.tmix.far_pos_mass.register_forward_hook(
+                            capture_mass,
+                        ))
                     hooks.enter_context(layer.tmix.register_forward_hook(capture_far))
                     hooks.enter_context(layer.register_forward_hook(supervise_far))
             student, student_layers = _decoder_states(target.model, ids, capture=capture)
         student = student.flatten(0, 1)
-        far_totals = far_nmse = None
+        far_totals = far_nmse = aux = None
         if errors:
             far_errors = torch.stack(errors)
             far_totals = torch.stack((far_errors.detach(), torch.stack(energies)), dim=1)
-            if training:
+            if logz_errors:
+                far_totals = torch.cat((far_totals, torch.stack(logz_errors)[:, None]), dim=1)
+            if training and far_weight:
                 if world_size > 1:
                     dist.all_reduce(far_totals)
                 energy = far_totals[:, 1].clamp_min(1e-8)
                 far_nmse = (far_totals[:, 0] / energy).mean()
                 # Gradients are averaged over ranks after the global energy reduction.
                 far_loss = far_weight * world_size * (far_errors / energy).mean()
+            if aux_losses:
+                aux_loss = torch.stack(aux_losses).mean()
+                aux = aux_loss.detach().clone()
+                if world_size > 1:
+                    dist.all_reduce(aux)
+                    aux.div_(world_size)
         hidden_totals = None
         hidden_gradients = ()
         if capture:
@@ -847,6 +916,9 @@ def global_kl_polish(
         if far_nmse is not None:
             outputs = (*outputs, far_loss)
             output_gradients = (*output_gradients, None)
+        if aux is not None:
+            outputs = (*outputs, pos_aux_weight * aux_loss)
+            output_gradients = (*output_gradients, None)
         # The frozen native GDN prefix can produce states before any trainable module runs.
         outputs, output_gradients = zip(*(
             (output, grad) for output, grad in zip(outputs, output_gradients, strict=True)
@@ -856,7 +928,7 @@ def global_kl_polish(
             outputs, params, output_gradients, allow_unused=True
         )
         sum_kl = token_kl.sum(dtype=torch.float64) if token_kl is not None else None
-        return (sum_kl, final_nmse, hidden_totals, far_nmse), gradients
+        return (sum_kl, final_nmse, hidden_totals, far_nmse, aux), gradients
 
     def reduce_gradients(losses, step_grads):
         flags = torch.tensor(
@@ -912,7 +984,7 @@ def global_kl_polish(
         total = torch.zeros(len(band_slices) + 1, device=device, dtype=torch.float64)
         hidden = torch.zeros((len(target.model.layers), 2), device=device, dtype=torch.float64)
         far_layers = [i for i, start in far_starts.items() if start < validation_length]
-        far = torch.zeros((len(far_layers), 2), device=device, dtype=torch.float64)
+        far = total.new_zeros(len(far_layers), 3 if positive else 2)
         for ids in validation_ids[rank::world_size].split(batch_size):
             if ids.numel():
                 values, hidden_totals, far_totals = batch_losses(ids, training=False)
@@ -943,6 +1015,16 @@ def global_kl_polish(
                 "validation_far_nmse": nmse.mean().item(),
                 "validation_far_nmse_by_layer": dict(zip(far_layers, nmse.tolist(), strict=True)),
             }
+            if positive:
+                mae = far[:, 2] / len(validation_ids)
+                if not mae.isfinite().all():
+                    raise FloatingPointError("non-finite Global KL validation positive log Z MAE")
+                far_metrics.update(
+                    validation_pos_logz_mae=mae.mean().item(),
+                    validation_pos_logz_mae_by_layer=dict(
+                        zip(far_layers, mae.tolist(), strict=True),
+                    ),
+                )
         means = (total[:-1] / (len(validation_ids) * band_lengths)).tolist()
         bands = [
             {"start": band.start + 1, "end": band.stop, "kl": mean}
@@ -981,11 +1063,13 @@ def global_kl_polish(
     training_final_hidden_nmse = []
     training_hidden_nmse = []
     training_far_nmse = []
+    training_pos_aux = []
     training_metrics = (
         ("training_kl", training_kl),
         ("training_final_hidden_nmse", training_final_hidden_nmse),
         ("training_hidden_nmse", training_hidden_nmse),
         ("training_far_nmse", training_far_nmse),
+        ("training_pos_aux", training_pos_aux),
     )
     history = []
     original_requires_grad = [(param, param.requires_grad) for param in target.parameters()]
@@ -1056,9 +1140,7 @@ def global_kl_polish(
                 for idx, grad in enumerate(gradients):
                     if grad is not None:
                         if step_grads[idx] is None:
-                            step_grads[idx] = grad.detach().to(
-                                dtype=torch.float32, memory_format=torch.contiguous_format,
-                            )
+                            step_grads[idx] = grad.detach().float().contiguous()
                         else:
                             step_grads[idx].add_(grad)
                 for index, loss in enumerate(micro_losses):
@@ -1247,6 +1329,8 @@ def global_kl_polish(
         "hidden_weight": hidden_weight,
         "far_weight": far_weight,
         "far_queries": far_queries,
+        "pos_aux_weight": pos_aux_weight,
+        "freeze_bank0": freeze_bank0,
         "warmup_ratio": warmup_ratio,
         "seed": seed,
         "freeze_gqa_recall": freeze_gqa_recall,
@@ -1254,6 +1338,7 @@ def global_kl_polish(
         "training_final_hidden_nmse": training_final_hidden_nmse,
         "training_hidden_nmse": training_hidden_nmse,
         "training_far_nmse": training_far_nmse,
+        "training_pos_aux": training_pos_aux,
         "accepted": best_step > 0,
         "recall_before": recall_before,
         "recall_after": best_recall,
@@ -1343,6 +1428,64 @@ def _on_primary(run, *, rank, distributed, device):
 
 
 @torch.no_grad()
+def _calibrate_positive_banks(source, target, ids, *, sequences=32, steps=192):
+    """Propagate detached student inputs one layer at a time on rank zero."""
+    config = target.config
+    if not config.gqa_far_positive_bank:
+        raise ValueError("Positive calibration requires a positive bank")
+    start = config.gqa_local_window + config.gqa_sink_tokens
+    if ids.size(1) <= start or not len(ids) or sequences < 1:
+        raise ValueError("Positive calibration requires long sequences with far-active queries")
+    device = target.device
+    distributed = dist.is_initialized() and dist.get_world_size() > 1
+    rank = dist.get_rank() if distributed else 0
+    banks = {
+        i: layer.tmix for i, layer in enumerate(target.model.layers)
+        if isinstance(layer.tmix, HybridFrontendRwkvAttention) and layer.tmix.far_positive_bank
+    }
+
+    def fit():
+        generator = torch.Generator(device=device).manual_seed(0)
+        docs = ids[:sequences].to(device=device, dtype=torch.long).split(1)
+        states = [(target.model.embed_tokens(doc).cpu(), None) for doc in docs]
+        metrics = {}
+        for i, layer in enumerate(target.model.layers):
+            if i in banks:
+                mixer = banks[i]
+
+                def samples():
+                    for hidden, first in states:
+                        hidden = hidden.to(device)
+                        first = None if first is None else first.to(device)
+                        inputs = layer.input_layernorm(hidden)
+                        queries = _far_query_positions(inputs, start, 64, generator)
+                        teacher = _sampled_far_targets(
+                            source.model.layers[i].self_attn, source.model.rotary_emb, inputs,
+                            queries, mixer.local_window, mixer.sink_tokens, positive=True,
+                        )
+                        yield inputs, first, queries, teacher
+
+                metrics[i] = calibrate_positive_bank(mixer, samples(), steps=steps)
+                print(f"Positive bank layer {i} {json.dumps(metrics[i])}", flush=True)
+                if i == max(banks):
+                    break
+            for j, (hidden, first) in enumerate(states):
+                out, next_first = layer(
+                    hidden.to(device), None if first is None else first.to(device),
+                )
+                states[j] = (out.cpu(), None if next_first is None else next_first.cpu())
+        return metrics
+
+    metrics = _on_primary(fit, rank=rank, distributed=distributed, device=device)
+    if distributed:
+        for mixer in banks.values():
+            for name, parameter in mixer.named_parameters():
+                if name.startswith("far_pos_"):
+                    dist.broadcast(parameter, src=0)
+    return metrics
+
+
+@torch.no_grad()
 def convert_qwen35(
     source,
     *,
@@ -1383,6 +1526,9 @@ def convert_qwen35(
     gqa_far_write_gate: bool = False,
     gqa_far_router_stats: bool = False,
     gqa_far_readout_rank: int = 0,
+    gqa_far_positive_bank: bool = False,
+    calibrate_positive_bank: bool = False,
+    positive_bank_calibration_seqs: int = 32,
     gqa_static_init=False,
     global_kl_steps=0,
     global_kl_lr=DEFAULT_GLOBAL_KL_LR,
@@ -1428,6 +1574,7 @@ def convert_qwen35(
         gqa_far_write_gate=gqa_far_write_gate,
         gqa_far_router_stats=gqa_far_router_stats,
         gqa_far_readout_rank=gqa_far_readout_rank,
+        gqa_far_positive_bank=gqa_far_positive_bank,
     )
     frontend = config.gqa_frontend_kwargs()
     config.rwkv_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
@@ -1823,6 +1970,11 @@ def convert_qwen35(
         if mode == "full" and polish is not None:
             with torch.enable_grad():
                 polish(source, target)
+        if calibrate_positive_bank:
+            report["positive_bank_calibration"] = _calibrate_positive_banks(
+                source.to(device), target.to(device), calibration_ids[:train_count],
+                sequences=positive_bank_calibration_seqs,
+            )
         if global_kl_steps:
             if not count:
                 raise ValueError("Global KL requires a held-out calibration split")
@@ -1904,6 +2056,9 @@ def main():
     parser.add_argument("--gqa-far-write-gate", action="store_true")
     parser.add_argument("--gqa-far-router-stats", action="store_true")
     parser.add_argument("--gqa-far-readout-rank", type=int, default=0)
+    parser.add_argument("--gqa-far-positive-bank", action="store_true")
+    parser.add_argument("--calibrate-positive-bank", action="store_true")
+    parser.add_argument("--positive-bank-calibration-seqs", type=int, default=32)
     parser.add_argument("--gqa-static-init", action="store_true",
                         help="Use static GQA decay and erase for the Stage 1 baseline")
     parser.add_argument("--decay-scale", type=float, default=8.0)
@@ -1933,6 +2088,8 @@ def main():
     parser.add_argument("--global-kl-lr", type=float, default=DEFAULT_GLOBAL_KL_LR)
     parser.add_argument("--global-kl-decay-lr-scale", type=float, default=0.075)
     parser.add_argument("--global-kl-projection-lr-scale", type=float, default=1.0)
+    parser.add_argument("--global-kl-pos-aux-weight", type=float, default=0.0)
+    parser.add_argument("--global-kl-freeze-bank0", action="store_true")
     parser.add_argument("--global-kl-far-weight", type=float, default=0.0,
                         help="Weight on projected far-attention correction NMSE")
     parser.add_argument("--global-kl-far-queries", type=int, default=256,
@@ -2013,7 +2170,13 @@ def main():
         parser.error("--gqa-far-readout-rank must be nonnegative")
     if not 0 <= args.global_kl_far_weight < math.inf:
         parser.error("--global-kl-far-weight must be finite and nonnegative")
-    if args.global_kl_far_weight and args.global_kl_far_queries < 1:
+    if not 0 <= args.global_kl_pos_aux_weight < math.inf:
+        parser.error("--global-kl-pos-aux-weight must be finite and nonnegative")
+    if args.positive_bank_calibration_seqs < 1:
+        parser.error("--positive-bank-calibration-seqs must be positive")
+    if args.global_kl_far_queries < 1 and (
+        args.global_kl_far_weight or args.global_kl_pos_aux_weight
+    ):
         parser.error("--global-kl-far-queries must be positive with far supervision")
     if args.global_kl_grad_accum_steps < 1:
         parser.error("--global-kl-grad-accum-steps must be positive")
@@ -2024,8 +2187,11 @@ def main():
     launch_distributed = world_size > 1 and not initialized
     if launch_distributed and (args.mode == "audit" or not args.device.startswith("cuda")):
         parser.error("torchrun requires CUDA and a conversion or Global KL run")
-    if args.global_kl_from and (not args.global_kl_steps or not args.calibration_tokens):
-        parser.error("--global-kl-from requires --global-kl-steps and --calibration-tokens")
+    if args.global_kl_from and (
+        not args.calibration_tokens
+        or not (args.global_kl_steps or args.calibrate_positive_bank or args.gqa_far_positive_bank)
+    ):
+        parser.error("--global-kl-from requires tokens and KL steps or bank calibration")
     separate_packs = (
         args.global_kl_training_tokens or args.global_kl_validation_tokens
         or args.global_kl_validation_context_length is not None
@@ -2071,6 +2237,8 @@ def _run_conversion(args, parser, rank):
         final_hidden_weight=args.global_kl_final_hidden_weight,
         hidden_weight=args.global_kl_hidden_weight,
         far_weight=args.global_kl_far_weight,
+        pos_aux_weight=args.global_kl_pos_aux_weight,
+        freeze_bank0=args.global_kl_freeze_bank0,
         far_queries=args.global_kl_far_queries,
         warmup_ratio=args.global_kl_warmup_ratio,
         validation_interval=args.global_kl_validation_interval,
@@ -2101,7 +2269,9 @@ def _run_conversion(args, parser, rank):
             tokenizer, count=args.calibration_count or 8, context_length=args.context_length or 64
         ).input_ids
     if args.global_kl_from:
-        if args.global_kl_validation_tokens:
+        if not args.global_kl_steps:
+            validation_ids = None
+        elif args.global_kl_validation_tokens:
             validation_ids = _load_calibration_tokens(
                 args.global_kl_validation_tokens, length=args.global_kl_validation_context_length,
             )
@@ -2118,7 +2288,16 @@ def _run_conversion(args, parser, rank):
             args.global_kl_from, source.to(args.device), args.device, dtype,
             restore_gdn=restore_gdn,
             gqa_far_readout_rank=args.gqa_far_readout_rank,
+            gqa_far_positive_bank=args.gqa_far_positive_bank,
         )
+        calibration = None
+        if args.calibrate_positive_bank or (
+            args.gqa_far_positive_bank
+            and not Qwen35RWKVConfig.from_pretrained(args.global_kl_from).gqa_far_positive_bank
+        ):
+            calibration = _calibrate_positive_banks(
+                source, target, ids, sequences=args.positive_bank_calibration_seqs,
+            )
         result = global_kl_polish(
             source,
             target,
@@ -2131,8 +2310,12 @@ def _run_conversion(args, parser, rank):
             **global_options,
         )
         if rank == 0:
-            report = json.loads((args.global_kl_from / "surgery_report.json").read_text())
-            report["global_kl"] = result
+            report_path = args.global_kl_from / "surgery_report.json"
+            report = json.loads(report_path.read_text()) if report_path.is_file() else {}
+            if calibration is not None:
+                report["positive_bank_calibration"] = calibration
+            if result:
+                report["global_kl"] = result
             _save_conversion(target, report, args.output)
             tokenizer.save_pretrained(args.output)
         return
@@ -2187,6 +2370,9 @@ def _run_conversion(args, parser, rank):
         gqa_far_write_gate=args.gqa_far_write_gate,
         gqa_far_router_stats=args.gqa_far_router_stats,
         gqa_far_readout_rank=args.gqa_far_readout_rank,
+        gqa_far_positive_bank=args.gqa_far_positive_bank,
+        calibrate_positive_bank=args.calibrate_positive_bank,
+        positive_bank_calibration_seqs=args.positive_bank_calibration_seqs,
         gqa_static_init=args.gqa_static_init,
         global_kl_steps=args.global_kl_steps,
         global_kl_lr=args.global_kl_lr,
