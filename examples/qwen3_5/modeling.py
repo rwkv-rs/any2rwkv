@@ -116,6 +116,9 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         gqa_sink_tokens: int = 0,
         gqa_num_kv_heads: int | None = None,
         gqa_far_agqa_rank: int = 0,
+        gqa_far_eviction_only: bool = False,
+        gqa_far_rope: bool = True,
+        gqa_far_shortcut: bool = True,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -131,6 +134,9 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.gqa_sink_tokens = gqa_sink_tokens
         self.gqa_num_kv_heads = gqa_num_kv_heads
         self.gqa_far_agqa_rank = gqa_far_agqa_rank
+        self.gqa_far_eviction_only = gqa_far_eviction_only
+        self.gqa_far_rope = gqa_far_rope
+        self.gqa_far_shortcut = gqa_far_shortcut
         if min(gqa_local_window, gqa_sink_tokens) < 0:
             raise ValueError("GQA window and sink sizes must be nonnegative")
         if gqa_far_agqa_rank < 0:
@@ -248,10 +254,12 @@ class Qwen35RWKVConfig(PreTrainedConfig):
     def gqa_frontend_kwargs(self):
         if not (
             self.gqa_qk_norm or self.gqa_rope or self.gqa_local_window or self.gqa_sink_tokens
-            or self.gqa_far_agqa_rank
+            or self.gqa_far_agqa_rank or self.gqa_far_eviction_only
+            or not self.gqa_far_rope or not self.gqa_far_shortcut
         ):
             return {}
-        return {
+        # Default conversions retain the frontend fingerprint used by resumable checkpoints.
+        frontend = {
             "qk_norm": self.gqa_qk_norm,
             "rope_config": self.source_config if self.gqa_rope else None,
             "local_window": self.gqa_local_window,
@@ -265,6 +273,13 @@ class Qwen35RWKVConfig(PreTrainedConfig):
                 )
             ),
         }
+        if self.gqa_far_eviction_only or not self.gqa_far_rope or not self.gqa_far_shortcut:
+            frontend.update(
+                far_eviction_only=self.gqa_far_eviction_only,
+                far_rope=self.gqa_far_rope,
+                far_shortcut=self.gqa_far_shortcut,
+            )
+        return frontend
 
     @classmethod
     def get_config_dict(cls, pretrained_model_name_or_path, **kwargs):
@@ -351,6 +366,24 @@ class Qwen35RWKVCache(RwkvCache):
 
     def layer_states(self, layer_idx, hidden_states, **kwargs):
         return RwkvCache.layer_states(self.for_layer(layer_idx), layer_idx, hidden_states, **kwargs)
+
+    def recurrent_metadata(self, flash_rwkv2, batch_size, sequence_length, device):
+        if sequence_length != 1:
+            return super().recurrent_metadata(flash_rwkv2, batch_size, sequence_length, device)
+        # Static ticket validation synchronizes even on the first decode step.
+        # One token per row makes both active counts equal to the batch size.
+        key = (device, batch_size, 1, torch.cuda.current_stream(device).cuda_stream)
+        if key not in self._inference_metadata:
+            offsets = torch.arange(batch_size + 1, dtype=torch.int32, device=device)
+            rows = offsets[:-1]
+            active = offsets[-1:]
+            ticket = flash_rwkv2.prepare_tmix_wkv7_recurrent_metadata(
+                offsets, rows, state_pool_size=batch_size, token_capacity=batch_size,
+                sequence_capacity=batch_size, max_seqlen_capacity=1,
+                num_active_tokens=active, num_active_sequences=active,
+            )
+            self._inference_metadata[key] = (offsets, rows, 1, ticket)
+        return self._inference_metadata[key]
 
     def advance(self, num_tokens, batch_size, device):
         self._state_version += 1
@@ -675,7 +708,7 @@ class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
         mask = None
         if attention_mask is not None:
             mask = attention_mask[:, -hidden.shape[1] :].bool()
-            if mask.all():
+            if hidden.shape[1] != 1 and mask.all():
                 mask = None
         if use_cache is None:
             use_cache = cache is not None or (self.config.use_cache and not self.training)

@@ -67,11 +67,12 @@ def student():
     return model
 
 
-def _hybrid_student(source):
+def _hybrid_student(source, *, eviction=False):
     config = Qwen35RWKVConfig(
         source.config, keep_gdn=True, preserve_native_gdn_precision=True,
         gqa_qk_norm=True, gqa_rope=True, gqa_local_window=8, gqa_sink_tokens=4,
-        gqa_far_agqa_rank=8,
+        gqa_far_agqa_rank=8, gqa_far_eviction_only=eviction,
+        gqa_far_rope=not eviction, gqa_far_shortcut=not eviction,
     )
     model = Qwen35RWKVForCausalLM(config)
     model.model.embed_tokens = source.model.embed_tokens
@@ -205,13 +206,13 @@ def test_recurrent_generation_and_weight_sync(student, tokenizer, tmp_path):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(("device", "eviction"), [("cpu", False), ("cuda", False), ("cuda", True)])
 @torch.no_grad()
-def test_hybrid_generation_matches_uncached_forward(tokenizer, device):
+def test_hybrid_generation_matches_uncached_forward(tokenizer, device, eviction):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     torch.manual_seed(63)
-    model = _hybrid_student(tiny_qwen("27b"))
+    model = _hybrid_student(tiny_qwen("27b"), eviction=eviction)
     mixer = model.model.layers[1].tmix
     assert isinstance(mixer, HybridFrontendRwkvAttention) and mixer.far_agqa_rank == 8
     mixer.far_k_up.weight.normal_(std=0.1)
@@ -750,7 +751,9 @@ def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_pa
     tokenizer.save_pretrained(student_path)
     source.save_pretrained(teacher_path)
     train_data = tmp_path / "train.parquet"
-    prompt = [{"role": "user", "content": "question " * 8}]
+    # Supervise the router from the first response token, past W + sink.
+    length = initial.config.gqa_local_window + initial.config.gqa_sink_tokens
+    prompt = [{"role": "user", "content": "question " * length}]
     pq.write_table(pa.table({"prompt": [prompt]}), train_data)
     load = Mock(wraps=opd.load_source)
     save = Mock(wraps=opd._gkd_save)
@@ -1017,7 +1020,8 @@ def test_generate_tokens_stops_repetition_loops_early(tokenizer):
     assert trainer.all_metrics["opd/length_hit_rate"] == pytest.approx(1 / 3)
 
 
-def test_gkd_hidden_weight_matches_autograd():
+@pytest.mark.parametrize("layer_weight", [0.0, 0.75])
+def test_gkd_hidden_weight_matches_autograd(layer_weight):
     torch.manual_seed(7)
     source = tiny_qwen("2b").float().eval().requires_grad_(False)
     student = _hybrid_student(source).float().train()
@@ -1026,6 +1030,9 @@ def test_gkd_hidden_weight_matches_autograd():
         param.requires_grad_(False)
     for param in student.model.layers[1].tmix.parameters():
         param.requires_grad_(True)
+    # Exercise supervision on both an intermediate and the final pre-norm layer.
+    if layer_weight:
+        student.model.layers[0].input_layernorm.requires_grad_(True)
     params = [p for p in student.parameters() if p.requires_grad]
     masters = [p.detach().clone() for p in params]
     prompt = [1, 2, 3, 4]
@@ -1035,20 +1042,32 @@ def test_gkd_hidden_weight_matches_autograd():
     metrics, grad_norm = opd._gkd_train_batch(
         source, student, [prompt], [response], params, masters,
         chunk_size=2, world_size=1, device=torch.device("cpu"), hidden_weight=hidden_weight,
+        layer_hidden_weight=layer_weight,
     )
     assert grad_norm is not None and metrics["gkd/on_policy_hidden_nmse"] > 0
 
     ids = torch.tensor([prompt + response[:-1]], dtype=torch.long)
     start = len(prompt) - 1
     with torch.no_grad():
-        t_hidden = source.model(input_ids=ids, use_cache=False).last_hidden_state[0, start:]
+        t_hidden, t_layers = opd._decoder_states(source.model, ids, capture=True)
+        t_hidden = t_hidden[0, start:]
         t_logp = F.linear(t_hidden, source.lm_head.weight).log_softmax(-1)
-    s_hidden = student.model(input_ids=ids, use_cache=False).last_hidden_state[0, start:]
+    s_hidden, s_layers = opd._decoder_states(student.model, ids, capture=True)
+    s_hidden = s_hidden[0, start:]
     s_logp = F.linear(s_hidden, student.lm_head.weight).log_softmax(-1)
     kl = (t_logp.exp() * (t_logp - s_logp)).sum(dim=-1)
     denom = t_hidden.pow(2).sum(dim=-1).clamp_min(1e-6)
     nmse = (s_hidden - t_hidden).pow(2).sum(dim=-1) / denom
     loss = (kl + hidden_weight * nmse).mean()
+    if layer_weight:
+        layer_loss = torch.stack([
+            (s[:, start:] - t[:, start:]).square().sum() / t[:, start:].square().sum()
+            for s, t in zip(s_layers, t_layers, strict=True)
+        ]).mean()
+        assert metrics["gkd/on_policy_layer_hidden_nmse"] == pytest.approx(layer_loss.item())
+        loss = loss + layer_weight * layer_loss
+    else:
+        assert "gkd/on_policy_layer_hidden_nmse" not in metrics
     ref_grads = torch.autograd.grad(loss, params, allow_unused=True)
     # Match clip_grad_norm_(..., 1.0) applied inside _gkd_train_batch.
     ref_total = torch.linalg.vector_norm(
@@ -1100,12 +1119,16 @@ def test_gkd_mini_batch_and_gdn_lr_scale(tokenizer, tmp_path, monkeypatch):
         student_path, teacher_path, train_data, tmp_path / "out",
         steps=1, batch_per_gpu=4, mini_batch_per_gpu=2, max_generate_length=3,
         temperature=0, lr=1e-3, projection_lr_scale=0.0, decay_lr_scale=0.1, gdn_lr_scale=0.05,
-        hidden_weight=0.25, reverse_kl_weight=0.5, trim_loops=True,
+        hidden_weight=0.25, layer_hidden_weight=0.125, reverse_kl_weight=0.5, trim_loops=True,
         train_scope="tmix", freeze_norms=True, device="cpu",
     )
     assert len(step_calls) == 2
+    assert opd._RWKV_DECAY_PARAMS == {"w0", "w1", "w2", "a0", "a1", "a2", "k_k", "k_a"}
+    decay = next(g for g in captured_groups if g["initial_lr"] == 1e-4)
+    assert len(decay["params"]) == len(opd._RWKV_DECAY_PARAMS)
     assert sorted(g["initial_lr"] for g in captured_groups) == pytest.approx([5e-5, 1e-4, 1e-3])
     assert history[0]["gkd/on_policy_hidden_nmse"] > 0
+    assert history[0]["gkd/on_policy_layer_hidden_nmse"] > 0
     assert history[0]["gkd/trimmed_rollout_rate"] == 0.0
 
 
