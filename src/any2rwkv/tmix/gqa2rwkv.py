@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -30,6 +31,7 @@ from .base import (
     GaugeRwkvAttention,
     HybridFrontendRwkvAttention,
     TmixSurgeon,
+    _readout_boundary,
     _shift_inputs,
     absorb_output_residual,
     dplr_forward,
@@ -442,6 +444,175 @@ def _frontend_targets(source, hidden, rotary, window, sink, *, eviction_only=Fal
         )
 
 
+class SampledFarTargets(NamedTuple):
+    full: torch.Tensor
+    local: torch.Tensor
+    log_z_f: torch.Tensor
+    log_z_l: torch.Tensor
+    far_mass: torch.Tensor
+    far_probs: torch.Tensor
+
+
+def positive_mass_loss(log_z_f, log_z_l, teacher):
+    return F.huber_loss(log_z_f, teacher.log_z_f) + F.binary_cross_entropy_with_logits(
+        log_z_f - log_z_l, teacher.far_mass,
+    )
+
+
+class _PositiveBatch(NamedTuple):
+    query: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    valid: torch.Tensor
+    log_z_l: torch.Tensor
+    log_n: torch.Tensor
+    log_rms: torch.Tensor
+    local: torch.Tensor
+    far: torch.Tensor
+    router: torch.Tensor
+    gate: torch.Tensor
+    teacher: SampledFarTargets
+
+
+def _positive_batch(target, hidden, first, queries, teacher):
+    """Cache the fixed Bank 0 read and sampled exact local attention once per document."""
+    pos = torch.arange(hidden.size(1), device=hidden.device)[None]
+    inputs, gate, _, q, k, v, _, shortcut = target._frontend_inputs(hidden, pos, first)
+    raw, _ = target._scan(inputs, hidden)
+    rows = torch.arange(len(hidden), device=hidden.device)[:, None]
+    far = _readout_boundary(target, raw, inputs[0], *shortcut).unflatten(
+        -1, (target.num_heads, target.head_size),
+    )[rows, queries]
+    q = q[rows, queries].float()
+    window, sink = target.local_window, target.sink_tokens
+    delta = queries[:, :, None] - pos
+    local_mask = (delta >= 0) & ((delta < window) | (pos < sink))
+    keys, values = (
+        t.transpose(1, 2).float().repeat_interleave(target.kv_groups, 1) for t in (k, v)
+    )
+    scores = (q.transpose(1, 2) @ keys.mT) * target.attn_scaling
+    scores.masked_fill_(~local_mask[:, None], -torch.inf)
+    local = (scores.softmax(-1) @ values).transpose(1, 2)
+    log_z_l = scores.logsumexp(-1).transpose(1, 2)
+    read = raw.reshape_as(inputs[0])[rows, queries]
+    log_n, log_rms = target._router_stats(log_z_l, queries, read)
+    router = target.far_router(hidden[rows, queries].to(target.far_router.weight)).float()
+    if target.far_router_stats is not None:
+        router += target._router_stat_logits(log_z_l, log_n, log_rms)
+    return _PositiveBatch(
+        q, k[:, sink:-window].clone(), v[:, sink:-window].clone(),
+        delta[:, None, :, sink:-window] >= window, log_z_l, log_n, log_rms, local, far,
+        router, gate[rows, queries].float(), teacher,
+    )
+
+
+def _positive_prototypes(target, batches):
+    """Lloyd updates in the metric E[((q-p) · (k-mu))²] for each query head."""
+    width = target.head_size
+    count = sum(batch.key.size(0) * batch.key.size(1) for batch in batches)
+    mean = sum(batch.key.float().sum((0, 1)) for batch in batches) / count
+    covariance = mean.new_zeros(target.num_kv_heads, width, width)
+    for batch in batches:
+        centered = (batch.key.float() - mean).flatten(0, 1).transpose(0, 1)
+        covariance.baddbmm_(centered.mT, centered, alpha=1 / count)
+    target.far_pos_mu_k.copy_(mean.repeat_interleave(target.kv_groups, 0))
+    covariance = covariance.repeat_interleave(target.kv_groups, 0)
+    q = torch.cat([batch.query.flatten(0, 1) for batch in batches]).transpose(0, 1)
+    indices = torch.arange(width, device=q.device) * q.size(1) // width
+    prototypes = q.index_select(1, indices)
+    weighted = q @ covariance
+    for _ in range(8):
+        norm = (prototypes @ covariance * prototypes).sum(-1)
+        assignments = (norm[:, None] - 2 * (weighted @ prototypes.mT)).argmin(-1)
+        membership = q.new_zeros(*q.shape[:2], width).scatter_(2, assignments[..., None], 1)
+        counts = membership.sum(1).unsqueeze(-1)
+        centers = membership.mT @ q / counts.clamp_min(1)
+        prototypes = torch.where(counts > 0, centers, prototypes)
+    target.far_pos_p.copy_(prototypes)
+    target.far_pos_wq.copy_(prototypes.mT * width ** -0.5)
+
+
+def _positive_prediction(target, batch):
+    # Only M sampled rows are needed. This is the same normalized kernel as the scan.
+    pi, scale = target._positive_query(batch.query)
+    phi = target._positive_key(batch.key.repeat_interleave(target.kv_groups, 2))
+    weights = (pi.transpose(1, 2) @ phi.transpose(1, 2).mT).masked_fill(~batch.valid, 0)
+    denom = weights.sum(-1)
+    probs = weights / denom.clamp_min(1e-8).unsqueeze(-1)
+    log_plus = scale + (denom + 1e-8).log().transpose(1, 2)
+    values = batch.value.transpose(1, 2).float().repeat_interleave(target.kv_groups, 1)
+    positive = (probs @ values).transpose(1, 2)
+    log_z_f = target.far_pos_mass(
+        log_plus, batch.log_z_l, batch.query, batch.log_n, batch.log_rms,
+    )
+    # Fit the content gate without letting it suppress mass to compensate for Bank 0.
+    candidate, _ = target._positive_route(
+        log_z_f.detach(), log_plus.detach(), batch.log_z_l, batch.router,
+        batch.local, batch.far, positive.detach(),
+    )
+    return probs, log_plus, log_z_f, candidate
+
+
+@torch.no_grad()
+def calibrate_positive_bank(target, samples, *, steps=192, lr=0.003):
+    """Fit the conditional kernel and mass, then solve the projected residual mixture."""
+    batches = [_positive_batch(target, *sample) for sample in samples]
+    target._initialize_positive_bank()
+    _positive_prototypes(target, batches)
+    projection = target.o_proj.weight.detach().float()
+    params = [
+        p for name, p in target.named_parameters()
+        if name.startswith("far_pos_") and not name.startswith(("far_pos_res", "far_pos_mu_k"))
+    ]
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0, fused=projection.is_cuda)
+
+    before = torch.stack([
+        (_positive_prediction(target, batch)[2] - batch.teacher.log_z_f).abs().mean()
+        for batch in batches
+    ]).mean()
+    with torch.enable_grad():
+        for step in range(steps):
+            batch = batches[step % len(batches)]
+            teacher = batch.teacher
+            probs, log_plus, log_z_f, candidate = _positive_prediction(target, batch)
+            exact = teacher.far_probs[..., target.sink_tokens:-target.local_window]
+            kl = F.kl_div(probs.clamp_min(1e-30).log(), exact, reduction="sum") / log_plus.numel()
+            loss = kl + 0.5 * F.huber_loss(log_plus, teacher.log_z_f)
+            loss = loss + positive_mass_loss(log_z_f, batch.log_z_l, teacher)
+            predicted = F.linear(candidate.flatten(-2) * batch.gate, projection)
+            energy = (teacher.full.float() - teacher.local.float()).square().sum()
+            loss = loss + (predicted - teacher.full.float()).square().sum() / energy.clamp_min(1e-8)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward(inputs=params)
+            optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+    # The dynamic residual starts at zero. Solve for all head biases jointly since
+    # o_proj mixes the heads, using only H x H normal equations across documents.
+    heads = target.num_heads
+    gram = projection.new_zeros(heads, heads)
+    rhs = projection.new_zeros(heads)
+    errors = []
+    for batch in batches:
+        _, _, log_z_f, candidate = _positive_prediction(target, batch)
+        errors.append((log_z_f - batch.teacher.log_z_f).abs().mean())
+        alpha = batch.router.sigmoid().unsqueeze(-1)
+        baseline = (1 - alpha) * batch.local + alpha * batch.far
+        error = batch.teacher.full.float() - F.linear(baseline.flatten(-2) * batch.gate, projection)
+        delta = (candidate - baseline) * batch.gate.view_as(candidate)
+        design = torch.einsum("bthd,ohd->btoh", delta, projection.unflatten(1, (heads, -1)))
+        design = design.reshape(-1, heads)
+        gram.addmm_(design.T, design)
+        rhs.addmv_(design.T, error.flatten())
+    strength = torch.zeros_like(rhs)
+    rate = gram.abs().sum(1).amax().clamp_min(1e-12).reciprocal()
+    for _ in range(100):
+        strength = (strength + rate * (rhs - gram @ strength)).clamp(0, 1)
+    target.far_pos_res_logit.copy_(strength.logit(eps=1e-4))
+    after = torch.stack(errors).mean()
+    return {"logz_mae_before": before.item(), "logz_mae_after": after.item(), "steps": steps}
+
+
 def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
     """Alternate the far readout and router, selecting by projected correction NMSE."""
     router = target.far_router
@@ -465,7 +636,8 @@ def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
                 local, log_z_l = target._local_attention(q, k, v, positions, None, None)
                 local = local.flatten(-2)
                 if target.far_router_stats is not None:
-                    offset = target._router_stat_logits(log_z_l, positions, raw)[:, use]
+                    stats = target._router_stats(log_z_l, positions, raw)
+                    offset = target._router_stat_logits(log_z_l, *stats)[:, use]
             yield (batch[:, use], offset, group[:, use], None if rk is None else rk[:, use],
                    None if value is None else value[:, use], gate[:, use], local[:, use],
                    (expected[:, use] - local[:, use]) * gate[:, use])

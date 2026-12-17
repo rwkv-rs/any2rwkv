@@ -29,7 +29,7 @@ from transformers.models.rwkv.modeling_rwkv import RwkvAttention, RwkvCache
 
 from any2rwkv.tmix import GQA2RWKVSurgeon
 from any2rwkv.tmix.base import rwkv_reference
-from any2rwkv.tmix.gqa2rwkv import exact_gqa_attention
+from any2rwkv.tmix.gqa2rwkv import _parts, exact_gqa_attention
 from any2rwkv.utils import DistillConfig
 from any2rwkv.utils.cache import LastLayerCache
 from any2rwkv.utils.eval import (
@@ -42,6 +42,7 @@ from any2rwkv.utils.eval import (
     run_uncheatable_eval,
 )
 from any2rwkv.utils.protocols import distill_parameter_groups, fit_outputs
+from examples.qwen3_5 import convert
 from examples.qwen3_5.convert import (
     _CmixLoRALinear,
     _downstream_norm_block_loss,
@@ -350,6 +351,7 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device, far_agqa_rank):
     assert model.model.layers[1].tmix.v_proj.weight.shape == kv_shape
     assert state.sink_k.shape == state.sink_v.shape == (3, kv_heads, 4, 256)
     assert state.win_k.shape == state.win_v.shape == (3, kv_heads, 16, 256)
+    assert state.pos_z.shape == (3, 2, 0)
     assert state.row_pos.tolist() == [35, 35, 35]
     assert state.sink_pos[0].tolist() == list(range(4))
     assert sorted(state.win_pos[0].tolist()) == list(range(19, 35))
@@ -489,6 +491,126 @@ def test_far_retrieval_bitwise_decode_across_eviction(device):
             for i, chunk in enumerate(hidden.split(parts, dim=1))
         ], dim=1)
         assert torch.equal(result, full)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@torch.no_grad()
+def test_positive_bank_eviction_prefill_chunks_and_decode(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(49)
+    source = tiny_qwen("2b").config
+    source.max_position_embeddings = 2048
+    source.num_attention_heads = 2
+    config = Qwen35RWKVConfig(
+        source, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
+        gqa_local_window=1024, gqa_sink_tokens=4, gqa_far_positive_bank=True,
+        gqa_far_eviction_only=True, gqa_far_rope=False, gqa_far_shortcut=False,
+        gqa_far_agqa_rank=8, gqa_far_q_rank=8, gqa_far_write_gate=True,
+    )
+    mixer = Qwen35RWKVForCausalLM(config).model.layers[1].tmix.to(device)
+    if device == "cuda":
+        apply_mixed_precision(mixer)
+    mixer.far_q_up.normal_()
+    mixer.far_k_up.weight.normal_()
+    mixer.far_v_up.weight.normal_()
+    mixer.far_pos_p.normal_(std=0.45)
+    mixer.far_pos_wq.normal_(std=0.03)
+    mixer.far_pos_mu_k.normal_(std=0.1)
+    # Expose the first head's conditional read directly after the local-only prefix.
+    mixer.far_pos_mass.bias.fill_(100)
+    mixer.far_pos_content_logit.fill_(100)
+    mixer.far_pos_res_logit.fill_(100)
+    mixer.g1.zero_()
+    mixer.g2.fill_(0)
+    mixer.g2[0].fill_(2)
+    mixer.o_proj.weight.zero_()
+    mixer.o_proj.weight[:, :256].copy_(torch.eye(256))
+    hidden = torch.randn(2, 1051, 256, device=device, dtype=mixer.r_proj.weight.dtype)
+    mask = torch.arange(1051, device=device)[None] >= torch.tensor([[0], [6]], device=device)
+    full_cache = Qwen35RWKVCache(config)
+    full = mixer(hidden, attention_mask=mask, cache=full_cache)[0]
+    assert not full[~mask].count_nonzero()
+    assert full_cache.layers[1]._recurrent_states[0].shape == (2, 4, 256, 256)
+    z = full_cache.frontend_states[1].pos_z
+    assert z.dtype == torch.float32 and z.shape == (2, 2, 256)
+    for row, pad in enumerate((0, 6)):
+        x = hidden[row:row + 1, pad:]
+        pos = torch.arange(x.size(1), device=device)[None]
+        _, _, _, q, k, v, *_ = mixer._frontend_inputs(x, pos, None)
+        key = k[0, 4:-1024].float() - mixer.far_pos_mu_k
+        phi = (torch.einsum("thd,hjd->thj", key, mixer.far_pos_p) / 16).clamp(-20, 20).exp()
+        torch.testing.assert_close(z[row], phi.sum(0), atol=1e-5, rtol=2e-5)
+        pi = (q[0, 1028:, 0].float() @ mixer.far_pos_wq[0] + mixer.far_pos_bq[0]).softmax(-1)
+        weights = (pi @ phi[:, 0].T).tril()
+        expected = (weights / weights.sum(-1, keepdim=True)) @ v[0, 4:-1024, 0].float()
+        actual = full[row, pad + 1028:].float()
+        assert (expected - actual).norm() < (0.005 if device == "cuda" else 1e-5) * expected.norm()
+
+    cache = Qwen35RWKVCache(config)
+    parts = [mixer(hidden[:, :11], attention_mask=mask[:, :11], cache=cache)[0]]
+    parts.append(mixer(hidden[:, 11:1040], cache=cache)[0])
+    parts.append(mixer(hidden[:, 1040:1045], cache=cache)[0])
+    state = cache.frontend_states[1]
+    with _forbid_cuda_sync(device):
+        for i in range(1045, hidden.size(1)):
+            parts.append(mixer(hidden[:, i:i + 1], cache=cache)[0])
+    assert state is cache.frontend_states[1]
+    torch.testing.assert_close(state.pos_z, z, atol=1e-5, rtol=2e-5)
+    expected = full[:, 1028:].float()
+    error = (torch.cat(parts, 1)[:, 1028:].float() - expected).norm()
+    assert error < (0.005 if device == "cuda" else 1e-5) * expected.norm()
+    indices = torch.tensor([1, 0], device=device)
+    copied = Qwen35RWKVCache(config)
+    copied.copy_frontend_rows(cache, indices, 2)
+    torch.testing.assert_close(copied.frontend_states[1].pos_z, z.flip(0))
+    cache.batch_select_indices(indices)
+    cache.reset(indices[:1])
+    torch.testing.assert_close(cache.frontend_states[1].pos_z[0], z[1])
+    assert not cache.frontend_states[1].pos_z[1].count_nonzero()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.no_grad()
+def test_positive_bank_decode_graph_replays_evictions():
+    torch.manual_seed(91)
+    source = tiny_qwen("2b")
+    config = Qwen35RWKVConfig(
+        source.config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
+        gqa_local_window=1024, gqa_sink_tokens=4, gqa_far_positive_bank=True,
+        gqa_far_eviction_only=True, gqa_far_shortcut=False, gqa_far_router_stats=True,
+    )
+    model = apply_mixed_precision(Qwen35RWKVForCausalLM(config).eval().cuda())
+    mixer = model.model.layers[1].tmix
+    mixer.far_pos_res_logit.fill_(2)
+    mixer.far_pos_mass.bias.fill_(6)
+    mixer.far_pos_content_logit.fill_(3)
+    mixer.far_pos_p.normal_(std=0.5)
+    ids = torch.randint(3, 31, (2, 1036), device="cuda")
+    ids[0, :3] = 0
+    mask = ids[:, :1028].ne(0)
+
+    def run(graph):
+        model.enable_decode_cuda_graph(graph)
+        cache = model(ids[:, :1028], attention_mask=mask, use_cache=True).cache
+        state = cache.frontend_states[1]
+        assert not state.pos_z.count_nonzero()
+        outputs = [model(ids[:, 1028:1029], cache=cache).logits.clone()]
+        captured = model._decode_graph
+        assert (captured is not None) == graph
+        with _forbid_cuda_sync("cuda"):
+            for i in range(1029, ids.size(1)):
+                outputs.append(model(ids[:, i:i + 1], cache=cache).logits.clone())
+                assert model._decode_graph is captured
+                assert cache.frontend_states[1] is state
+        assert state.row_pos.tolist() == [1033, 1036]
+        assert (state.pos_z > 0).all()
+        return torch.cat(outputs, 1), state.pos_z, cache.layers[1]._recurrent_states[0]
+
+    eager = run(False)
+    captured = run(True)
+    for reference, replayed in zip(eager, captured, strict=True):
+        torch.testing.assert_close(reference, replayed, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(("variant", "device", "far_rope"), [
@@ -699,6 +821,8 @@ def test_global_kl_adds_far_readout_without_changing_cache(tmp_path):
     assert "far_readout_rank" not in config.gqa_frontend_kwargs()
     original = Qwen35RWKVForCausalLM(config).eval()
     original.save_pretrained(tmp_path)
+    with pytest.raises(ValueError, match="positive gqa_local_window"):
+        Qwen35RWKVConfig(source.config, keep_gdn=True, gqa_far_positive_bank=True)
     upgraded = _load_global_kl_target(
         tmp_path, source, "cpu", torch.float32, gqa_far_readout_rank=8,
     )
@@ -1371,13 +1495,121 @@ def test_sampled_far_targets_match_full_sequence_attention(sink):
     assert torch.equal(_far_query_positions(hidden, start, 256)[0], positions[start:])
     full, local = _sampled_far_targets(attn, rotary, hidden, queries, window, sink)
     assert not full.requires_grad and not local.requires_grad
+    targets = _sampled_far_targets(attn, rotary, hidden, queries, window, sink, positive=True)
+    torch.testing.assert_close(targets.full, full)
+    torch.testing.assert_close(targets.local, local)
     causal = torch.ones(length, length, dtype=torch.bool).tril()
     recent = causal.triu(1 - window)
     recent[:, :sink] = causal[:, :sink]
+    q, k, _, _ = _parts(attn, hidden, rotary)[-4:]
+    scores = (q @ k.mT) * attn.scaling
+    rows = torch.arange(2)[:, None]
+    far_scores = scores.masked_fill(~(causal & ~recent), -torch.inf)
+    log_l = scores.masked_fill(~recent, -torch.inf).logsumexp(-1)
+    torch.testing.assert_close(targets.log_z_l, log_l.transpose(1, 2)[rows, queries])
+    log_f = far_scores.logsumexp(-1).transpose(1, 2)[rows, queries]
+    torch.testing.assert_close(targets.log_z_f, log_f)
+    probs = far_scores.transpose(1, 2)[rows, queries].transpose(1, 2).softmax(-1)
+    torch.testing.assert_close(targets.far_probs, probs)
+    mass = scores.masked_fill(~causal, -torch.inf).softmax(-1).masked_fill(recent, 0).sum(-1)
+    torch.testing.assert_close(targets.far_mass, mass.transpose(1, 2)[rows, queries])
     for actual, valid in ((full, causal), (local, recent)):
         mask = torch.zeros(length, length).masked_fill(~valid, -torch.inf)
         expected = attn(hidden, rotary(hidden, positions[None]), mask[None, None])[0]
         torch.testing.assert_close(actual, expected[torch.arange(2)[:, None], queries])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_positive_bank_cli_attach_calibrate_and_checkpointed_global_kl(tmp_path, monkeypatch):
+    torch.manual_seed(42)
+    source = tiny_qwen("2b").to("cuda", torch.bfloat16)
+    source.config.max_position_embeddings = 2048
+    ids = torch.randint(3, 31, (3, 1104), device="cuda")
+    previous, output = tmp_path / "previous", tmp_path / "upgraded"
+    original, _ = convert_qwen35(
+        source, calibration_ids=ids[:, :8], output_dir=previous, keep_gdn=True,
+        gqa_qk_norm=True, gqa_rope=True, gqa_local_window=1024, gqa_sink_tokens=4,
+        gqa_far_eviction_only=True, gqa_far_shortcut=False, gqa_far_router_stats=True,
+        gqa_far_readout_rank=8, gqa_far_write_gate=True,
+    )
+    assert "far_positive_bank" not in original.config.gqa_frontend_kwargs()
+    # Rebuild non-persistent RoPE frequencies on the same device for both loads.
+    single = _load_global_kl_target(previous, source, "cuda", torch.bfloat16)
+    upgraded = _load_global_kl_target(
+        previous, source, "cuda", torch.bfloat16, gqa_far_positive_bank=True,
+    )
+    with torch.no_grad():
+        x = torch.randn(1, 1104, 256, device="cuda", dtype=torch.bfloat16)
+        baseline = single.model.layers[1].tmix(x)[0]
+        uncalibrated = upgraded.model.layers[1].tmix(x)[0]
+        assert torch.equal(uncalibrated[:, :1028], baseline[:, :1028])
+        assert (uncalibrated.float() - baseline.float()).norm() < 0.001 * baseline.float().norm()
+    tokens = tmp_path / "tokens.pt"
+    torch.save(ids.cpu(), tokens)
+    monkeypatch.setattr(convert, "load_source", lambda *args, **kwargs: source)
+    tokenizer = SimpleNamespace(save_pretrained=lambda path: None)
+    monkeypatch.setattr(convert.AutoTokenizer, "from_pretrained", lambda _: tokenizer)
+    monkeypatch.setattr(sys, "argv", [
+        "convert", "tiny", str(output), "--global-kl-from", str(previous),
+        "--gqa-far-positive-bank", "--positive-bank-calibration-seqs", "2",
+        "--calibration-tokens", str(tokens), "--global-kl-steps", "1",
+        "--global-kl-gradient-checkpointing", "--global-kl-freeze-bank0",
+        "--global-kl-projection-lr-scale", "0", "--global-kl-pos-aux-weight", "0.2",
+        "--global-kl-far-weight", "0.1", "--global-kl-far-queries", "24",
+    ])
+    gradients = {}
+    calibrated = {}
+
+    def train(teacher, student, *args, **kwargs):
+        mixer = student.model.layers[1].tmix
+        with torch.no_grad():
+            means = []
+            for doc in ids[:2].split(1):
+                hidden, _ = student.model.layers[0](student.model.embed_tokens(doc))
+                x = student.model.layers[1].input_layernorm(hidden)
+                positions = torch.arange(doc.size(1), device=doc.device)[None]
+                k = mixer._frontend_inputs(x, positions, None)[4]
+                means.append(k[:, 4:-1024].float().mean((0, 1)))
+            torch.testing.assert_close(mixer.far_pos_mu_k, torch.stack(means).mean(0))
+            assert mixer.far_pos_p.std() > 0.1
+            assert (mixer.far_pos_res_logit > -10).all()
+        with ExitStack() as stack:
+            for name, p in mixer.named_parameters():
+                stack.enter_context(p.register_hook(
+                    lambda grad, key=name: gradients.update({key: grad.detach().clone()})
+                ))
+            result = global_kl_polish(teacher, student, *args, **kwargs)
+        calibrated.update(mixer.state_dict())
+        return result
+
+    monkeypatch.setattr(convert, "global_kl_polish", train)
+    convert.main()
+    assert all(key.startswith("far_pos_") for key in gradients)
+    for name in (
+        "far_pos_mu_k", "far_pos_p", "far_pos_wq", "far_pos_mass.weight_out",
+        "far_pos_content.weight_out", "far_pos_res.weight_out", "far_pos_res_logit",
+    ):
+        assert gradients[name].isfinite().all() and gradients[name].norm() > 0
+    report = json.loads((output / "surgery_report.json").read_text())
+    calibration = report["positive_bank_calibration"]["1"]
+    assert calibration["logz_mae_after"] < calibration["logz_mae_before"]
+    result = report["global_kl"]
+    assert result["training_pos_aux"][0] > 0
+    [step] = result["validation_history"]
+    assert step["validation_pos_logz_mae_by_layer"] == {"1": step["validation_pos_logz_mae"]}
+    assert math.isfinite(step["validation_far_nmse"])
+    restored = Qwen35RWKVForCausalLM.from_pretrained(output).cuda()
+    assert restored.config.gqa_frontend_kwargs()["far_positive_bank"]
+    mixer = restored.model.layers[1].tmix
+    torch.testing.assert_close(mixer.state_dict(), calibrated, atol=0, rtol=0)
+    for name, param in mixer.named_parameters():
+        if name.startswith("far_pos_"):
+            assert param.dtype == torch.float32
+        else:
+            assert torch.equal(param, original.model.layers[1].tmix.get_parameter(name))
+    resumed = _load_global_kl_target(output, source, "cuda", torch.bfloat16)
+    resumed_state = resumed.model.layers[1].tmix.state_dict()
+    torch.testing.assert_close(resumed_state, calibrated, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])

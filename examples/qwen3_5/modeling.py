@@ -68,7 +68,7 @@ def _mixed_precision_dtype(name, compute_dtype, *, preserve_native_gdn_precision
         "far_k_down", "far_k_up", "far_v_down", "far_v_up", "far_write_gate",
     ) or name in ("model.norm.weight", "norm.weight"):
         return torch.float32
-    if leaf.startswith("x_") or leaf in {
+    if ".far_pos_" in f".{name}" or leaf.startswith("x_") or leaf in {
         "w0", "w1", "w2", "a0", "a1", "a2", "v0", "v1", "v2", "k_k", "k_a", "r_k", "r_scale",
         "far_q_down", "far_q_up", "far_router_stats", "far_readout_a", "far_readout_c",
         "far_readout_b",
@@ -125,6 +125,7 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         gqa_far_write_gate: bool = False,
         gqa_far_router_stats: bool = False,
         gqa_far_readout_rank: int = 0,
+        gqa_far_positive_bank: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -147,6 +148,7 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.gqa_far_write_gate = gqa_far_write_gate
         self.gqa_far_router_stats = gqa_far_router_stats
         self.gqa_far_readout_rank = gqa_far_readout_rank
+        self.gqa_far_positive_bank = gqa_far_positive_bank
         if min(gqa_local_window, gqa_sink_tokens) < 0:
             raise ValueError("GQA window and sink sizes must be nonnegative")
         if gqa_far_agqa_rank < 0:
@@ -266,6 +268,8 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             raise ValueError("The GQA frontend requires one bank with the source head geometry")
 
     def gqa_frontend_kwargs(self):
+        if self.gqa_far_positive_bank and self.gqa_local_window <= 0:
+            raise ValueError("gqa_far_positive_bank requires a positive gqa_local_window")
         if not (
             self.gqa_qk_norm or self.gqa_rope or self.gqa_local_window or self.gqa_sink_tokens
             or self.gqa_far_agqa_rank or self.gqa_far_eviction_only
@@ -303,6 +307,8 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             frontend["far_router_stats"] = True
         if self.gqa_far_readout_rank:
             frontend["far_readout_rank"] = self.gqa_far_readout_rank
+        if self.gqa_far_positive_bank:
+            frontend["far_positive_bank"] = True
         return frontend
 
     @classmethod
@@ -378,6 +384,12 @@ class Qwen35RWKVCache(RwkvCache):
             # All views share the layer tensors, recurrent handles and kernel metadata.
             view = copy(self)
             view.config = config.get_rwkv_config(index)
+            if config.gqa_far_positive_bank and (
+                config.source_config["layer_types"][index] == "full_attention"
+            ):
+                # Only the recurrent pool doubles. Projections and v_first retain H heads.
+                view.config.num_attention_heads *= 2
+                view.config.wkv_mode = "fp32io16"
             view._layer_views = None
             views.append(view)
         self._layer_views = views

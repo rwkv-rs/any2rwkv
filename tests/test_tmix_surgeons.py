@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,7 +12,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     apply_rotary_pos_emb,
 )
 from transformers.models.rwkv.configuration_rwkv import RwkvConfig
-from transformers.models.rwkv.modeling_rwkv import RwkvAttention
+from transformers.models.rwkv.modeling_rwkv import RwkvAttention, load_flash_rwkv2
 
 from any2rwkv.tmix import (
     GDN2RWKVSurgeon,
@@ -34,6 +35,7 @@ from any2rwkv.tmix.base import (
 )
 from any2rwkv.tmix.gqa2rwkv import (
     _fit_frontend_controls,
+    _positive_prototypes,
     _prefix_write_probability,
     evaluate_gqa_recall,
     exact_gqa_attention,
@@ -370,6 +372,79 @@ def _gqa():
         ),
         0,
     ).eval()
+
+
+@torch.no_grad()
+def test_positive_prototypes_cluster_in_key_covariance_metric():
+    mixer = HybridFrontendRwkvAttention(
+        RwkvConfig(hidden_size=256, head_size=256), 0,
+        local_window=1024, sink_tokens=4, far_positive_bank=True,
+    )
+    initial = mixer.far_pos_p.clone()
+    initialize_controls(mixer)
+    assert torch.equal(initial, mixer.far_pos_p)
+    assert mixer.far_pos_res_logit.item() == -10
+    # Only channel zero varies in the keys. In Euclidean distance the large
+    # second channel would split each pair across different clusters.
+    query = torch.zeros(1, 512, 1, 256)
+    query[0, :, 0, 0] = torch.arange(256).repeat_interleave(2)
+    query[0, :, 0, 1] = torch.tensor([1000, -1000, -1000, 1000]).repeat(128)
+    key = torch.ones(1, 2, 1, 256)
+    key[:, 0, :, 0] = -1
+    _positive_prototypes(mixer, [SimpleNamespace(query=query, key=key)])
+    torch.testing.assert_close(mixer.far_pos_mu_k, key.mean((0, 1)))
+    centers = query.reshape(256, 2, 256).mean(1)
+    torch.testing.assert_close(mixer.far_pos_p[0], centers)
+    torch.testing.assert_close(mixer.far_pos_wq[0], centers.T / 16)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashRWKV2 requires CUDA")
+def test_positive_bank_packed_flash_forward_and_backward():
+    torch.manual_seed(88)
+    h, d = 2, 256
+    mixer = HybridFrontendRwkvAttention(
+        RwkvConfig(hidden_size=256, tmix_hidden_size=h * d, head_size=d), 0,
+        local_window=1024, sink_tokens=4, far_eviction_only=True, far_positive_bank=True,
+    ).cuda()
+    initialize_controls(mixer)
+    shape = (1, 257, h, d)
+    q, k, v = torch.randn(3, *shape, device="cuda").requires_grad_().unbind()
+    with torch.no_grad():
+        mixer.far_pos_p.normal_(std=0.7)
+        mixer.far_pos_wq.normal_(std=0.05)
+        mixer.far_pos_b.fill_(25)
+    pi, scale = mixer._positive_query(q)
+    phi = mixer._positive_key(k)
+    assert (phi > 0).all() and (scale == 20).all()
+    torch.testing.assert_close(pi.sum(-1), torch.ones_like(scale))
+    x = torch.randn(6, 1, 257, h * d, device="cuda", dtype=torch.bfloat16) * 0.03
+    inputs = x.requires_grad_().unbind()
+    native = v.bfloat16()
+    packed, _ = mixer._scan(inputs, inputs[0], positive=(pi, phi, native))
+    bank0, _ = mixer._scan(inputs, inputs[0])
+    zero = torch.zeros_like(inputs[0])
+    bank1 = load_flash_rwkv2().pretrain_tmix_wkv7_recurrent_bf16(
+        pi.flatten(-2).bfloat16(), zero, phi.flatten(-2).bfloat16(), native.flatten(-2),
+        zero, zero, head_size=d, decay_bias=torch.full_like(mixer.w0.flatten(), -100),
+        decay_scale=mixer.config.decay_scale,
+    )
+    separate = torch.cat((bank0, bank1), dim=-1)
+    torch.testing.assert_close(packed, separate, rtol=0, atol=0)
+    raw = packed[..., h * d:].view(shape)
+    read, log_plus, z = mixer._positive_read(pi, scale, phi, raw, None, False)
+    scores = (pi.transpose(1, 2) @ phi.transpose(1, 2).mT).tril()
+    weights = scores / scores.sum(-1, keepdim=True)
+    dense = (weights @ native.float().transpose(1, 2)).transpose(1, 2)
+    assert (read - dense).norm() < 0.005 * dense.norm()
+    torch.testing.assert_close(z, phi.sum(1))
+    torch.testing.assert_close(log_plus, scale + scores.sum(-1).transpose(1, 2).log())
+    params = (x, mixer.w0, q, k, v, mixer.far_pos_p, mixer.far_pos_wq)
+    grad = torch.randn_like(packed)
+    actual = torch.autograd.grad(packed, params, grad, retain_graph=True)
+    expected = torch.autograd.grad(separate, params, grad)
+    for a, b in zip(actual, expected, strict=True):
+        assert a.isfinite().all() and a.norm() > 0
+        assert (a.float() - b.float()).norm() < 0.005 * b.float().norm()
 
 
 @pytest.mark.parametrize("eviction", [False, True])
