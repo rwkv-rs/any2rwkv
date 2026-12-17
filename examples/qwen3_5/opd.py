@@ -51,7 +51,7 @@ from any2rwkv.tmix.base import HybridFrontendRwkvAttention
 from any2rwkv.utils.eval import STANDARD_BENCHMARKS
 from any2rwkv.utils.protocols import distill_lr_schedule
 
-from .convert import _gqa_recall, _load_global_kl_target, _on_primary, load_source
+from .convert import _decoder_states, _gqa_recall, _load_global_kl_target, _on_primary, load_source
 from .eval import _flash_prefill, evaluate_qwen35
 from .modeling import (
     Qwen35RWKVConfig,
@@ -689,8 +689,8 @@ _HYBRID_NATIVE_PARAMS = frozenset({
     "r_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight",
     "x_r", "x_k", "x_v", "x_g",
 })
-_RWKV_CONTROL_PARAMS = frozenset({
-    "w0", "w1", "w2", "a0", "a1", "a2", "k_k", "k_a", "r_k", "g_norm.weight", "g_norm.bias",
+_RWKV_DECAY_PARAMS = frozenset({
+    "w0", "w1", "w2", "a0", "a1", "a2", "k_k", "k_a",
 })
 
 
@@ -1027,7 +1027,8 @@ def _gkd_rollout_metrics(responses, eos, max_length, rank, world_size, device):
 
 def _gkd_train_batch(
     teacher, student, prompts, responses, params, masters, chunk_size, world_size, device,
-    *, anchors=(), anchor_weight=0.0, hidden_weight=0.0, reverse_kl_weight=0.0,
+    *, anchors=(), anchor_weight=0.0, hidden_weight=0.0,
+    layer_hidden_weight=0.0, reverse_kl_weight=0.0,
 ):
     counts = torch.tensor(
         [sum(map(len, responses)), sum(len(ids) - 1 for ids in anchors)], device=device,
@@ -1037,8 +1038,9 @@ def _gkd_train_batch(
     weights = (1.0 - anchor_weight, anchor_weight)
     rev_weights = (reverse_kl_weight, 0.0)
     batches = (zip(prompts, responses, strict=True), ((ids[:1], ids[1:]) for ids in anchors))
-    totals = torch.zeros((2, 4), device=device, dtype=torch.float64)
+    totals = torch.zeros((2, 5), device=device, dtype=torch.float64)
     counts = counts.tolist()
+    capture = layer_hidden_weight > 0
     for batch, stats, count, weight, rev_w in zip(
         batches, totals, counts, weights, rev_weights, strict=True,
     ):
@@ -1052,8 +1054,9 @@ def _gkd_train_batch(
             ids = torch.tensor([prompt + response[:-1]], device=device, dtype=torch.long)
             start = len(prompt) - 1
             with torch.no_grad():
-                t_hidden = teacher.model(input_ids=ids, use_cache=False).last_hidden_state
-            s_hidden = student.model(input_ids=ids, use_cache=False).last_hidden_state[0, start:]
+                t_hidden, t_layers = _decoder_states(teacher.model, ids, capture=capture)
+            s_hidden, s_layers = _decoder_states(student.model, ids, capture=capture)
+            s_hidden = s_hidden[0, start:]
             t_slice = t_hidden[0, start:]
             kl, entropy, hidden_grad, head_grad = _gkd_token_kl(
                 t_slice, s_hidden.detach(), teacher.lm_head.weight,
@@ -1066,14 +1069,29 @@ def _gkd_train_batch(
                 stats[3] += (diff.pow(2).sum(dim=-1) / denom.squeeze(-1)).sum(dtype=torch.float64)
                 hidden_grad = hidden_grad + (2.0 * hidden_weight * diff / denom).to(s_hidden.dtype)
                 del t_f, diff, denom
+            outputs, gradients = [s_hidden], [hidden_grad]
+            if capture:
+                # Match conversion's mean of decoder-layer NMSEs over the supervised span.
+                # The outer accumulation divides by the global response token count.
+                layer_scale = len(response) / len(s_layers)
+                for s_layer, t_layer in zip(s_layers, t_layers, strict=True):
+                    actual = s_layer[0, start:]
+                    expected = t_layer[0, start:].float()
+                    error = actual.detach().float() - expected
+                    energy = expected.square().sum().clamp_min(1e-12 * expected.numel())
+                    stats[4] += layer_scale * error.square().sum() / energy
+                    if actual.requires_grad:
+                        outputs.append(actual)
+                        gradient = error * (2 * layer_hidden_weight * layer_scale / energy)
+                        gradients.append(gradient.to(actual.dtype))
+                del actual, expected, error, s_layer, t_layer
+            del t_layers, s_layers
             if weight:
-                if head_grad is None:
-                    s_hidden.backward(hidden_grad)
-                else:
+                if head_grad is not None:
                     # The LM-head contribution and the embedding path can share a parameter.
-                    torch.autograd.backward(
-                        (s_hidden, student.lm_head.weight), (hidden_grad, head_grad),
-                    )
+                    outputs.append(student.lm_head.weight)
+                    gradients.append(head_grad)
+                torch.autograd.backward(outputs, gradients)
                 for param, master in zip(params, masters, strict=True):
                     if param.grad is None:
                         continue
@@ -1083,7 +1101,7 @@ def _gkd_train_batch(
                     param.grad = None
             stats[0] += kl.sum(dtype=torch.float64)
             stats[1:3] += entropy
-            del t_hidden, t_slice, s_hidden, hidden_grad, head_grad
+            del t_hidden, t_slice, s_hidden, hidden_grad, head_grad, outputs, gradients
 
     if world_size > 1:
         dist.all_reduce(totals)
@@ -1093,10 +1111,14 @@ def _gkd_train_batch(
         metrics.update(zip(names, (totals[0, :3] / counts[0]).tolist(), strict=True))
         if hidden_weight > 0.0:
             metrics["gkd/on_policy_hidden_nmse"] = (totals[0, 3] / counts[0]).item()
+        if capture:
+            metrics["gkd/on_policy_layer_hidden_nmse"] = (totals[0, 4] / counts[0]).item()
     if counts[1]:
         metrics["gkd/anchor_kl"] = (totals[1, 0] / counts[1]).item()
         if hidden_weight > 0.0:
             metrics["gkd/anchor_hidden_nmse"] = (totals[1, 3] / counts[1]).item()
+        if capture:
+            metrics["gkd/anchor_layer_hidden_nmse"] = (totals[1, 4] / counts[1]).item()
     if not all(math.isfinite(value) for value in metrics.values() if value is not None):
         raise FloatingPointError(f"Non-finite GKD training metrics: {metrics}")
     if not any(count and weight for count, weight in zip(counts, weights, strict=True)):
@@ -1182,7 +1204,8 @@ def run_on_policy_gkd(
     student_path, teacher_path, train_data, output, *, val_bin=None, steps=16, batch_per_gpu=32,
     mini_batch_per_gpu=None, max_input_length=2048, max_generate_length=16384, temperature=1.0,
     top_p=1.0, top_k=-1, min_p=0.0, repetition_penalty=1.0, lr=5e-5, projection_lr_scale=1.0,
-    decay_lr_scale=1.0, gdn_lr_scale=1.0, hidden_weight=0.0, reverse_kl_weight=0.0,
+    decay_lr_scale=1.0, gdn_lr_scale=1.0, hidden_weight=0.0,
+    layer_hidden_weight=0.0, reverse_kl_weight=0.0,
     trim_loops=False, warmup_steps=2, logit_chunk_size=1024, train_scope="rwkv",
     freeze_norms=False, save_interval=4, val_interval=1, seed=42, enable_thinking=True,
     anchor_bin=None, anchor_seqs_per_gpu=16, anchor_seq_len=4096, anchor_weight=0.5, device=None,
@@ -1198,7 +1221,7 @@ def run_on_policy_gkd(
         or not (0 <= temperature < math.inf and 0 < lr < math.inf)
         or not (0 <= projection_lr_scale < math.inf and 0 <= gdn_lr_scale < math.inf)
         or not (0 <= decay_lr_scale < math.inf and 0 <= hidden_weight < math.inf)
-        or not (0 <= reverse_kl_weight <= 1)
+        or not (0 <= layer_hidden_weight < math.inf and 0 <= reverse_kl_weight <= 1)
         or not (0 < top_p <= 1 and 0 <= min_p <= 1 and 0 < repetition_penalty < math.inf)
     ):
         raise ValueError("Invalid GKD batch, length, schedule, or sampling arguments")
@@ -1338,7 +1361,7 @@ def run_on_policy_gkd(
                 native.append(master)
             elif (
                 rwkv_prefixes and name.startswith(rwkv_prefixes)
-                and suffix in _RWKV_CONTROL_PARAMS
+                and suffix in _RWKV_DECAY_PARAMS
             ):
                 controls.append(master)
             elif gdn_prefixes and name.startswith(gdn_prefixes):
@@ -1429,7 +1452,7 @@ def run_on_policy_gkd(
                     params, masters, logit_chunk_size, world_size, device,
                     anchors=anchors[a_start:a_end],
                     anchor_weight=anchor_weight if anchor is not None else 0.0,
-                    hidden_weight=hidden_weight,
+                    hidden_weight=hidden_weight, layer_hidden_weight=layer_hidden_weight,
                     reverse_kl_weight=reverse_kl_weight,
                 )
                 mb_metrics.append(part_metrics)
@@ -1536,7 +1559,7 @@ def main():
     )
     gkd.add_argument(
         "--decay-lr-scale", type=float, default=1.0,
-        help="Scale LR on RWKV control weights (w/a/k_k/k_a/r_k/g_norm)",
+        help="Scale LR on RWKV decay and erasure controls (w/a/k_k/k_a)",
     )
     gkd.add_argument(
         "--gdn-lr-scale", type=float, default=1.0,
@@ -1545,6 +1568,10 @@ def main():
     gkd.add_argument(
         "--hidden-weight", type=float, default=0.0,
         help="Auxiliary final hidden-state normalized MSE weight alongside logit KL",
+    )
+    gkd.add_argument(
+        "--layer-hidden-weight", type=float, default=0.0,
+        help="Mean decoder-layer normalized MSE weight on supervised tokens",
     )
     gkd.add_argument(
         "--reverse-kl-weight", type=float, default=0.0,

@@ -52,7 +52,12 @@ from examples.qwen3_5.convert import (
     load_source,
 )
 from examples.qwen3_5.eval import _flash_prefill
-from examples.qwen3_5.modeling import Qwen35RWKVConfig, Qwen35RWKVForCausalLM, apply_mixed_precision
+from examples.qwen3_5.modeling import (
+    Qwen35RWKVCache,
+    Qwen35RWKVConfig,
+    Qwen35RWKVForCausalLM,
+    apply_mixed_precision,
+)
 from examples.qwen3_5.presets import PRESETS
 
 
@@ -370,9 +375,69 @@ def test_gqa_frontend_cache_wrap_and_padded_prefill(device, far_agqa_rank):
     assert (bucketed.frontend_states[1].win_pos[0] == -1).all()
 
 
-@pytest.mark.parametrize(("variant", "device"), [("27b", "cpu"), ("27b", "cuda"), ("35b", "cuda")])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("far_rope", [True, False])
+@pytest.mark.parametrize("rank", [0, 8])
 @torch.no_grad()
-def test_hybrid_decode_graph_and_generate(variant, device):
+def test_eviction_padded_prefill_chunk_and_single_token_decode(device, far_rope, rank):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("FlashRWKV2 requires CUDA")
+    torch.manual_seed(123)
+    source_config = tiny_qwen("2b").config
+    source_config.num_attention_heads = 2
+    source = Qwen3_5ForCausalLM(source_config)
+    config = Qwen35RWKVConfig(
+        source_config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
+        gqa_local_window=8, gqa_sink_tokens=2, gqa_far_agqa_rank=rank,
+        gqa_far_eviction_only=True, gqa_far_rope=far_rope, gqa_far_shortcut=False,
+    )
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    surgeon = GQA2RWKVSurgeon(
+        frontend_kwargs=config.gqa_frontend_kwargs(), target_config=config.get_rwkv_config(1),
+        layer_idx=1,
+    )
+    attention = source.model.layers[1].self_attn.to(device, dtype)
+    spec = surgeon.step0_load_architecture(attention)
+    calibration = torch.randn(4, 35, config.hidden_size, device=device, dtype=dtype)
+    surgeon.step1_math_init(attention, spec, calibration)
+    mixer = spec.target
+    mixer.w2.normal_(std=0.02)
+    mixer.a2.normal_(std=0.02)
+    if rank:
+        mixer.far_k_up.weight.normal_(std=0.2)
+        mixer.far_v_up.weight.normal_(std=0.2)
+    hidden = torch.randn(3, 35, config.hidden_size, device=device, dtype=dtype)
+    mask = torch.arange(35, device=device)[None] >= torch.tensor([0, 4, 12], device=device)[:, None]
+    full = mixer(hidden, attention_mask=mask)[0]
+    cache = Qwen35RWKVCache(config)
+    results = [mixer(hidden[:, :12], attention_mask=mask[:, :12], cache=cache)[0]]
+    # This chunk evicts both cached and newly projected tokens.
+    results.append(mixer(hidden[:, 12:22], cache=cache)[0])
+    state = cache.frontend_states[1]
+    assert state.win_w_lr.shape == (3, 8, mixer.w1.shape[1])
+    assert state.win_a_lr.shape == (3, 8, mixer.a1.shape[1])
+    assert state.win_k_raw.shape == (3, 1, 8, 256 if rank or not far_rope else 0)
+    if device == "cuda":
+        previous_mode = torch.cuda.get_sync_debug_mode()
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        for i in range(22, hidden.shape[1]):
+            results.append(mixer(hidden[:, i:i + 1], cache=cache)[0])
+    finally:
+        if device == "cuda":
+            torch.cuda.set_sync_debug_mode(previous_mode)
+    assert cache.frontend_states[1] is state
+    assert state.row_pos.tolist() == [35, 31, 23]
+    error = (torch.cat(results, 1).float() - full.float()).abs().max()
+    assert error < (1e-3 if device == "cuda" else 1e-5)
+
+
+@pytest.mark.parametrize(("variant", "device", "far_rope"), [
+    ("27b", "cpu", None), ("27b", "cuda", None), ("35b", "cuda", None),
+    ("27b", "cuda", True), ("35b", "cuda", False),
+])
+@torch.no_grad()
+def test_hybrid_decode_graph_and_generate(variant, device, far_rope):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     torch.manual_seed(75)
@@ -380,6 +445,8 @@ def test_hybrid_decode_graph_and_generate(variant, device):
     config = Qwen35RWKVConfig(
         source.config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
         gqa_local_window=8, gqa_sink_tokens=4, gqa_far_agqa_rank=8,
+        gqa_far_eviction_only=far_rope is not None, gqa_far_rope=far_rope is not False,
+        gqa_far_shortcut=far_rope is None,
     )
     model = Qwen35RWKVForCausalLM(config)
     model.model.layers[0].tmix = source.model.layers[0].linear_attn
@@ -492,11 +559,13 @@ def test_large_variant_gqa_padded_cache(variant, q_heads, kv_heads, device):
     torch.testing.assert_close(logits.float(), expected.float(), atol=atol, rtol=rtol)
 
 
-def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
+@pytest.mark.parametrize("eviction", [False, True])
+def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path, eviction):
     torch.manual_seed(73)
     config = Qwen35RWKVConfig(
         tiny_qwen("27b").config, keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
         gqa_local_window=16, gqa_sink_tokens=4, gqa_far_agqa_rank=8,
+        gqa_far_eviction_only=eviction, gqa_far_rope=not eviction, gqa_far_shortcut=not eviction,
     )
     model = Qwen35RWKVForCausalLM(config).train()
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
@@ -528,6 +597,8 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path):
     assert restored.config.gqa_qk_norm and restored.config.gqa_rope
     assert restored.config.gqa_far_agqa_rank == 8
     mixer = restored.model.layers[1].tmix
+    assert mixer.far_eviction_only == eviction
+    assert mixer.far_rope != eviction and mixer.far_shortcut != eviction
     assert mixer.q_norm.weight.dtype == mixer.k_norm.weight.dtype == torch.float32
     assert mixer.far_router.weight.dtype == mixer.far_router.bias.dtype == torch.float32
     assert mixer.r_proj.weight.dtype == torch.bfloat16

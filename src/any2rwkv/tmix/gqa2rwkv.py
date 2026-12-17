@@ -347,10 +347,13 @@ def _control_basis(inputs, rank):
     rng = torch.Generator().manual_seed(42)
     probe = torch.randn(inputs.shape[1], columns + 8, generator=rng).to(inputs)
     covariance = inputs.T @ inputs
+    # Repeated calibration tokens can make the randomized range finder singular.
+    ridge = covariance.diagonal().mean().clamp_min(1) * 1e-3
+    covariance.diagonal().add_(ridge)
     basis = torch.linalg.qr(covariance @ probe, mode="reduced").Q
     _, vectors = torch.linalg.eigh(basis.T @ covariance @ basis)
     basis = (basis @ vectors[:, -columns:]).flip(1)
-    scale = (inputs @ basis).square().mean(0).sqrt().clamp_min(1e-4)
+    scale = (inputs @ basis).square().mean(0).clamp_min(ridge / len(inputs)).sqrt()
     return F.pad(basis / scale * 0.5, (0, rank - columns))
 
 
@@ -367,10 +370,14 @@ def _readout_inputs(target, raw, r, k, v, gate):
         raw.reshape(-1, target.tmix_hidden_size).float(),
         target.num_heads, eps=target.g_norm.eps,
     ).reshape_as(gate)
+    if k is None:
+        return group, None, None, gate.float()
     return group, (r.float() * k.float()).unflatten(-1, shape), v.float(), gate.float()
 
 
 def _shortcut(target, rk, value):
+    if rk is None:
+        return 0
     return ((rk * target.r_k.float()).sum(-1, keepdim=True)
             * value.reshape_as(rk)).flatten(-2)
 
@@ -404,83 +411,177 @@ def _fit_shortcut(target, batches):
     return target.r_k.float() + fit.squeeze(1)
 
 
-def _frontend_targets(source, hidden, rotary, window, sink):
-    """Measure exact far mass, conditional value means and 11823 prefix writes."""
+def _frontend_targets(source, hidden, rotary, window, sink, *, eviction_only=False):
+    """Exact teacher output, complementary mass, and write probabilities by source position."""
     positions = torch.arange(hidden.shape[1], device=hidden.device)
     for batch in hidden.split(2):
         *_, query, key, value, _ = _parts(source, batch, rotary)
         numerator = query.new_zeros(query.shape[:-1])
         denominator = torch.zeros_like(numerator)
-        masses, summaries = [], []
+        masses, outputs = [], []
         for pos in positions.split(256):
             delta = pos[:, None] - positions
             rows = query.index_select(2, pos)
             score = (rows @ key.transpose(-1, -2)) * source.scaling
             probability = score.masked_fill(delta < 0, -torch.inf).softmax(-1)
+            outputs.append(probability @ value)
+            far = (delta >= window) & (positions >= sink) if window else delta >= 0
+            far_probability = probability.masked_fill(~far, 0)
+            masses.append(far_probability.sum(-1))
+            # A delayed source is observable only by queries at least W tokens later.
+            if eviction_only:
+                probability = far_probability
             numerator += probability.sum(-2)
-            denominator += probability.cumsum(-1).masked_fill(delta < 0, 0).sum(-2)
-            if window:
-                probability = probability.masked_fill((delta < window) | (positions < sink), 0)
-            mass = probability.sum(-1)
-            masses.append(mass)
-            summaries.append((probability @ value) / mass.clamp_min(1e-20).unsqueeze(-1))
+            active = far if eviction_only else delta >= 0
+            denominator += probability.cumsum(-1).masked_fill(~active, 0).sum(-2)
         yield (
             torch.cat(masses, 2).transpose(1, 2),
-            torch.cat(summaries, 2).transpose(1, 2),
+            torch.cat(outputs, 2).transpose(1, 2).flatten(-2),
             (numerator / denominator.clamp_min(1e-20)).transpose(1, 2),
         )
 
 
 def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
-    parameters = (target.g_norm.weight, target.g_norm.bias, target.r_k)
-    original = tuple(parameter.clone() for parameter in parameters)
+    """Alternate the far readout and router, selecting by projected correction NMSE."""
+    router = target.far_router
     positions = torch.arange(hidden.shape[1], device=hidden.device)[None]
-    use = slice(target.local_window, None)
+    use = slice(target.local_window + target.sink_tokens if router is not None else 0, None)
+    projection = target.o_proj.weight.float()
 
     def batches(begin, end):
         for start in range(begin, end, 2):
             indices = slice(start, min(start + 2, end))
             batch = hidden[indices]
             first = None if v_first is None else v_first[indices]
-            mass, summary, _ = teacher[start // 2]
-            inputs, gate, _, _, _, _ = target._frontend_inputs(batch, positions, first)
+            _, expected, _ = teacher[start // 2]
+            inputs, gate, _, q, k, v, _, shortcut = target._frontend_inputs(batch, positions, first)
             raw, _ = target._scan(inputs, batch)
-            r, _, k, v, _, _ = inputs
-            group, rk, value, _ = _readout_inputs(target, raw, r, k, v, gate)
-            scale = mass[:, use].repeat_interleave(target.head_size, dim=-1)
-            yield group[:, use], rk[:, use], value[:, use], scale, (
-                summary[:, use].flatten(-2) * scale
-            )
+            group, rk, value, gate = _readout_inputs(target, raw, inputs[0], *shortcut, gate)
+            local = (target._local_attention(q, k, v, positions, None, None).flatten(-2)
+                     if router is not None else torch.zeros_like(expected))
+            yield (batch[:, use], group[:, use], None if rk is None else rk[:, use],
+                   None if value is None else value[:, use], gate[:, use], local[:, use],
+                   (expected[:, use] - local[:, use]) * gate[:, use])
 
     valid = tuple(batches(split or 0, len(hidden)))
-    energy = sum(expected.square().sum() for *_, expected in valid).clamp_min(1e-12)
+    train = tuple(batches(0, split)) if split else valid
+    energy = sum(F.linear(r, projection).square().sum() for *_, r in valid).clamp_min(1e-12)
+
+    def equations(data):
+        for batch, group, rk, value, gate, local, residual in data:
+            scale = gate
+            if router is not None:
+                alpha = router(batch.to(router.weight)).float().sigmoid()
+                scale = gate * alpha.repeat_interleave(target.head_size, dim=-1)
+            yield group, rk, value, scale, residual + scale * local
 
     def score():
-        return (sum(
-            (_boundary(target, group, rk, value) * scale - expected).square().sum()
-            for group, rk, value, scale, expected in valid
-        ) / energy).item()
+        error = 0
+        for group, rk, value, scale, expected in equations(valid):
+            diff = _boundary(target, group, rk, value) * scale - expected
+            error = error + F.linear(diff, projection).square().sum()
+        return (error / energy).item()
+
+    def fit_readout():
+        # Channel regression proposes a direction. Solve for its step length after
+        # W_O so that correlated heads and the actual deployed gate enter the fit.
+        parameters = [target.g_norm.weight, target.g_norm.bias]
+        if target.far_shortcut:
+            parameters.append(target.r_k)
+        original = [p.clone() for p in parameters]
+        weight, bias = streaming_channel_affine(
+            (group, expected - _shortcut(target, rk, value) * scale, scale)
+            for group, rk, value, scale, expected in equations(train)
+        )
+        target.g_norm.weight.copy_(weight)
+        target.g_norm.bias.copy_(bias)
+        if target.far_shortcut:
+            target.r_k.copy_(_fit_shortcut(target, equations(train)))
+        fitted = [p.clone() for p in parameters]
+        dot = norm = 0
+        for group, rk, value, scale, expected in equations(train):
+            base = group * original[0] + original[1]
+            if target.far_shortcut:
+                base = base + ((rk * original[2]).sum(-1, keepdim=True)
+                               * value.reshape_as(rk)).flatten(-2)
+            delta = F.linear((_boundary(target, group, rk, value) - base) * scale, projection)
+            dot = dot + (delta * F.linear(expected - base * scale, projection)).sum()
+            norm = norm + delta.square().sum()
+        step = (dot / norm.clamp_min(1e-12)).clamp(0, 1)
+        for param, old, new in zip(parameters, original, fitted, strict=True):
+            param.copy_(old.lerp(new, step.to(old)))
 
     before = score()
-    train = tuple(batches(0, split)) if split else valid
-    weight, bias = streaming_channel_affine(
-        (group, expected - _shortcut(target, rk, value) * scale, scale)
-        for group, rk, value, scale, expected in train
-    )
-    target.g_norm.weight.copy_(weight)
-    target.g_norm.bias.copy_(bias)
-    shortcut = _fit_shortcut(target, train).to(target.r_k)
-    for fraction in (1.0, 0.5, 0.25, 0.125):
-        for parameter, previous, fitted in zip(
-            parameters, original, (weight, bias, shortcut), strict=True,
-        ):
-            parameter.copy_(previous.lerp(fitted.to(previous), fraction))
-        after = score()
-        if after < before and recall_ok():
-            return before, after
-    for parameter, value in zip(parameters, original, strict=True):
-        parameter.copy_(value)
-    return before, before
+    parameters = [target.g_norm.weight, target.g_norm.bias, target.r_k]
+    if router is not None:
+        parameters.extend(router.parameters())
+
+    def accept_fit(best):
+        for fraction in (1.0, 0.5, 0.25, 0.125):
+            if fraction < 1:
+                for param, old in zip(parameters, original, strict=True):
+                    param.lerp_(old, 0.5)
+            error = score()
+            if error < best and recall_ok():
+                return error
+        for param, old in zip(parameters, original, strict=True):
+            param.copy_(old)
+        return best
+
+    original = [p.clone() for p in parameters]
+    fit_readout()
+    mass_error = accept_fit(before)
+    if router is None or not split:
+        return before, mass_error, mass_error
+
+    def router_rows():
+        for batch, group, rk, value, gate, local, residual in train:
+            direction = (_boundary(target, group, rk, value) - local) * gate
+            d, r = F.linear(direction, projection), F.linear(residual, projection)
+            alpha = (d * r).sum(-1) / d.square().sum(-1).clamp_min(1e-12)
+            logits = alpha.clamp(1e-4, 1 - 1e-4).logit().reshape(-1, 1)
+            weight = r.norm(dim=-1).reshape(-1, 1)
+            design = F.pad(batch.flatten(0, 1).float(), (1, 0), value=1)
+            yield design * weight, logits * weight
+
+    original = [p.clone() for p in parameters]
+    coefficients = streaming_least_squares(router_rows(), ridge_factor=1e-2)
+    router.weight.copy_(coefficients[:, 1:])
+    router.bias.copy_(coefficients[:, 0])
+    fit_readout()
+    return before, mass_error, accept_fit(mass_error)
+
+
+def _fit_frontend_controls(target, controls, write):
+    """Split each head's log retention equally between diagonal decay and isotropic erase."""
+    width = target.head_size
+    # Heads with larger prefix writes adapt faster. Reserve a near-neutral recall head.
+    horizons = write.new_tensor([4096, 8192, 16384, 32768, 131072])
+    mean = write.mean(0)
+    rank = mean.argsort(descending=True).argsort()
+    index = (rank * (len(horizons) - 1) / max(1, target.num_heads - 1)).round().long()
+    half_life = horizons[index]
+    # For effective half-life H, use diagonal half-life 2H and solve
+    # d - sigmoid(a0)/D = 2**(-1/H). expm1 preserves the small difference.
+    modulation = (write / mean.clamp_min(1e-8)).clamp(0.5, 2.0)
+    hazard = math.log(2) * modulation / (2 * half_life)
+    decay = (hazard / target.config.decay_scale).clamp(1e-8, 0.99)
+    erase = (-width * (-hazard).exp() * (-hazard).expm1()).clamp(1e-8, 0.99)
+    for prefix, probability in (("w", decay), ("a", erase)):
+        bias, down, up = (getattr(target, f"{prefix}{i}") for i in range(3))
+        basis = _control_basis(controls, down.shape[1]).to(down)
+        design = controls @ basis.float()
+        if prefix == "w":
+            design = design.tanh()
+        logits = probability.logit()
+        x_mean, y_mean = design.mean(0), logits.mean(0)
+        output = least_squares(design - x_mean, logits - y_mean, ridge_factor=0.1).T
+        output = output / output.norm(dim=0).clamp_min(1)
+        # Keep the zero-input intercept within the physical range of the fitted targets.
+        intercept = (y_mean - x_mean @ output).clamp(logits.amin(0), logits.amax(0))
+        bias.flatten().copy_(intercept.repeat_interleave(width))
+        down.copy_(basis)
+        up.copy_(output.repeat_interleave(width, dim=-1))
 
 
 def _fit_frontend(source, target, hidden, scaffold, *, dynamic_init, min_recall):
@@ -512,15 +613,18 @@ def _fit_frontend(source, target, hidden, scaffold, *, dynamic_init, min_recall)
     if window and hidden.shape[1] <= window + sink:
         return {"frontend_far_fit_tokens": 0}
 
-    teacher = tuple(_frontend_targets(source, hidden, scaffold.rotary, window, sink))
+    teacher = tuple(_frontend_targets(
+        source, hidden, scaffold.rotary, window, sink, eviction_only=target.far_eviction_only,
+    ))
     split = calibration_fit_split(hidden, target.hidden_size)
     if split:
         split -= split % 2
     train = slice(None, split)
-    controls = hidden[train, window:].float().flatten(0, 1)
+    start = window + sink if window else 0
+    controls = hidden[train, start:].float().flatten(0, 1)
     metrics = {"frontend_far_fit_tokens": len(controls)}
     if target.far_router is not None:
-        logits = torch.cat([mass for mass, _, _ in teacher])[train, window:].flatten(0, 1)
+        logits = torch.cat([mass for mass, _, _ in teacher])[train, start:].flatten(0, 1)
         design = F.pad(controls, (1, 0), value=1)
         coefficients = streaming_least_squares(
             [(design, logits.clamp(1e-4, 1 - 1e-4).logit())], ridge_factor=1e-3,
@@ -532,31 +636,23 @@ def _fit_frontend(source, target, hidden, scaffold, *, dynamic_init, min_recall)
         )
 
     recall_ok = _frontend_recall_guard(target, min_recall)
-    before, best = _fit_frontend_readout(target, hidden, teacher, split, None, recall_ok)
+    before, mass_error, best = _fit_frontend_readout(
+        target, hidden, teacher, split, None, recall_ok,
+    )
     adopted = False
-    if dynamic_init:
-        parameters = (
+    if dynamic_init and split:
+        parameters = [
             target.w0, target.w1, target.w2, target.a0, target.a1, target.a2,
             target.g_norm.weight, target.g_norm.bias, target.r_k,
-        )
+        ]
+        if target.far_router is not None:
+            parameters.extend(target.far_router.parameters())
         static = tuple(parameter.clone() for parameter in parameters)
-        write = torch.cat([write for _, _, write in teacher])[train, window:].flatten(0, 1)
-        retention = (1 - write).clamp_min(1e-6).pow(0.5 / max(window, 1))
-        decay = (-retention.log() / target.config.decay_scale).clamp(1e-6, 0.99)
-        erase = (retention * (1 - retention)).clamp(1e-6, 0.99)
-        for prefix, probability in (("w", decay), ("a", erase)):
-            bias, down, up = (getattr(target, f"{prefix}{index}") for index in range(3))
-            basis = _control_basis(controls, down.shape[1]).to(down)
-            design = controls @ basis.float()
-            intercept, output = _fit_head_logits(
-                design.tanh() if prefix == "w" else design, probability,
-                (probability * (1 - probability)).sqrt(),
-            )
-            bias.flatten().copy_(intercept.repeat_interleave(width))
-            down.copy_(basis)
-            up.copy_(output.repeat_interleave(width, dim=-1))
+        sources = slice(sink, -window) if target.far_eviction_only else slice(start, None)
+        write = torch.cat([write for _, _, write in teacher])[train, sources].flatten(0, 1)
+        _fit_frontend_controls(target, hidden[train, sources].float().flatten(0, 1), write)
         if recall_ok():
-            _, candidate = _fit_frontend_readout(target, hidden, teacher, split, None, recall_ok)
+            _, _, candidate = _fit_frontend_readout(target, hidden, teacher, split, None, recall_ok)
             if candidate < best:
                 best, adopted = candidate, True
         if not adopted:
@@ -567,6 +663,7 @@ def _fit_frontend(source, target, hidden, scaffold, *, dynamic_init, min_recall)
     return metrics | {
         "frontend_11823_adopted": adopted,
         "frontend_far_nmse_before": before,
+        "frontend_mass_correction_nmse": mass_error,
         "frontend_far_nmse_after": best,
     }
 
@@ -633,9 +730,6 @@ def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
             target.g2[:channels, columns].diagonal().fill_(1)
 
     target.a0.fill_(-4)
-    generator = torch.Generator().manual_seed(42)
-    for matrix in (target.w1, target.a1):
-        matrix.copy_(torch.randn(matrix.shape, generator=generator, dtype=torch.float32) * 0.01)
 
     length = hidden.shape[1]
     fit_dynamic = dynamic_init and length > 1 and (split is not None or banks > 1)
@@ -1136,7 +1230,9 @@ def evaluate_gqa_recall(
         norm = attn.g_norm(
             raw[:, -1].flatten(-2).to(attn.g_norm.weight)
         ).reshape(1, heads, width).float()
-        shortcut = (q[:, -1] * k[:, -1] * r_k).sum(-1, keepdim=True) * v[:, -1]
+        shortcut = 0
+        if not isinstance(attn, HybridFrontendRwkvAttention) or attn.far_shortcut:
+            shortcut = (q[:, -1] * k[:, -1] * r_k).sum(-1, keepdim=True) * v[:, -1]
         recalled = (norm + shortcut) * gate[:, -1].reshape_as(norm)
         hit = recalled[..., 0] > recalled[..., 1:].amax(-1)
         metrics[f"recall_{distance}_hit_at_1"] = hit.float().mean().item()
@@ -1293,8 +1389,9 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
                     teacher = tuple(_frontend_targets(
                         source, calibration, state.module.rotary,
                         target.local_window, target.sink_tokens,
+                        eviction_only=target.far_eviction_only,
                     ))
-                    before, after = _fit_frontend_readout(
+                    before, _, after = _fit_frontend_readout(
                         target, calibration, teacher, split - split % 2, v_first,
                         _frontend_recall_guard(target, self.min_recall),
                     )

@@ -39,27 +39,32 @@ class GaugeRwkvAttention(RwkvAttention):
     def _expand_value(self, value):
         return value
 
-    def _project_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
+    def _controls(self, w_lr, a_lr):
+        decay = w_lr @ self.w2
+        rate = self.a0.flatten().float() + (a_lr @ self.a2).float()
+        return decay, rate.sigmoid().to(self.a0.dtype).float()
+
+    def _project_wkv(self, xr, xw, xk, xv, xa, xg, v_first, *, mix_value=True):
         r = self.r_proj(xr.to(self.r_proj.weight.dtype))
         k = self.k_proj(xk.to(self.k_proj.weight.dtype))
         local_value = self.v_proj(xv.to(self.v_proj.weight.dtype))
         v = self._expand_value(local_value)
-        decay = (xw.to(self.w1.dtype) @ self.w1).tanh() @ self.w2
-        rate = self.a0.flatten().float() + (xa.to(self.a1.dtype) @ self.a1 @ self.a2).float()
-        rate = rate.sigmoid().to(self.a0.dtype).float()
+        w_lr = (xw.to(self.w1.dtype) @ self.w1).tanh()
+        a_lr = xa.to(self.a1.dtype) @ self.a1
         gate = (xg.to(self.g1.dtype) @ self.g1).sigmoid() @ self.g2
         if self.layer_idx == 0 or v_first is None:
             v_first = v
-        else:
+        elif mix_value:
             value_projection = xv.to(self.v1.dtype) @ self.v1 @ self.v2
             value_gate = self.v0.flatten().float() + value_projection.float()
             v = v.float() + (v_first.float() - v.float()) * value_gate.sigmoid()
-        return r, decay, k, v, rate, gate, v_first, local_value
+        return r, w_lr, k, v, a_lr, gate, v_first, local_value
 
     def _prepare_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
-        r, decay, k, v, rate, gate, v_first, _ = self._project_wkv(
+        r, w_lr, k, v, a_lr, gate, v_first, _ = self._project_wkv(
             xr, xw, xk, xv, xa, xg, v_first,
         )
+        decay, rate = self._controls(w_lr, a_lr)
         k = self._expand_key(k).float()
         direction = F.normalize(
             (k * self.k_k.flatten().float()).unflatten(-1, (self.num_heads, self.head_size)),
@@ -127,6 +132,9 @@ class HybridFrontendState(NamedTuple):
     win_k: torch.Tensor
     win_v: torch.Tensor
     win_pos: torch.Tensor
+    win_w_lr: torch.Tensor
+    win_a_lr: torch.Tensor
+    win_k_raw: torch.Tensor
 
 
 class HybridFrontendRwkvAttention(GaugeRwkvAttention):
@@ -136,6 +144,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         self, config, layer_idx, *, qk_norm: bool = False, rope_config: dict | None = None,
         local_window: int = 0, sink_tokens: int = 0, attn_scaling: float | None = None,
         norm_eps: float = 1e-6, num_kv_heads: int | None = None, far_agqa_rank: int = 0,
+        far_eviction_only: bool = False, far_rope: bool = True, far_shortcut: bool = True,
     ):
         if far_agqa_rank < 0:
             raise ValueError("far_agqa_rank must be nonnegative")
@@ -156,6 +165,9 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         )
         self.local_window = local_window
         self.sink_tokens = sink_tokens
+        self.far_eviction_only = far_eviction_only and local_window > 0
+        self.far_rope = far_rope
+        self.far_shortcut = far_shortcut
         self.attn_scaling = self.head_size ** -0.5 if attn_scaling is None else attn_scaling
         self.far_router = nn.Linear(self.hidden_size, self.num_heads) if local_window else None
         self.far_agqa_rank = far_agqa_rank if self.kv_groups > 1 else 0
@@ -211,36 +223,96 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         self.rotary.original_inv_freq = original.to(device=self.rotary.original_inv_freq.device)
         return self
 
-    def _frontend_inputs(self, hidden, pos, v_first, shift=None):
+    def _write_inputs(self, key, value, w_lr, a_lr, rotary, dtype):
+        # AGQA operates before rotation, including when reconstructing an evicted key.
+        key = self._far_key(key)
+        if rotary is not None:
+            cos, sin = rotary
+            dim = cos.shape[-1]
+            rotated = key[..., :dim] * cos.unsqueeze(2)
+            rotated = rotated + rotate_half(key[..., :dim]) * sin.unsqueeze(2)
+            key = torch.cat((rotated, key[..., dim:]), dim=-1)
+        shape = (self.num_heads, self.head_size)
+        decay, rate = self._controls(w_lr, a_lr)
+        direction = F.normalize(key.float() * self.k_k.float().reshape(shape), dim=-1)
+        rate = rate.unflatten(-1, shape)
+        write = key.float() * (1 + (rate - 1) * self.k_a.float().reshape(shape))
+        return tuple(t.to(dtype) for t in (
+            decay, write.flatten(-2), value, -direction.flatten(-2), (direction * rate).flatten(-2),
+        ))
+
+    def _evicted_writes(self, hidden, pos, previous, writes):
+        # Positions are compacted before projection. The first W sources belong to
+        # the previous ring, then source t-W is in the current chunk.
+        window = self.local_window
+        n = min(window, hidden.shape[1])
+        valid = pos >= window + self.sink_tokens
+        if previous is None:
+            writes = tuple(F.pad(t[:, :-window], (0, 0, n, 0)) for t in writes)
+        else:
+            rows = torch.arange(len(hidden), device=hidden.device)[:, None]
+            slots = pos[:, :n] % window
+            old_pos = previous.win_pos[rows, slots]
+            present = valid[:, :n] & (old_pos >= self.sink_tokens)
+            valid = present if n == hidden.shape[1] else torch.cat((present, valid[:, n:]), dim=1)
+            keys = previous.win_k_raw if previous.win_k_raw.size(-1) else previous.win_k
+            rotary = None
+            if self.rotary is not None and self.far_rope and self.far_agqa_rank:
+                rotary = self.rotary(hidden, old_pos.clamp_min(0))
+            old = self._write_inputs(
+                keys[rows, :, slots],
+                self._expand_value(previous.win_v[rows, :, slots].flatten(-2)),
+                previous.win_w_lr[rows, slots], previous.win_a_lr[rows, slots],
+                rotary, hidden.dtype,
+            )
+            writes = old if n == hidden.shape[1] else tuple(
+                torch.cat((prefix, current[:, :-window]), dim=1)
+                for prefix, current in zip(old, writes, strict=True)
+            )
+        return tuple(
+            tensor.masked_fill(~valid[..., None], -torch.inf if index == 0 else 0)
+            for index, tensor in enumerate(writes)
+        )
+
+    def _frontend_inputs(self, hidden, pos, v_first, shift=None, previous=None):
         shifted = _shift_inputs(self, hidden, shift)
-        q, decay, key, value, rate, gate, first, local_value = self._project_wkv(
-            *shifted, v_first,
+        q, w_lr, key, value, a_lr, gate, first, local_value = self._project_wkv(
+            *shifted, v_first, mix_value=not self.far_eviction_only,
         )
         shape = (self.num_heads, self.head_size)
         kv_shape = (self.num_kv_heads, self.head_size)
         q, key = q.unflatten(-1, shape), key.unflatten(-1, kv_shape)
         if self.q_norm is not None:
             q, key = self.q_norm(q), self.k_norm(key)
-        # Give the per-head increment the same rotary position as the shared key.
-        key_rwkv = self._far_key(key) if self.far_agqa_rank else None
+        q_far, key_far = q, key
+        far_rotary = None
         if self.rotary is not None:
-            cos, sin = self.rotary(hidden, pos)
-            q, key = apply_rotary_pos_emb(q, key, cos, sin, unsqueeze_dim=2)
-            if key_rwkv is not None:
-                rotary_dim = cos.shape[-1]
-                key_rot, key_pass = key_rwkv[..., :rotary_dim], key_rwkv[..., rotary_dim:]
-                key_rot = key_rot * cos.unsqueeze(2) + rotate_half(key_rot) * sin.unsqueeze(2)
-                key_rwkv = torch.cat((key_rot, key_pass), dim=-1)
-        if key_rwkv is None:
-            key_rwkv = self._far_key(key)
-        direction = F.normalize(key_rwkv.float() * self.k_k.float().reshape(shape), dim=-1)
-        rate = rate.unflatten(-1, shape)
-        write = key_rwkv.float() * (1 + (rate - 1) * self.k_a.float().reshape(shape))
-        inputs = tuple(t.to(hidden.dtype) for t in (
-            q.flatten(-2), decay, write.flatten(-2), value, -direction.flatten(-2),
-            (direction * rate).flatten(-2),
-        ))
-        return inputs, gate, first, q, key, local_value.unflatten(-1, kv_shape)
+            rotary = self.rotary(hidden, pos)
+            q, key = apply_rotary_pos_emb(q, key, *rotary, unsqueeze_dim=2)
+            if self.far_rope:
+                q_far = q
+                if self.far_agqa_rank:
+                    far_rotary = rotary
+                else:
+                    key_far = key
+        # Zero-width tensors keep cache operations uniform without allocating unused rings.
+        if self.far_eviction_only:
+            raw_key = key_far if key_far is not key else key[..., :0]
+            controls = (w_lr, a_lr, raw_key)
+        else:
+            controls = (w_lr[..., :0], a_lr[..., :0], key[..., :0])
+
+        # Short cached chunks can draw all writes from the ring. The optional
+        # shortcut always uses the current token, independently of the scan.
+        from_ring = self.far_eviction_only and previous is not None
+        writes = ()
+        if self.far_shortcut or not from_ring or hidden.shape[1] > self.local_window:
+            writes = self._write_inputs(key_far, value, w_lr, a_lr, far_rotary, hidden.dtype)
+        shortcut = writes[1:3] if self.far_shortcut else (None, None)
+        if self.far_eviction_only:
+            writes = self._evicted_writes(hidden, pos, previous, writes)
+        inputs = (q_far.flatten(-2).to(hidden.dtype), *writes)
+        return inputs, gate, first, q, key, local_value.unflatten(-1, kv_shape), controls, shortcut
 
     def _scan(self, inputs, hidden, state=None, cache=None, mask=None):
         flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
@@ -322,7 +394,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 chunks.append(chunk)
         return torch.cat(chunks, dim=3).flatten(1, 2).transpose(1, 2)
 
-    def _update_frontend_state_step(self, k, v, previous):
+    def _update_frontend_state_step(self, k, v, previous, controls):
         """O(1) in-place single-token ring and sink update for inference decode."""
         row_pos = previous.row_pos
         rows = torch.arange(len(row_pos), device=k.device)
@@ -332,6 +404,12 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         previous.win_k[rows, :, slot] = k_step
         previous.win_v[rows, :, slot] = v_step
         previous.win_pos[rows, slot] = row_pos
+        if self.far_eviction_only:
+            w_lr, a_lr, raw_key = controls
+            previous.win_w_lr[rows, slot] = w_lr[:, 0]
+            previous.win_a_lr[rows, slot] = a_lr[:, 0]
+            if raw_key.size(-1):
+                previous.win_k_raw[rows, :, slot] = raw_key[:, 0]
         if self.sink_tokens:
             s_slot = row_pos.clamp(max=self.sink_tokens - 1)
             in_sink = row_pos < self.sink_tokens
@@ -347,51 +425,84 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             )
 
     def _local_attention_step(self, q, state):
-        """Zero-copy single-token local window + sink attention using the updated ring buffer."""
+        """Attend to the updated ring and non-overlapping sinks in place."""
         row_pos = state.row_pos
-        q_step = q[:, 0].unflatten(1, (self.num_kv_heads, self.kv_groups)).to(state.win_k.dtype)
-        win_score = torch.matmul(q_step, state.win_k.transpose(-1, -2)).float() * self.attn_scaling
+        # Accumulate in FP32 without materializing FP32 copies of the window on CUDA.
+        precise = self.far_eviction_only and q.is_cuda and state.win_k.dtype == torch.bfloat16
+        dtype = torch.float32 if self.far_eviction_only else state.win_k.dtype
+        q_step = q[:, 0].unflatten(1, (self.num_kv_heads, self.kv_groups))
+        if precise:
+            win_score = torch.bmm(
+                q_step.flatten(0, 1), state.win_k.flatten(0, 1).mT, out_dtype=torch.float32,
+            ).unflatten(0, q_step.shape[:2])
+        else:
+            win_score = (q_step.to(dtype) @ state.win_k.to(dtype).transpose(-1, -2)).float()
+        win_score = win_score * self.attn_scaling
         win_valid = (state.win_pos >= 0) & (row_pos[:, None] - state.win_pos < self.local_window)
         win_score = win_score.masked_fill(~win_valid[:, None, None, :], -torch.inf)
         if self.sink_tokens:
-            sink_score = (
-                torch.matmul(q_step, state.sink_k.transpose(-1, -2)).float() * self.attn_scaling
-            )
+            sink_score = (q_step.to(dtype) @ state.sink_k.to(dtype).transpose(-1, -2)).float()
+            sink_score = sink_score * self.attn_scaling
             sink_valid = (
                 (state.sink_pos >= 0) & (state.sink_pos <= row_pos[:, None] - self.local_window)
             )
             sink_score = sink_score.masked_fill(~sink_valid[:, None, None, :], -torch.inf)
             probs = torch.cat((sink_score, win_score), dim=-1).softmax(-1)
-            sink_w = probs[..., : self.sink_tokens].to(state.sink_v.dtype)
-            win_w = probs[..., self.sink_tokens :].to(state.win_v.dtype)
-            local = (torch.matmul(sink_w, state.sink_v) + torch.matmul(win_w, state.win_v)).float()
+            sink_w = probs[..., : self.sink_tokens].to(dtype)
+            win_w = probs[..., self.sink_tokens :].to(dtype)
         else:
-            win_w = win_score.softmax(-1).to(state.win_v.dtype)
-            local = torch.matmul(win_w, state.win_v).float()
-        return local.flatten(1, 2).unsqueeze(1)
+            win_w = win_score.softmax(-1).to(dtype)
+        if precise:
+            # Split probabilities into two BF16 rows for a single grouped matmul.
+            high = win_w.bfloat16()
+            weights = torch.cat((high, (win_w - high).bfloat16()), dim=-2)
+            values = torch.bmm(
+                weights.flatten(0, 1), state.win_v.flatten(0, 1), out_dtype=torch.float32,
+            ).unflatten(0, q_step.shape[:2])
+            hi, lo = values.chunk(2, dim=-2)
+            local = hi + lo
+        else:
+            local = win_w @ state.win_v.to(dtype)
+        if self.sink_tokens:
+            local = sink_w @ state.sink_v.to(dtype) + local
+        return local.float().flatten(1, 2).unsqueeze(1)
 
-    def _next_frontend_state(self, k, v, row_pos, count, previous):
+    def _next_frontend_state(self, k, v, row_pos, count, previous, controls):
         end = row_pos + count
-        k, v = k.transpose(1, 2), v.transpose(1, 2)
 
-        def update(slots, old_k, old_v, old_pos):
+        def update(slots, old_pos, tensors):
             index = slots - row_pos[:, None]
             write = (index >= 0) & (slots < end[:, None])
-            index = index.clamp(0, k.shape[2] - 1)[:, None, :, None]
-            index = index.expand(-1, k.shape[1], -1, k.shape[3])
-            return (
-                torch.where(write[:, None, :, None], k.gather(2, index), old_k),
-                torch.where(write[:, None, :, None], v.gather(2, index), old_v),
-                torch.where(write, slots, old_pos),
-            )
+            index = index.clamp(0, k.shape[1] - 1)
+            values = []
+            for current, name in tensors:
+                old = 0 if previous is None else getattr(previous, name)
+                if current.ndim == 4:
+                    gather = index[:, None, :, None].expand(
+                        -1, current.size(2), -1, current.size(3),
+                    )
+                    new = current.transpose(1, 2).gather(2, gather)
+                    values.append(torch.where(write[:, None, :, None], new, old))
+                else:
+                    new = current.gather(1, index[..., None].expand(-1, -1, current.size(2)))
+                    values.append(torch.where(write[..., None], new, old))
+            return (*values, torch.where(write, slots, old_pos))
 
-        old = (0, 0, -1, 0, 0, -1) if previous is None else previous[1:]
         sink = torch.arange(self.sink_tokens if self.local_window else 0, device=k.device)
-        sinks = update(sink.expand(len(row_pos), -1), *old[:3])
+        sinks = update(
+            sink.expand(len(row_pos), -1), -1 if previous is None else previous.sink_pos,
+            ((k, "sink_k"), (v, "sink_v")),
+        )
         ring = torch.arange(self.local_window, device=k.device)
         slots = end[:, None] - 1
-        windows = update(slots - (slots - ring) % max(1, self.local_window), *old[3:])
-        return HybridFrontendState(end, *sinks, *windows)
+        w_lr, a_lr, raw_key = controls
+        win_k, win_v, win_w, win_a, win_raw, win_pos = update(
+            slots - (slots - ring) % max(1, self.local_window),
+            -1 if previous is None else previous.win_pos,
+            ((k, "win_k"), (v, "win_v"), (w_lr, "win_w_lr"), (a_lr, "win_a_lr"),
+             (raw_key, "win_k_raw")),
+        )
+        return HybridFrontendState(end, *sinks, win_k, win_v, win_pos, win_w, win_a, win_raw)
 
     def forward(self, hidden, v_first=None, *, cache=None, position_ids=None, attention_mask=None):
         batch, length = hidden.shape[:2]
@@ -432,15 +543,16 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             )
         elif position_ids is not None:
             pos = position_ids.expand_as(pos)
-        inputs, gate, first, q, k, v = self._frontend_inputs(hidden, pos, v_first, shift)
+        inputs, gate, first, q, k, v, controls, shortcut = self._frontend_inputs(
+            hidden, pos, v_first, shift, previous,
+        )
         raw, next_state = self._scan(inputs, hidden, state, cache, mask)
-        r, _, write, value, _, _ = inputs
-        far = _readout_boundary(self, raw, r, write, value).unflatten(
+        far = _readout_boundary(self, raw, inputs[0], *shortcut).unflatten(
             -1, (self.num_heads, self.head_size),
         )
         if self.local_window:
             if step_fast:
-                self._update_frontend_state_step(k, v, previous)
+                self._update_frontend_state_step(k, v, previous, controls)
                 local = self._local_attention_step(q, previous)
             else:
                 local_grad = q.requires_grad or k.requires_grad or v.requires_grad
@@ -465,7 +577,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 row_pos.add_(1)
             else:
                 cache.frontend_states[self.layer_idx] = self._next_frontend_state(
-                    k, v, row_pos, length if mask is None else count, previous,
+                    k, v, row_pos, length if mask is None else count, previous, controls,
                 )
         if order is not None:
             out = out.masked_fill(~mask.unsqueeze(-1), 0)[rows, destination]
@@ -609,6 +721,8 @@ def _readout_boundary(attn, raw, r, k, v):
                                   norm.bias.float(), norm.eps)
     else:
         normalized = norm(raw.to(norm.weight.dtype))
+    if isinstance(attn, HybridFrontendRwkvAttention) and not attn.far_shortcut:
+        return normalized.reshape_as(r).float()
     shortcut = (r.float() * k.float()).unflatten(-1, shape) * attn.r_k.float()
     shortcut = shortcut.sum(-1, keepdim=True) * v.float().unflatten(-1, shape)
     return normalized.reshape_as(r).float() + shortcut.flatten(-2)
@@ -723,6 +837,11 @@ def initialize_controls(target: RwkvAttention):
                 }.get(name, 0)
             )
             assigned.add(name)
+        generator = torch.Generator(device="cpu").manual_seed(0)
+        for basis in (target.w1, target.a1):
+            basis.copy_(torch.randn(
+                basis.shape, generator=generator, device="cpu", dtype=torch.float32,
+            ) * 0.01)
         if target.layer_idx > 0 and hasattr(target, "v1") and hasattr(target, "v2"):
             # Keep v2 zero so the value residual starts unchanged and can learn on step one.
             generator = torch.Generator(device="cpu").manual_seed(0)
