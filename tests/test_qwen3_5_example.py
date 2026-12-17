@@ -55,7 +55,7 @@ from examples.qwen3_5.convert import (
     global_kl_polish,
     load_source,
 )
-from examples.qwen3_5.eval import _flash_prefill
+from examples.qwen3_5.eval import _flash_prefill, _measure_model
 from examples.qwen3_5.modeling import (
     Qwen35RWKVCache,
     Qwen35RWKVConfig,
@@ -2373,108 +2373,153 @@ def test_eval_reports_compare_across_batch_sizes():
     assert result["benchmarks"]["MMLU"]["absolute_gap"] == 0
 
 
-@pytest.mark.parametrize("skip_polish", [False, True])
+def test_eval_reports_require_matching_chat_fewshot(monkeypatch):
+    score = {"score": 1.0, "count": 1, "documents": {"gsm8k": {"0": "hash"}}}
+    monkeypatch.setattr(
+        "examples.qwen3_5.eval.run_lm_eval",
+        lambda *args, **kwargs: {"results": {}, "benchmarks": {"GSM8K": score}},
+    )
+    options = {"benchmarks": ["GSM8K"], "apply_chat_template": True}
+    converted = _measure_model(None, None, **options)
+    assert converted["evaluation"]["chat_num_fewshot"] == 0
+    explicit = _measure_model(None, None, num_fewshot=4, **options)
+    assert explicit["evaluation"]["chat_num_fewshot"] == 4
+    native = _measure_model(None, None, benchmarks=["GSM8K"])
+    assert "chat_num_fewshot" not in native["evaluation"]
+
+    # Both reports used the default. Only the effective chat count differs.
+    source = deepcopy(converted)
+    del source["evaluation"]["chat_num_fewshot"]
+    with pytest.raises(ValueError, match="different benchmark settings"):
+        compare_eval_reports(source, converted)
+    source["evaluation"]["chat_num_fewshot"] = 4
+    with pytest.raises(ValueError, match="different benchmark settings"):
+        compare_eval_reports(source, converted)
+
+
+_SCRIPTS = Path(__file__).resolve().parents[1] / "examples/qwen3_5/scripts"
+_CONVERT_CMD = [
+    "bash", _SCRIPTS / "convert_qwen35.sh", "--source", "/src", "--output", "/out",
+    "--train-tokens", "/train.bin", "--val-tokens", "/val.bin",
+]
+_EVAL_CMD = ["bash", _SCRIPTS / "eval_qwen35.sh", "--source", "/src", "--output", "/eval"]
+_ALL_SUITES = ["MMLU", "MMLU-Pro", "GSM8K", "MATH-500", "HumanEval", "MBPP"]
+
+
+def _dry_run(command, model, *args):
+    output = subprocess.check_output(
+        [*command, "--model", model, "--dry-run", *args], text=True, timeout=10,
+    )
+    return [shlex.split(line) for line in output.splitlines()]
+
+
 @pytest.mark.parametrize(
-    ("model", "batch_size", "grad_ckpt", "far", "polish"),
+    ("model", "global_batch", "batch_size", "grad_ckpt", "steps", "interval"),
     [
-        ("2b", 2, False, (200, 100), (200, 100)),
-        ("35b-a3b", 1, True, (100, 50), (100, 50)),
-        ("27b", 1, True, (60, 60), (40, 40)),
+        ("2b", 16, 2, False, 300, 150),
+        ("35b-a3b", 8, 1, True, 160, 80),
+        ("27b", 8, 1, True, 50, 50),
     ],
 )
-def test_conversion_launch_script(model, batch_size, grad_ckpt, far, polish, skip_polish):
-    script = Path(__file__).resolve().parents[1] / "examples/qwen3_5/scripts/convert_qwen35.sh"
-    output = subprocess.check_output(
-        [
-            "bash", str(script),
-            "--model", model,
-            "--source", "/src",
-            "--output", "/out",
-            "--train-tokens", "/train.bin",
-            "--val-tokens", "/val.bin",
-            "--dry-run",
-            *(["--skip-polish"] if skip_polish else []),
-        ],
-        text=True, timeout=10,
-    )
-    init, *alignment, link = map(shlex.split, output.splitlines())
+def test_conversion_launch_script(model, global_batch, batch_size, grad_ckpt, steps, interval):
+    init, far, link = _dry_run(_CONVERT_CMD, model)
     assert init[:8] == [
         "uv", "run", "--no-sync", "python", "-m", "examples.qwen3_5.convert",
         "/src", "/out/step1_3",
     ]
     for flag, value in {
-        "--mode": "init_only", "--context-length": "4096", "--gqa-local-window": "512",
-        "--gqa-sink-tokens": "4", "--gqa-far-agqa-rank": "64",
+        "--mode": "init_only", "--device": "cuda:0",
+        "--gqa-local-window": "1024", "--gqa-sink-tokens": "4",
+        "--gqa-far-agqa-rank": "128", "--gqa-far-q-rank": "128",
+        "--gqa-far-readout-rank": "32", "--gqa-far-salience-slots": "384",
+        "--calibration-tokens": "/train.bin", "--calibration-count": "32",
+        "--context-length": "4096", "--math-calibration-sequences": "32",
+        "--min-gqa-recall": "0.9",
     }.items():
         assert init[init.index(flag) + 1] == value
-    assert {"--keep-gdn", "--gqa-qk-norm", "--gqa-rope"} <= set(init)
+    assert {
+        "--keep-gdn", "--gqa-qk-norm", "--gqa-rope", "--gqa-far-write-gate",
+        "--gqa-far-eviction-only", "--gqa-far-router-stats", "--gqa-far-positive-bank",
+        "--no-gqa-far-rope", "--no-gqa-far-shortcut",
+    } <= set(init)
+    assert "--calibrate-positive-bank" not in init
 
-    if skip_polish and model == "27b":
-        far = (80, 60)
-    stages = [("step1_3", "aligned-4096-far", far, "3e-4", "0.0", "0.3")]
-    if not skip_polish:
-        stages.append(("aligned-4096-far", "aligned-4096-polish", polish, "1e-4", "0.10", "0.2"))
-    for cmd, (previous, stage, (steps, interval), lr, proj, gqa_decay) in zip(
-        alignment, stages, strict=True,
-    ):
-        assert cmd[:9] == [
-            "uv", "run", "--no-sync", "torchrun", "--nproc_per_node=8", "--master_port=29501",
-            "-m", "examples.qwen3_5.convert", "/src",
-        ]
-        assert cmd[9] == f"/out/{stage}"
-        assert ("--global-kl-gradient-checkpointing" in cmd) is grad_ckpt
-        for flag, value in {
-            "--global-kl-from": f"/out/{previous}",
-            "--context-length": "4096",
-            "--global-kl-steps": str(steps),
-            "--global-kl-validation-interval": str(interval),
-            "--global-kl-first-validation-step": str(interval),
-            "--global-kl-batch-size": str(batch_size),
-            "--global-kl-grad-accum-steps": str(16 // (8 * batch_size)),
-            "--global-kl-lr": lr,
-            "--global-kl-projection-lr-scale": proj,
-            "--global-kl-decay-lr-scale": "0.075",
-            "--global-kl-gqa-decay-lr-scale": gqa_decay,
-            "--global-kl-gdn-lr-scale": "0.0",
-            "--global-kl-hidden-weight": "0.25",
-            "--min-gqa-recall": "0.9",
-        }.items():
-            assert cmd[cmd.index(flag) + 1] == value
-    assert link == ["ln", "-sfnT", stages[-1][1], "/out/final"]
+    assert far[:10] == [
+        "uv", "run", "--no-sync", "torchrun", "--nproc_per_node=8", "--master_port=29501",
+        "-m", "examples.qwen3_5.convert", "/src", "/out/aligned-8192-pisa",
+    ]
+    assert {"--keep-gdn", "--calibrate-positive-bank"} <= set(far)
+    assert ("--global-kl-gradient-checkpointing" in far) is grad_ckpt
+    for flag, value in {
+        "--global-kl-from": "/out/step1_3",
+        "--positive-bank-calibration-seqs": "32",
+        "--device": "cuda",
+        "--calibration-tokens": "/train.bin",
+        "--context-length": "8192",
+        "--global-kl-validation-tokens": "/val.bin",
+        "--global-kl-validation-context-length": "8192",
+        "--global-kl-steps": str(steps),
+        "--global-kl-validation-interval": str(interval),
+        "--global-kl-first-validation-step": str(interval),
+        "--global-kl-batch-size": str(batch_size),
+        "--global-kl-grad-accum-steps": str(global_batch // (8 * batch_size)),
+        "--global-kl-lr": "1.5e-3",
+        "--global-kl-projection-lr-scale": "0.0",
+        "--global-kl-decay-lr-scale": "0.075",
+        "--global-kl-gqa-decay-lr-scale": "0.3",
+        "--global-kl-gdn-lr-scale": "0.0",
+        "--global-kl-hidden-weight": "0.25",
+        "--global-kl-far-weight": "0.25",
+        "--global-kl-pos-aux-weight": "0.25",
+        "--global-kl-logit-chunk-size": "1024",
+        "--min-gqa-recall": "0.9",
+    }.items():
+        assert far[far.index(flag) + 1] == value
+    assert link == ["ln", "-sfnT", "aligned-8192-pisa", "/out/final"]
+    assert _dry_run(_CONVERT_CMD, model, "--stage", "far") == [far, link]
+
+
+def test_conversion_launch_stage_overrides():
+    init, = _dry_run(
+        _CONVERT_CMD, "2b", "--stage", "step1_3", "--init-device", "cuda:3",
+        "--salience-slots", "256",
+    )
+    assert init[init.index("--device") + 1] == "cuda:3"
+    assert init[init.index("--gqa-far-salience-slots") + 1] == "256"
+
+    far, link = _dry_run(
+        _CONVERT_CMD, "27b", "--stage", "far", "--from", "/custom checkpoint",
+        "--nproc", "2", "--master-port", "29502",
+    )
+    assert far[4:6] == ["--nproc_per_node=2", "--master_port=29502"]
+    assert far[far.index("--global-kl-from") + 1] == "/custom checkpoint"
+    assert far[far.index("--global-kl-grad-accum-steps") + 1] == "4"
+    assert "--calibrate-positive-bank" in far
+    assert far[far.index("--positive-bank-calibration-seqs") + 1] == "32"
+    assert link == ["ln", "-sfnT", "aligned-8192-pisa", "/out/final"]
 
 
 @pytest.mark.parametrize("mode", [None, "--thinking", "--no-thinking", "--chat"])
 @pytest.mark.parametrize(
     ("model", "batch_size", "gen_batch_size"),
-    [("2b", "16", "128"), ("35b-a3b", "4", "32"), ("27b", "4", "16")],
+    [("2b", "16", "128"), ("35b-a3b", "4", "32"), ("27b", "4", "32")],
 )
 def test_eval_launch_script(model, batch_size, gen_batch_size, mode):
     thinking = mode in (None, "--thinking")
-    script = Path(__file__).resolve().parents[1] / "examples/qwen3_5/scripts/eval_qwen35.sh"
-    output = subprocess.check_output(
-        [
-            "bash", str(script),
-            "--model", model,
-            "--source", "/src",
-            "--converted", "/conv",
-            "--output", "/eval",
-            "--dry-run",
-            *([mode] if mode else []),
-        ],
-        text=True, timeout=10,
-    )
-    cmd = shlex.split(output)
+    cmd, = _dry_run(_EVAL_CMD, model, "--converted", "/conv", *([mode] if mode else []))
+    assert cmd[:11] == [
+        "uv", "run", "--no-sync", "torchrun", "--nproc_per_node=8", "--master_port=29511",
+        "-m", "examples.qwen3_5.eval", "/src", "/conv", "/eval",
+    ]
     assert {"--apply-chat-template", "--confirm-run-code"} <= set(cmd)
+    assert "--num-fewshot" not in cmd
     for flag, value in {
         "--batch-size": batch_size, "--gen-batch-size": gen_batch_size, "--samples-per-suite": "0",
         "--context-length": "20480" if thinking else "8192",
         "--max-gen-toks": "16384" if thinking else "2048",
     }.items():
         assert cmd[cmd.index(flag) + 1] == value
-    bench_idx = cmd.index("--benchmarks")
-    assert cmd[bench_idx + 1 : bench_idx + 7] == [
-        "MMLU", "MMLU-Pro", "GSM8K", "MATH-500", "HumanEval", "MBPP",
-    ]
+    assert cmd[cmd.index("--benchmarks") + 1 : cmd.index("--samples-per-suite")] == _ALL_SUITES
     if thinking:
         assert "--enable-thinking" in cmd
         assert cmd[cmd.index("--gen-kwargs") + 1] == (
@@ -2482,6 +2527,87 @@ def test_eval_launch_script(model, batch_size, gen_batch_size, mode):
         )
     else:
         assert "--no-enable-thinking" in cmd and "--gen-kwargs" not in cmd
+
+
+@pytest.mark.parametrize(
+    ("spec", "suites"),
+    [
+        ("all", _ALL_SUITES),
+        ("math", ["GSM8K", "MATH-500"]),
+        ("mc-code", ["MMLU", "MMLU-Pro", "HumanEval", "MBPP"]),
+        ("MATH-500", ["MATH-500"]),
+        ("GSM8K,MATH-500", ["GSM8K", "MATH-500"]),
+        ("MMLU-Pro,MMLU", ["MMLU-Pro", "MMLU"]),
+        ("HumanEval", ["HumanEval"]),
+        ("MBPP,GSM8K", ["MBPP", "GSM8K"]),
+    ],
+)
+def test_eval_launch_suites(spec, suites):
+    cmd, = _dry_run(_EVAL_CMD, "2b", "--source-only", "--suites", spec, "--nproc", "1")
+    assert cmd[3:9] == ["python", "-m", "examples.qwen3_5.eval", "/src", "/src", "/eval"]
+    assert "--source-only" in cmd and "--apply-chat-template" in cmd
+    assert cmd[cmd.index("--benchmarks") + 1 : cmd.index("--samples-per-suite")] == suites
+    assert ("--confirm-run-code" in cmd) == bool({"HumanEval", "MBPP"}.intersection(suites))
+
+
+def test_eval_launch_overrides():
+    cmd, = _dry_run(
+        _EVAL_CMD, "35b-a3b", "--converted", "/conv", "--source-report", "/source_eval.json",
+        "--nproc", "4", "--master-port", "29512", "--batch-size", "3", "--gen-batch-size", "5",
+        "--samples", "10", "--context-length", "4096", "--max-gen-toks", "512",
+        "--gen-kwargs", "do_sample=True,temperature=0.2",
+    )
+    assert cmd[4:6] == ["--nproc_per_node=4", "--master_port=29512"]
+    for flag, value in {
+        "--source-report": "/source_eval.json", "--batch-size": "3", "--gen-batch-size": "5",
+        "--samples-per-suite": "10", "--context-length": "4096", "--max-gen-toks": "512",
+        "--gen-kwargs": "do_sample=True,temperature=0.2",
+    }.items():
+        assert cmd[cmd.index(flag) + 1] == value
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "error"),
+    [
+        (_CONVERT_CMD, ["--stage", "polish"], "invalid --stage"),
+        (_CONVERT_CMD, ["--skip-polish"], "Unknown argument"),
+        (_CONVERT_CMD, ["--agqa-rank", "64"], "Unknown argument"),
+        (_CONVERT_CMD, ["--from", "/other"], "--from requires --stage far"),
+        (_CONVERT_CMD, ["--nproc", "3"], "must be divisible"),
+        (_EVAL_CMD, ["--source-only", "--suites", "GSM8K,unknown"], "unknown suite"),
+        (_EVAL_CMD, ["--source-only", "--suites", "C-Eval"], "unknown suite"),
+        (_EVAL_CMD, ["--source-only", "--suites", ""], "invalid --suites"),
+        (_EVAL_CMD, ["--source-only", "--suites", "MMLU,"], "invalid --suites"),
+    ],
+)
+def test_launch_rejects_invalid_options(command, args, error):
+    result = subprocess.run(
+        [*command, "--model", "2b", "--dry-run", *args], text=True, capture_output=True, timeout=10,
+    )
+    assert result.returncode == 2
+    assert error in result.stderr and not result.stdout
+
+
+@pytest.mark.parametrize(
+    ("script", "missing"),
+    [
+        ("convert", "--source"), ("convert", "--train-tokens"), ("convert", "--val-tokens"),
+        ("eval", "--source"), ("eval", "--converted"), ("eval", "--source-report"),
+    ],
+)
+def test_launch_rejects_missing_inputs(tmp_path, script, missing):
+    inputs = {"--source": tmp_path}
+    if script == "convert":
+        inputs.update({"--train-tokens": __file__, "--val-tokens": __file__})
+    else:
+        inputs.update({"--converted": tmp_path, "--source-report": __file__})
+    inputs[missing] = tmp_path / "missing"
+    cmd = ["bash", _SCRIPTS / f"{script}_qwen35.sh", "--model", "2b", "--output", tmp_path]
+    for flag, path in inputs.items():
+        cmd.extend([flag, path])
+    result = subprocess.run(cmd, text=True, capture_output=True, timeout=10)
+    assert result.returncode == 2
+    assert str(inputs[missing]) in result.stderr
 
 
 def test_assign_optimizer_owners_balances_memory_and_keeps_group_zero_on_rank_zero():
