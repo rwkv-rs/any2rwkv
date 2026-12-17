@@ -223,7 +223,9 @@ def run_lm_eval(
             wrapper._model_generate = generate_with_prefill
 
         eval_options = dict(
-            kwargs, num_fewshot=num_fewshot, apply_chat_template=chat,
+            kwargs,
+            num_fewshot=0 if (chat and num_fewshot is None) else num_fewshot,
+            apply_chat_template=chat,
             fewshot_as_multiturn=chat and fewshot_as_multiturn,
         )
         if gen_kwargs is not None and (

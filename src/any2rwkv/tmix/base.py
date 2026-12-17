@@ -449,7 +449,8 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 with torch.set_grad_enabled(torch.is_grad_enabled() and local_grad):
                     local = self._local_attention(q, k, v, pos, mask, previous)
             alpha = self.far_router(hidden.to(self.far_router.weight)).float().sigmoid()
-            alpha = (alpha * (pos >= self.local_window).unsqueeze(-1)).unsqueeze(-1)
+            far_active = (pos >= self.local_window + self.sink_tokens).unsqueeze(-1)
+            alpha = (alpha * far_active).unsqueeze(-1)
             far = (1 - alpha) * local + alpha * far
         out = self.o_proj((far.flatten(-2) * gate.float()).to(self.o_proj.weight))
         if cache is not None:

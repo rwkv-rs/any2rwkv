@@ -1608,6 +1608,7 @@ def test_evaluation_uses_native_likelihood_and_generation(
         chat_group = chat and names != mc_tasks
         thinking_group = chat_group and thinking and names == (gen_task,)
         assert apply_chat_template is fewshot_as_multiturn is chat_group
+        assert options["num_fewshot"] == (0 if chat_group else None)
         assert model["max_length"] == 64 and model["device"] == "cpu"
         assert model["batch_size"] == (4 if chat_group else 2)
         if chat_group:

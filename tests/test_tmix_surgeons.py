@@ -386,9 +386,9 @@ def test_gqa_frontend_preserves_exact_prefix_and_shared_projections():
     target = spec.target
 
     positions = torch.arange(hidden.shape[1])[None].expand(len(hidden), -1)
-    expected = exact_gqa_attention(source, hidden[:, :16], position_ids=positions[:, :16])
+    expected = exact_gqa_attention(source, hidden[:, :20], position_ids=positions[:, :20])
     actual, _ = rwkv_forward(target, hidden, position_ids=positions)
-    torch.testing.assert_close(actual[:, :16], expected, atol=1e-5, rtol=0)
+    torch.testing.assert_close(actual[:, :20], expected, atol=1e-5, rtol=0)
     for name in ("r", "k", "v", "g"):
         assert getattr(target, f"x_{name}").count_nonzero() == 0
     for name in ("q_norm", "k_norm"):
