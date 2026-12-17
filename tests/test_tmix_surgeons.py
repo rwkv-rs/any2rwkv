@@ -372,6 +372,107 @@ def _gqa():
     ).eval()
 
 
+@pytest.mark.parametrize("eviction", [False, True])
+def test_far_retrieval_zero_init_and_first_gradients(eviction):
+    torch.manual_seed(73)
+    source = _gqa()
+    hidden = torch.randn(4, 24, source.config.hidden_size)
+    frontend = {
+        "local_window": 8, "sink_tokens": 2, "qk_norm": True,
+        "rope_config": source.config.to_dict(), "far_eviction_only": eviction,
+        "far_shortcut": False,
+    }
+    baseline = GQA2RWKVSurgeon(frontend_kwargs=frontend, dynamic_init=False)
+    reference = baseline.step0_load_architecture(source)
+    baseline.step1_math_init(source, reference, hidden)
+    surgeon = GQA2RWKVSurgeon(frontend_kwargs=frontend | {
+        "far_q_rank": 8, "far_write_gate": True, "far_router_stats": True,
+    }, dynamic_init=False)
+    spec = surgeon.step0_load_architecture(source)
+    target = spec.target
+    initial_down = target.far_q_down.detach().clone()
+    surgeon.step1_math_init(source, spec, hidden)
+    assert initial_down.shape == (2, 256, 8) and torch.equal(target.far_q_down, initial_down)
+    params = (target.far_q_up, target.far_write_gate.weight, target.far_write_gate.bias,
+              target.far_router_stats)
+    assert all(p.count_nonzero() == 0 for p in params)
+    actual, first = target(hidden)
+    with torch.no_grad():
+        expected, expected_first = reference.target(hidden)
+    assert torch.equal(actual, expected) and torch.equal(first, expected_first)
+    actual.square().mean().backward()
+    for p in params:
+        assert p.grad.isfinite().all() and p.grad.count_nonzero() > 0
+    assert (target.far_router_stats.grad.abs().sum(0) > 0).all()
+
+
+@pytest.mark.parametrize("far_rope", [True, False])
+@torch.no_grad()
+def test_far_query_and_write_gate_preserve_local_and_erase(far_rope):
+    torch.manual_seed(57)
+    source = _gqa()
+    target = GQA2RWKVSurgeon(frontend_kwargs={
+        "local_window": 4, "qk_norm": True, "rope_config": source.config.to_dict(),
+        "far_rope": far_rope, "far_q_rank": 8, "far_write_gate": True,
+    }).step0_load_architecture(source).target
+    initialize_controls(target)
+    hidden = torch.randn(2, 11, 32)
+    pos = torch.arange(hidden.size(1))[None]
+    baseline, _, _, local_q, local_k, *_ = target._frontend_inputs(hidden, pos, None)
+    target.far_q_up.normal_(std=0.2)
+    target.far_write_gate.weight.normal_(std=0.2)
+    target.far_write_gate.bias.normal_()
+    inputs, _, _, q, k, *_ = target._frontend_inputs(hidden, pos, None)
+    assert torch.equal(q, local_q) and torch.equal(k, local_k)
+    for index in (1, 3, 4, 5):
+        assert torch.equal(inputs[index], baseline[index])
+    query = target.q_norm(target.r_proj(hidden).unflatten(-1, (2, 256)))
+    adapted = torch.stack([
+        head + F.silu(head @ down) @ up
+        for head, down, up in zip(query.unbind(2), target.far_q_down, target.far_q_up, strict=True)
+    ], dim=2)
+    if far_rope:
+        rotary = target.rotary(hidden, pos)
+        assert rotary[0].size(-1) == 64
+        adapted, _ = apply_rotary_pos_emb(adapted, k, *rotary, unsqueeze_dim=2)
+    torch.testing.assert_close(inputs[0], adapted.flatten(-2))
+    ctrl = torch.cat(((hidden @ target.w1).tanh(), hidden @ target.a1), dim=-1)
+    omega = 2 * target.far_write_gate(ctrl).sigmoid()
+    torch.testing.assert_close(inputs[2], baseline[2] * omega.repeat_interleave(256, dim=-1))
+
+
+@torch.no_grad()
+def test_far_router_statistics_match_masked_attention_and_raw_read():
+    torch.manual_seed(93)
+    target = HybridFrontendRwkvAttention(
+        RwkvConfig(hidden_size=128, head_size=64), 0, local_window=3, sink_tokens=1,
+        num_kv_heads=1, far_eviction_only=True, far_shortcut=False, far_router_stats=True,
+    )
+    initialize_controls(target)
+    target.far_router_stats.normal_()
+    hidden = torch.randn(2, 9, 128)
+    pos = torch.arange(9).expand(2, -1)
+    mask = pos < torch.tensor([[9], [6]])
+    inputs, gate, _, q, k, v, *_ = target._frontend_inputs(hidden, pos, None)
+    local, log_z = target._local_attention(q, k, v, pos, mask, None)
+    scores = torch.einsum("bthd,bsd->bths", q, k.squeeze(2)) / 8
+    delta = pos[:, :, None] - pos[:, None, :]
+    valid = (delta >= 0) & ((delta < 3) | (pos[:, None, :] == 0))
+    expected = scores.masked_fill(~valid[:, :, None], -torch.inf).logsumexp(-1)
+    torch.testing.assert_close(log_z, expected.masked_fill(~mask.unsqueeze(-1), 0))
+
+    raw, _ = target._scan(inputs, hidden, mask=mask)
+    far = target.g_norm(raw.flatten(0, 1).flatten(1)).reshape_as(local)
+    z, n, r = target.far_router_stats.unbind(-1)
+    logits = z * expected + n * (pos - 3).clamp_min(0).float().log1p().unsqueeze(-1)
+    logits += r * (raw.square().mean(-1) + 1e-6).sqrt().log1p()
+    alpha = logits.sigmoid() * (pos >= 4).unsqueeze(-1)
+    mixed = local.lerp(far, alpha.unsqueeze(-1))
+    output = target.o_proj(mixed.flatten(-2) * gate)
+    actual = target(hidden, attention_mask=mask)[0]
+    torch.testing.assert_close(actual, output.masked_fill(~mask.unsqueeze(-1), 0))
+
+
 @pytest.mark.parametrize("far_rope", [True, False])
 @torch.no_grad()
 def test_eviction_only_scan_writes_exact_complement(far_rope):
@@ -927,6 +1028,25 @@ def test_recall_probe_distinguishes_retrieval_from_a_collapsed_key():
     result = evaluate_gqa_recall(target, (16,))
     assert result["recall_16_hit_at_1"] == 0
     assert result["teacher_recall_16_hit_at_1"] == 1
+
+
+@torch.no_grad()
+def test_recall_probe_uses_far_query_and_write_gate():
+    target = HybridFrontendRwkvAttention(
+        RwkvConfig(hidden_size=64, head_size=64), 0,
+        far_q_rank=8, far_write_gate=True, far_shortcut=False,
+    )
+    initialize_controls(target)
+    target.r_proj.weight.copy_(torch.eye(64))
+    target.k_proj.weight.copy_(torch.eye(64))
+    assert evaluate_gqa_recall(target, (16,))["recall_16_hit_at_1"] == 1
+    target.far_write_gate.bias.fill_(-100)
+    assert evaluate_gqa_recall(target, (16,))["recall_16_hit_at_1"] == 0
+    target.far_write_gate.bias.zero_()
+    # Reverse the read direction for the probe's head-zero code.
+    target.far_q_down[0, 3, 0] = 1
+    target.far_q_up[0, 0, 3] = -3
+    assert evaluate_gqa_recall(target, (16,))["recall_16_hit_at_1"] == 0
 
 
 def test_sparse_to_dense_to_rwkv():

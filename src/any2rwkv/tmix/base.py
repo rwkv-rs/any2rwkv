@@ -145,9 +145,12 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         local_window: int = 0, sink_tokens: int = 0, attn_scaling: float | None = None,
         norm_eps: float = 1e-6, num_kv_heads: int | None = None, far_agqa_rank: int = 0,
         far_eviction_only: bool = False, far_rope: bool = True, far_shortcut: bool = True,
+        far_q_rank: int = 0, far_write_gate: bool = False, far_router_stats: bool = False,
     ):
         if far_agqa_rank < 0:
             raise ValueError("far_agqa_rank must be nonnegative")
+        if far_q_rank < 0:
+            raise ValueError("far_q_rank must be nonnegative")
         super().__init__(config, layer_idx)
         self.num_kv_heads = self.num_heads if num_kv_heads is None else num_kv_heads
         if self.num_kv_heads <= 0 or self.num_heads % self.num_kv_heads:
@@ -170,6 +173,10 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         self.far_shortcut = far_shortcut
         self.attn_scaling = self.head_size ** -0.5 if attn_scaling is None else attn_scaling
         self.far_router = nn.Linear(self.hidden_size, self.num_heads) if local_window else None
+        self.far_router_stats = (
+            nn.Parameter(torch.zeros(self.num_heads, 3)) if far_router_stats and local_window
+            else None
+        )
         self.far_agqa_rank = far_agqa_rank if self.kv_groups > 1 else 0
         if self.far_agqa_rank:
             self.far_k_down = nn.Linear(kv_width, far_agqa_rank, bias=False)
@@ -177,6 +184,25 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             self.far_v_down = nn.Linear(kv_width, far_agqa_rank, bias=False)
             self.far_v_up = nn.Linear(far_agqa_rank, self.tmix_hidden_size, bias=False)
             self._initialize_far_agqa()
+        self.far_q_rank = far_q_rank
+        if far_q_rank:
+            self.far_q_down = nn.Parameter(torch.empty(self.num_heads, self.head_size, far_q_rank))
+            self.far_q_up = nn.Parameter(torch.zeros(self.num_heads, far_q_rank, self.head_size))
+            self._initialize_far_q()
+        self.far_write_gate = None
+        if far_write_gate:
+            self.far_write_gate = nn.Linear(self.w1.shape[1] + self.a1.shape[1], self.num_heads)
+            nn.init.zeros_(self.far_write_gate.weight)
+            nn.init.zeros_(self.far_write_gate.bias)
+
+    @torch.no_grad()
+    def _initialize_far_q(self):
+        generator = torch.Generator(device="cpu").manual_seed(0)
+        weight = torch.randn(
+            self.far_q_down.shape, generator=generator, device="cpu", dtype=torch.float32,
+        )
+        self.far_q_down.copy_(weight * 0.01)
+        nn.init.zeros_(self.far_q_up)
 
     @torch.no_grad()
     def _initialize_far_agqa(self):
@@ -188,6 +214,13 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             )
             down.weight.copy_(weight * 0.01)
             nn.init.zeros_(up.weight)
+
+    def _far_query(self, q):
+        if not self.far_q_rank:
+            return q
+        q_f = q.to(self.far_q_down.dtype)
+        h = F.silu(torch.einsum("bthd,hdr->bthr", q_f, self.far_q_down))
+        return q + torch.einsum("bthr,hrd->bthd", h, self.far_q_up).to(q.dtype)
 
     def _far_key(self, key):
         key_rwkv = key.repeat_interleave(self.kv_groups, dim=-2) if self.kv_groups > 1 else key
@@ -223,20 +256,31 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         self.rotary.original_inv_freq = original.to(device=self.rotary.original_inv_freq.device)
         return self
 
+    @staticmethod
+    def _far_rotary(x, rotary):
+        cos, sin = rotary
+        dim = cos.shape[-1]
+        rotated = x[..., :dim] * cos.unsqueeze(2) + rotate_half(x[..., :dim]) * sin.unsqueeze(2)
+        return torch.cat((rotated, x[..., dim:]), dim=-1)
+
+    def _gate_write(self, write, w_lr, a_lr):
+        if self.far_write_gate is None:
+            return write
+        ctrl = torch.cat((w_lr, a_lr), dim=-1).to(self.far_write_gate.weight.dtype)
+        omega = 2.0 * self.far_write_gate(ctrl).float().sigmoid()
+        return write * omega.unsqueeze(-1)
+
     def _write_inputs(self, key, value, w_lr, a_lr, rotary, dtype):
         # AGQA operates before rotation, including when reconstructing an evicted key.
         key = self._far_key(key)
         if rotary is not None:
-            cos, sin = rotary
-            dim = cos.shape[-1]
-            rotated = key[..., :dim] * cos.unsqueeze(2)
-            rotated = rotated + rotate_half(key[..., :dim]) * sin.unsqueeze(2)
-            key = torch.cat((rotated, key[..., dim:]), dim=-1)
+            key = self._far_rotary(key, rotary)
         shape = (self.num_heads, self.head_size)
         decay, rate = self._controls(w_lr, a_lr)
         direction = F.normalize(key.float() * self.k_k.float().reshape(shape), dim=-1)
         rate = rate.unflatten(-1, shape)
         write = key.float() * (1 + (rate - 1) * self.k_a.float().reshape(shape))
+        write = self._gate_write(write, w_lr, a_lr)
         return tuple(t.to(dtype) for t in (
             decay, write.flatten(-2), value, -direction.flatten(-2), (direction * rate).flatten(-2),
         ))
@@ -284,13 +328,13 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         q, key = q.unflatten(-1, shape), key.unflatten(-1, kv_shape)
         if self.q_norm is not None:
             q, key = self.q_norm(q), self.k_norm(key)
-        q_far, key_far = q, key
+        q_far, key_far = self._far_query(q), key
         far_rotary = None
         if self.rotary is not None:
             rotary = self.rotary(hidden, pos)
             q, key = apply_rotary_pos_emb(q, key, *rotary, unsqueeze_dim=2)
             if self.far_rope:
-                q_far = q
+                q_far = self._far_rotary(q_far, rotary) if self.far_q_rank else q
                 if self.far_agqa_rank:
                     far_rotary = rotary
                 else:
@@ -362,6 +406,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         key_pos = pos if mask is None else pos.masked_fill(~mask, -1)
         indices = torch.arange(length, device=q.device)
         chunks = []
+        normalizers = []
         size = min(256, window)
         with torch.autocast(device_type=q.device.type, enabled=False):
             for start in range(0, length, size):
@@ -388,11 +433,19 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 score = (score * self.attn_scaling).masked_fill(~valid[:, None, None], -torch.inf)
                 if mask is not None:
                     score = score.masked_fill(~mask[:, None, None, start:end, None], 0)
+                if self.far_router_stats is not None:
+                    normalizers.append(score.logsumexp(dim=-1))
                 chunk = (
                     score.softmax(-1).flatten(2, 3) @ torch.cat(values, dim=2)
                 ).unflatten(2, (self.kv_groups, end - start))
                 chunks.append(chunk)
-        return torch.cat(chunks, dim=3).flatten(1, 2).transpose(1, 2)
+        local = torch.cat(chunks, dim=3).flatten(1, 2).transpose(1, 2)
+        log_z_l = None
+        if self.far_router_stats is not None:
+            log_z_l = torch.cat(normalizers, dim=3).flatten(1, 2).transpose(1, 2)
+            if mask is not None:
+                log_z_l = log_z_l.masked_fill(~mask.unsqueeze(-1), 0)
+        return local, log_z_l
 
     def _update_frontend_state_step(self, k, v, previous, controls):
         """O(1) in-place single-token ring and sink update for inference decode."""
@@ -447,11 +500,11 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 (state.sink_pos >= 0) & (state.sink_pos <= row_pos[:, None] - self.local_window)
             )
             sink_score = sink_score.masked_fill(~sink_valid[:, None, None, :], -torch.inf)
-            probs = torch.cat((sink_score, win_score), dim=-1).softmax(-1)
-            sink_w = probs[..., : self.sink_tokens].to(dtype)
-            win_w = probs[..., self.sink_tokens :].to(dtype)
+            score = torch.cat((sink_score, win_score), dim=-1)
         else:
-            win_w = win_score.softmax(-1).to(dtype)
+            score = win_score
+        probs = score.softmax(-1)
+        win_w = probs[..., self.sink_tokens :].to(dtype)
         if precise:
             # Split probabilities into two BF16 rows for a single grouped matmul.
             high = win_w.bfloat16()
@@ -464,8 +517,20 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         else:
             local = win_w @ state.win_v.to(dtype)
         if self.sink_tokens:
+            sink_w = probs[..., : self.sink_tokens].to(dtype)
             local = sink_w @ state.sink_v.to(dtype) + local
-        return local.float().flatten(1, 2).unsqueeze(1)
+        log_z_l = None
+        if self.far_router_stats is not None:
+            log_z_l = score.logsumexp(dim=-1).flatten(1, 2).unsqueeze(1)
+        return local.float().flatten(1, 2).unsqueeze(1), log_z_l
+
+    def _router_stat_logits(self, log_z_l, pos, raw):
+        far_n = (pos - self.local_window - self.sink_tokens + 1).clamp_min(0)
+        log_far_n = far_n.float().log1p().unsqueeze(-1).expand_as(log_z_l)
+        read = raw.float().reshape(*log_z_l.shape, self.head_size)
+        log_read_rms = read.square().mean(dim=-1).add(1e-6).sqrt().log1p()
+        stats = torch.stack((log_z_l, log_far_n, log_read_rms), dim=-1)
+        return (stats * self.far_router_stats).sum(dim=-1)
 
     def _next_frontend_state(self, k, v, row_pos, count, previous, controls):
         end = row_pos + count
@@ -553,14 +618,17 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         if self.local_window:
             if step_fast:
                 self._update_frontend_state_step(k, v, previous, controls)
-                local = self._local_attention_step(q, previous)
+                local, log_z_l = self._local_attention_step(q, previous)
             else:
                 local_grad = q.requires_grad or k.requires_grad or v.requires_grad
                 if previous is not None:
                     local_grad = local_grad or any(tensor.requires_grad for tensor in previous)
                 with torch.set_grad_enabled(torch.is_grad_enabled() and local_grad):
-                    local = self._local_attention(q, k, v, pos, mask, previous)
-            alpha = self.far_router(hidden.to(self.far_router.weight)).float().sigmoid()
+                    local, log_z_l = self._local_attention(q, k, v, pos, mask, previous)
+            router_logits = self.far_router(hidden.to(self.far_router.weight)).float()
+            if self.far_router_stats is not None:
+                router_logits = router_logits + self._router_stat_logits(log_z_l, pos, raw)
+            alpha = router_logits.sigmoid()
             far_active = (pos >= self.local_window + self.sink_tokens).unsqueeze(-1)
             alpha = (alpha * far_active).unsqueeze(-1)
             far = (1 - alpha) * local + alpha * far
@@ -849,8 +917,11 @@ def initialize_controls(target: RwkvAttention):
                 torch.randn(target.v1.shape, generator=generator, device="cpu", dtype=torch.float32)
                 * 0.01
             )
-        if isinstance(target, HybridFrontendRwkvAttention) and target.far_agqa_rank:
-            target._initialize_far_agqa()
+        if isinstance(target, HybridFrontendRwkvAttention):
+            if target.far_agqa_rank:
+                target._initialize_far_agqa()
+            if target.far_q_rank:
+                target._initialize_far_q()
         if not getattr(target.g2, "_is_hf_initialized", False):
             target.g2[0].fill_(2)
     return assigned

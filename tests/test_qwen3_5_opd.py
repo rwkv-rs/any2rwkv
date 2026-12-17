@@ -67,12 +67,12 @@ def student():
     return model
 
 
-def _hybrid_student(source, *, eviction=False):
+def _hybrid_student(source, *, eviction=False, **kwargs):
     config = Qwen35RWKVConfig(
         source.config, keep_gdn=True, preserve_native_gdn_precision=True,
         gqa_qk_norm=True, gqa_rope=True, gqa_local_window=8, gqa_sink_tokens=4,
         gqa_far_agqa_rank=8, gqa_far_eviction_only=eviction,
-        gqa_far_rope=not eviction, gqa_far_shortcut=not eviction,
+        gqa_far_rope=not eviction, gqa_far_shortcut=not eviction, **kwargs,
     )
     model = Qwen35RWKVForCausalLM(config)
     model.model.embed_tokens = source.model.embed_tokens
@@ -745,7 +745,9 @@ def test_run_on_policy_gkd_rwkv_scope(
 def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_path, monkeypatch):
     torch.manual_seed(42)
     source = tiny_qwen(variant)
-    initial = modeling.apply_mixed_precision(_hybrid_student(source))
+    initial = modeling.apply_mixed_precision(_hybrid_student(
+        source, gqa_far_q_rank=8, gqa_far_write_gate=True, gqa_far_router_stats=True,
+    ))
     student_path, teacher_path = tmp_path / "student", tmp_path / "teacher"
     initial.save_pretrained(student_path)
     tokenizer.save_pretrained(student_path)
@@ -776,8 +778,12 @@ def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_pa
     before = load_file(student_path / "model.safetensors")
     after = load_file(output / "final" / "model.safetensors")
     assert before.keys() == after.keys()
-    changed_key = "model.layers.1.tmix.far_router.weight"
-    assert not torch.equal(before[changed_key], after[changed_key])
+    for name in (
+        "far_router.weight", "far_q_up", "far_write_gate.weight", "far_write_gate.bias",
+        "far_router_stats",
+    ):
+        key = f"model.layers.1.tmix.{name}"
+        assert not torch.equal(before[key], after[key]), name
     if scope == "all":
         pointers = {p.data_ptr() for p in teacher.parameters()}
         assert all(p.data_ptr() not in pointers for p in student.parameters())

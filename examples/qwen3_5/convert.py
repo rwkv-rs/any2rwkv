@@ -1232,6 +1232,9 @@ def convert_qwen35(
     gqa_far_eviction_only: bool = False,
     gqa_far_rope: bool = True,
     gqa_far_shortcut: bool = True,
+    gqa_far_q_rank: int = 0,
+    gqa_far_write_gate: bool = False,
+    gqa_far_router_stats: bool = False,
     gqa_static_init=False,
     global_kl_steps=0,
     global_kl_lr=DEFAULT_GLOBAL_KL_LR,
@@ -1273,6 +1276,9 @@ def convert_qwen35(
         gqa_far_eviction_only=gqa_far_eviction_only,
         gqa_far_rope=gqa_far_rope,
         gqa_far_shortcut=gqa_far_shortcut,
+        gqa_far_q_rank=gqa_far_q_rank,
+        gqa_far_write_gate=gqa_far_write_gate,
+        gqa_far_router_stats=gqa_far_router_stats,
     )
     frontend = config.gqa_frontend_kwargs()
     config.rwkv_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
@@ -1745,6 +1751,9 @@ def main():
     parser.add_argument("--gqa-far-eviction-only", action="store_true")
     parser.add_argument("--gqa-far-rope", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--gqa-far-shortcut", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--gqa-far-q-rank", type=int, default=0)
+    parser.add_argument("--gqa-far-write-gate", action="store_true")
+    parser.add_argument("--gqa-far-router-stats", action="store_true")
     parser.add_argument("--gqa-static-init", action="store_true",
                         help="Use static GQA decay and erase for the Stage 1 baseline")
     parser.add_argument("--decay-scale", type=float, default=8.0)
@@ -2011,6 +2020,9 @@ def _run_conversion(args, parser, rank):
         gqa_far_eviction_only=args.gqa_far_eviction_only,
         gqa_far_rope=args.gqa_far_rope,
         gqa_far_shortcut=args.gqa_far_shortcut,
+        gqa_far_q_rank=args.gqa_far_q_rank,
+        gqa_far_write_gate=args.gqa_far_write_gate,
+        gqa_far_router_stats=args.gqa_far_router_stats,
         gqa_static_init=args.gqa_static_init,
         global_kl_steps=args.global_kl_steps,
         global_kl_lr=args.global_kl_lr,
