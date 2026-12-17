@@ -30,6 +30,7 @@ from .base import (
     GaugeRwkvAttention,
     HybridFrontendRwkvAttention,
     TmixSurgeon,
+    _shift_inputs,
     absorb_output_residual,
     dplr_forward,
     dplr_scan,
@@ -457,9 +458,15 @@ def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
             inputs, gate, _, q, k, v, _, shortcut = target._frontend_inputs(batch, positions, first)
             raw, _ = target._scan(inputs, batch)
             group, rk, value, gate = _readout_inputs(target, raw, inputs[0], *shortcut, gate)
-            local = (target._local_attention(q, k, v, positions, None, None).flatten(-2)
-                     if router is not None else torch.zeros_like(expected))
-            yield (batch[:, use], group[:, use], None if rk is None else rk[:, use],
+            offset = None
+            if router is None:
+                local = torch.zeros_like(expected)
+            else:
+                local, log_z_l = target._local_attention(q, k, v, positions, None, None)
+                local = local.flatten(-2)
+                if target.far_router_stats is not None:
+                    offset = target._router_stat_logits(log_z_l, positions, raw)[:, use]
+            yield (batch[:, use], offset, group[:, use], None if rk is None else rk[:, use],
                    None if value is None else value[:, use], gate[:, use], local[:, use],
                    (expected[:, use] - local[:, use]) * gate[:, use])
 
@@ -468,10 +475,13 @@ def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
     energy = sum(F.linear(r, projection).square().sum() for *_, r in valid).clamp_min(1e-12)
 
     def equations(data):
-        for batch, group, rk, value, gate, local, residual in data:
+        for batch, offset, group, rk, value, gate, local, residual in data:
             scale = gate
             if router is not None:
-                alpha = router(batch.to(router.weight)).float().sigmoid()
+                logits = router(batch.to(router.weight)).float()
+                if offset is not None:
+                    logits = logits + offset
+                alpha = logits.sigmoid()
                 scale = gate * alpha.repeat_interleave(target.head_size, dim=-1)
             yield group, rk, value, scale, residual + scale * local
 
@@ -535,11 +545,14 @@ def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
         return before, mass_error, mass_error
 
     def router_rows():
-        for batch, group, rk, value, gate, local, residual in train:
+        for batch, offset, group, rk, value, gate, local, residual in train:
             direction = (_boundary(target, group, rk, value) - local) * gate
             d, r = F.linear(direction, projection), F.linear(residual, projection)
             alpha = (d * r).sum(-1) / d.square().sum(-1).clamp_min(1e-12)
             logits = alpha.clamp(1e-4, 1 - 1e-4).logit().reshape(-1, 1)
+            if offset is not None:
+                # The fitted logit is shared across heads. Keep learned stat weights fixed.
+                logits = logits - offset.mean(-1).reshape(-1, 1)
             weight = r.norm(dim=-1).reshape(-1, 1)
             design = F.pad(batch.flatten(0, 1).float(), (1, 0), value=1)
             yield design * weight, logits * weight
@@ -1161,6 +1174,7 @@ def evaluate_gqa_recall(
 ):
     """Probe deterministic feature-space retrieval with live decay, erase and readout."""
     attn = getattr(target, "canonical", target)
+    hybrid = isinstance(attn, HybridFrontendRwkvAttention)
     device, width, heads = attn.w0.device, attn.head_size, attn.num_heads
     metrics = {}
     read_weights = attn.r_proj.weight.float().reshape(heads, width, -1)
@@ -1192,13 +1206,24 @@ def evaluate_gqa_recall(
         controls = torch.randn(
             1, length, attn.hidden_size, generator=torch.Generator().manual_seed(4096 + distance)
         ).to(device=device, dtype=attn.r_proj.weight.dtype)
-        _, logits, _, _, _, _, gate, _ = prepare_wkv(attn, controls, None)
+        if hybrid:
+            # Apply the live query and write adaptations to the probe's synthetic codes.
+            q = attn._far_query(q)
+            _, w_lr, _, _, a_lr, gate, _, _ = attn._project_wkv(
+                *_shift_inputs(attn, controls, None), None,
+            )
+            logits = (w_lr @ attn.w2).to(controls.dtype)
+            gate = gate.to(controls.dtype)
+        else:
+            _, logits, _, _, _, _, gate, _ = prepare_wkv(attn, controls, None)
         rate = (
             attn.a0.flatten().float() + (controls.to(attn.a1.dtype) @ attn.a1 @ attn.a2).float()
         ).sigmoid()
         direction = F.normalize(k * attn.k_k.float().reshape(heads, width), dim=-1)
         rate = rate.reshape_as(k)
         k = k * (1 + (rate - 1) * attn.k_a.float().reshape(heads, width))
+        if hybrid:
+            k = attn._gate_write(k, w_lr, a_lr)
         decay_bias = attn.w0.flatten()
         left, right = -direction, direction * rate
         if use_flash:
@@ -1231,7 +1256,7 @@ def evaluate_gqa_recall(
             raw[:, -1].flatten(-2).to(attn.g_norm.weight)
         ).reshape(1, heads, width).float()
         shortcut = 0
-        if not isinstance(attn, HybridFrontendRwkvAttention) or attn.far_shortcut:
+        if not hybrid or attn.far_shortcut:
             shortcut = (q[:, -1] * k[:, -1] * r_k).sum(-1, keepdim=True) * v[:, -1]
         recalled = (norm + shortcut) * gate[:, -1].reshape_as(norm)
         hit = recalled[..., 0] > recalled[..., 1:].amax(-1)

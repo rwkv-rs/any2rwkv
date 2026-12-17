@@ -65,11 +65,12 @@ def _mixed_precision_dtype(name, compute_dtype, *, preserve_native_gdn_precision
     *_, parent, leaf = name.split(".") if "." in name else ("", name)
     if parent in (
         "input_layernorm", "post_attention_layernorm", "g_norm", "q_norm", "k_norm", "far_router",
-        "far_k_down", "far_k_up", "far_v_down", "far_v_up",
+        "far_k_down", "far_k_up", "far_v_down", "far_v_up", "far_write_gate",
     ) or name in ("model.norm.weight", "norm.weight"):
         return torch.float32
     if leaf.startswith("x_") or leaf in {
         "w0", "w1", "w2", "a0", "a1", "a2", "v0", "v1", "v2", "k_k", "k_a", "r_k", "r_scale",
+        "far_q_down", "far_q_up", "far_router_stats",
     }:
         return torch.float32
     return compute_dtype
@@ -119,6 +120,9 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         gqa_far_eviction_only: bool = False,
         gqa_far_rope: bool = True,
         gqa_far_shortcut: bool = True,
+        gqa_far_q_rank: int = 0,
+        gqa_far_write_gate: bool = False,
+        gqa_far_router_stats: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -137,10 +141,15 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.gqa_far_eviction_only = gqa_far_eviction_only
         self.gqa_far_rope = gqa_far_rope
         self.gqa_far_shortcut = gqa_far_shortcut
+        self.gqa_far_q_rank = gqa_far_q_rank
+        self.gqa_far_write_gate = gqa_far_write_gate
+        self.gqa_far_router_stats = gqa_far_router_stats
         if min(gqa_local_window, gqa_sink_tokens) < 0:
             raise ValueError("GQA window and sink sizes must be nonnegative")
         if gqa_far_agqa_rank < 0:
             raise ValueError("gqa_far_agqa_rank must be nonnegative")
+        if gqa_far_q_rank < 0:
+            raise ValueError("gqa_far_q_rank must be nonnegative")
         geometry = detect_variant(source_config)
         self.variant = geometry.kind if variant is None else variant
         self.vocab_size = source_config["vocab_size"]
@@ -256,6 +265,7 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             self.gqa_qk_norm or self.gqa_rope or self.gqa_local_window or self.gqa_sink_tokens
             or self.gqa_far_agqa_rank or self.gqa_far_eviction_only
             or not self.gqa_far_rope or not self.gqa_far_shortcut
+            or self.gqa_far_q_rank or self.gqa_far_write_gate or self.gqa_far_router_stats
         ):
             return {}
         # Default conversions retain the frontend fingerprint used by resumable checkpoints.
@@ -279,6 +289,12 @@ class Qwen35RWKVConfig(PreTrainedConfig):
                 far_rope=self.gqa_far_rope,
                 far_shortcut=self.gqa_far_shortcut,
             )
+        if self.gqa_far_q_rank:
+            frontend["far_q_rank"] = self.gqa_far_q_rank
+        if self.gqa_far_write_gate:
+            frontend["far_write_gate"] = True
+        if self.gqa_far_router_stats:
+            frontend["far_router_stats"] = True
         return frontend
 
     @classmethod
@@ -667,6 +683,13 @@ class _Qwen35RWKVPreTrainedModel(PreTrainedModel):
             initialize_controls(module)
         elif isinstance(module, (Qwen3_5RMSNorm, Qwen3_5MoeRMSNorm)):
             module.weight.zero_()
+        elif isinstance(module, (Qwen3_5GatedDeltaNet, Qwen3_5MoeGatedDeltaNet)):
+            module.dt_bias.fill_(1)
+            module.A_log.uniform_(0.01, 16).log_()
+        elif isinstance(module, Qwen3_5MoeExperts):
+            std = self.config.source_config.get("initializer_range", 0.02)
+            module.gate_up_proj.normal_(0.0, std)
+            module.down_proj.normal_(0.0, std)
 
 
 class Qwen35RWKVModel(_Qwen35RWKVPreTrainedModel):
