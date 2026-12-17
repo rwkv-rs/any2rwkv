@@ -1099,9 +1099,44 @@ def test_gkd_mini_batch_and_gdn_lr_scale(tokenizer, tmp_path, monkeypatch):
     history = opd.run_on_policy_gkd(
         student_path, teacher_path, train_data, tmp_path / "out",
         steps=1, batch_per_gpu=4, mini_batch_per_gpu=2, max_generate_length=3,
-        temperature=0, lr=1e-3, projection_lr_scale=0.0, gdn_lr_scale=0.05,
-        hidden_weight=0.25, train_scope="tmix", freeze_norms=True, device="cpu",
+        temperature=0, lr=1e-3, projection_lr_scale=0.0, decay_lr_scale=0.1, gdn_lr_scale=0.05,
+        hidden_weight=0.25, reverse_kl_weight=0.5, trim_loops=True,
+        train_scope="tmix", freeze_norms=True, device="cpu",
     )
     assert len(step_calls) == 2
-    assert sorted(g["initial_lr"] for g in captured_groups) == pytest.approx([5e-5, 1e-3])
+    assert sorted(g["initial_lr"] for g in captured_groups) == pytest.approx([5e-5, 1e-4, 1e-3])
     assert history[0]["gkd/on_policy_hidden_nmse"] > 0
+    assert history[0]["gkd/trimmed_rollout_rate"] == 0.0
+
+
+@pytest.mark.parametrize("reverse_kl_weight", [0.5, 1.0])
+def test_gkd_reverse_kl_matches_autograd(reverse_kl_weight):
+    torch.manual_seed(11)
+    t_hidden = torch.randn(5, 8)
+    s_hidden = torch.randn(5, 8, requires_grad=True)
+    t_weight = torch.randn(16, 8)
+    s_weight = torch.randn(16, 8, requires_grad=True)
+
+    kl, _, hidden_grad, head_grad = opd._gkd_token_kl(
+        t_hidden, s_hidden.detach(), t_weight, s_weight, chunk_size=2,
+        backward=True, reverse_kl_weight=reverse_kl_weight,
+    )
+    t_logp = F.linear(t_hidden, t_weight).log_softmax(-1)
+    s_logp = F.linear(s_hidden, s_weight).log_softmax(-1)
+    fwd = (t_logp.exp() * (t_logp - s_logp)).sum(dim=-1)
+    rev = (s_logp.exp() * (s_logp - t_logp)).sum(dim=-1)
+    mixed = (1.0 - reverse_kl_weight) * fwd + reverse_kl_weight * rev
+    ref_h, ref_w = torch.autograd.grad(mixed.sum(), (s_hidden, s_weight))
+    torch.testing.assert_close(kl, mixed.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(hidden_grad, ref_h, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(head_grad, ref_w, rtol=1e-5, atol=1e-5)
+
+
+def test_trim_repetition_loop():
+    clean = list(range(100))
+    assert opd._trim_repetition_loop(clean) == clean
+    prefix = list(range(50))
+    loop = list(range(100, 140))
+    assert opd._trim_repetition_loop(prefix + loop + loop + loop) == prefix + loop
+    short_loop = [7, 8, 9, 10]
+    assert opd._trim_repetition_loop(prefix + short_loop * 12) == prefix + short_loop

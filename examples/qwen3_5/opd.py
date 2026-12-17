@@ -689,6 +689,9 @@ _HYBRID_NATIVE_PARAMS = frozenset({
     "r_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight",
     "x_r", "x_k", "x_v", "x_g",
 })
+_RWKV_CONTROL_PARAMS = frozenset({
+    "w0", "w1", "w2", "a0", "a1", "a2", "k_k", "k_a", "r_k", "g_norm.weight", "g_norm.bias",
+})
 
 
 def _set_rwkv_trainable(model, *, freeze_norms=False, projection_lr_scale=1.0, include_gdn=False):
@@ -952,8 +955,23 @@ def _run_experiment(cfg, train_scope="all"):
     exp.run()
 
 
+def _trim_repetition_loop(tokens, *, block_size=32):
+    """Trim a rollout right before the first repeated n-gram block begins."""
+    if len(tokens) <= block_size:
+        return tokens
+    seen = set()
+    for pos in range(len(tokens) - block_size + 1):
+        block = tuple(tokens[pos : pos + block_size])
+        if block in seen:
+            return tokens[:pos]
+        seen.add(block)
+    return tokens
+
+
 @torch.no_grad()
-def _gkd_token_kl(t_hidden, s_hidden, t_weight, s_weight, chunk_size, *, backward=False):
+def _gkd_token_kl(
+    t_hidden, s_hidden, t_weight, s_weight, chunk_size, *, backward=False, reverse_kl_weight=0.0,
+):
     """Score every vocabulary entry and optionally differentiate the student LM head."""
     token_kl = s_hidden.new_empty(len(s_hidden), dtype=torch.float32)
     entropy = s_hidden.new_zeros(2, dtype=torch.float64)
@@ -966,17 +984,32 @@ def _gkd_token_kl(t_hidden, s_hidden, t_weight, s_weight, chunk_size, *, backwar
         t_logp = F.linear(t_chunk, t_weight).float().log_softmax(-1)
         s_logp = F.linear(s_chunk, s_weight).float().log_softmax(-1)
         t_prob = t_logp.exp()
-        token_kl[part] = t_logp.sub(s_logp).mul_(t_prob).sum(dim=-1)
-        if backward:
+        fwd_kl = (t_logp - s_logp).mul_(t_prob).sum(dim=-1)
+        if backward or reverse_kl_weight > 0.0:
             s_prob = s_logp.exp()
-            entropy[0] -= s_logp.mul_(s_prob).sum(dim=-1).sum(dtype=torch.float64)
-            entropy[1] -= t_logp.mul_(t_prob).sum(dim=-1).sum(dtype=torch.float64)
-            grad_logits = s_prob.sub_(t_prob).to(s_weight.dtype)
+        if reverse_kl_weight > 0.0:
+            log_ratio = s_logp - t_logp
+            rev_kl = (log_ratio * s_prob).sum(dim=-1)
+            token_kl[part] = (1.0 - reverse_kl_weight) * fwd_kl + reverse_kl_weight * rev_kl
+        else:
+            token_kl[part] = fwd_kl
+        if backward:
+            entropy[0] -= (s_logp * s_prob).sum(dim=-1).sum(dtype=torch.float64)
+            entropy[1] -= (t_logp * t_prob).sum(dim=-1).sum(dtype=torch.float64)
+            if reverse_kl_weight > 0.0:
+                grad_f = (s_prob - t_prob).mul_(1.0 - reverse_kl_weight)
+                grad_r = s_prob.mul(log_ratio - rev_kl.unsqueeze(-1)).mul_(reverse_kl_weight)
+                grad_logits = grad_f.add_(grad_r).to(s_weight.dtype)
+                del grad_f, grad_r, log_ratio, rev_kl
+            else:
+                grad_logits = s_prob.sub_(t_prob).to(s_weight.dtype)
             hidden_grad[part] = F.linear(grad_logits, s_weight.t()).to(s_hidden.dtype)
             if head_grad is not None:
                 head_grad.addmm_(grad_logits.t(), s_chunk)
             del s_prob, grad_logits
-        del t_logp, s_logp, t_prob
+        elif reverse_kl_weight > 0.0:
+            del s_prob, log_ratio, rev_kl
+        del t_logp, s_logp, t_prob, fwd_kl
     return token_kl, entropy, hidden_grad, head_grad
 
 
@@ -994,7 +1027,7 @@ def _gkd_rollout_metrics(responses, eos, max_length, rank, world_size, device):
 
 def _gkd_train_batch(
     teacher, student, prompts, responses, params, masters, chunk_size, world_size, device,
-    *, anchors=(), anchor_weight=0.0, hidden_weight=0.0,
+    *, anchors=(), anchor_weight=0.0, hidden_weight=0.0, reverse_kl_weight=0.0,
 ):
     counts = torch.tensor(
         [sum(map(len, responses)), sum(len(ids) - 1 for ids in anchors)], device=device,
@@ -1002,10 +1035,13 @@ def _gkd_train_batch(
     if world_size > 1:
         dist.all_reduce(counts)
     weights = (1.0 - anchor_weight, anchor_weight)
+    rev_weights = (reverse_kl_weight, 0.0)
     batches = (zip(prompts, responses, strict=True), ((ids[:1], ids[1:]) for ids in anchors))
     totals = torch.zeros((2, 4), device=device, dtype=torch.float64)
     counts = counts.tolist()
-    for batch, stats, count, weight in zip(batches, totals, counts, weights, strict=True):
+    for batch, stats, count, weight, rev_w in zip(
+        batches, totals, counts, weights, rev_weights, strict=True,
+    ):
         if not count:
             continue
         # Apply each objective's global token mean before adding its gradients to the mix.
@@ -1021,7 +1057,7 @@ def _gkd_train_batch(
             t_slice = t_hidden[0, start:]
             kl, entropy, hidden_grad, head_grad = _gkd_token_kl(
                 t_slice, s_hidden.detach(), teacher.lm_head.weight,
-                student.lm_head.weight, chunk_size, backward=True,
+                student.lm_head.weight, chunk_size, backward=True, reverse_kl_weight=rev_w,
             )
             if hidden_weight > 0.0:
                 t_f = t_slice.float()
@@ -1146,10 +1182,10 @@ def run_on_policy_gkd(
     student_path, teacher_path, train_data, output, *, val_bin=None, steps=16, batch_per_gpu=32,
     mini_batch_per_gpu=None, max_input_length=2048, max_generate_length=16384, temperature=1.0,
     top_p=1.0, top_k=-1, min_p=0.0, repetition_penalty=1.0, lr=5e-5, projection_lr_scale=1.0,
-    gdn_lr_scale=1.0, hidden_weight=0.0, warmup_steps=2, logit_chunk_size=1024,
-    train_scope="rwkv", freeze_norms=False, save_interval=4, val_interval=1, seed=42,
-    enable_thinking=True, anchor_bin=None, anchor_seqs_per_gpu=16, anchor_seq_len=4096,
-    anchor_weight=0.5, device=None,
+    decay_lr_scale=1.0, gdn_lr_scale=1.0, hidden_weight=0.0, reverse_kl_weight=0.0,
+    trim_loops=False, warmup_steps=2, logit_chunk_size=1024, train_scope="rwkv",
+    freeze_norms=False, save_interval=4, val_interval=1, seed=42, enable_thinking=True,
+    anchor_bin=None, anchor_seqs_per_gpu=16, anchor_seq_len=4096, anchor_weight=0.5, device=None,
 ):
     """Train on sampled student prefixes using the full teacher distribution at each position."""
     if mini_batch_per_gpu is None:
@@ -1161,7 +1197,8 @@ def run_on_policy_gkd(
         or mini_batch_per_gpu > batch_per_gpu or batch_per_gpu % mini_batch_per_gpu != 0
         or not (0 <= temperature < math.inf and 0 < lr < math.inf)
         or not (0 <= projection_lr_scale < math.inf and 0 <= gdn_lr_scale < math.inf)
-        or not (0 <= hidden_weight < math.inf)
+        or not (0 <= decay_lr_scale < math.inf and 0 <= hidden_weight < math.inf)
+        or not (0 <= reverse_kl_weight <= 1)
         or not (0 < top_p <= 1 and 0 <= min_p <= 1 and 0 < repetition_penalty < math.inf)
     ):
         raise ValueError("Invalid GKD batch, length, schedule, or sampling arguments")
@@ -1264,7 +1301,7 @@ def run_on_policy_gkd(
         named = [(name, param) for name, param in student.named_parameters() if param.requires_grad]
         params = [param for _, param in named]
         masters = [param.detach().to(dtype=torch.float32, copy=True) for param in params]
-        native, gdn_masters, main_masters = [], [], []
+        native, controls, gdn_masters, main_masters = [], [], [], []
         hybrid_prefixes = (
             tuple(
                 f"model.layers.{i}.tmix."
@@ -1272,6 +1309,15 @@ def run_on_policy_gkd(
                 if isinstance(layer.tmix, HybridFrontendRwkvAttention)
             )
             if 0 < projection_lr_scale < 1.0
+            else ()
+        )
+        rwkv_prefixes = (
+            tuple(
+                f"model.layers.{i}.tmix."
+                for i, layer in enumerate(student.model.layers)
+                if isinstance(layer.tmix, RwkvAttention)
+            )
+            if decay_lr_scale != 1.0
             else ()
         )
         gdn_prefixes = (
@@ -1284,12 +1330,17 @@ def run_on_policy_gkd(
             else ()
         )
         for (name, _), master in zip(named, masters, strict=True):
+            suffix = name.rpartition(".tmix.")[2]
             if (
-                hybrid_prefixes
-                and name.startswith(hybrid_prefixes)
-                and name.rpartition(".tmix.")[2] in _HYBRID_NATIVE_PARAMS
+                hybrid_prefixes and name.startswith(hybrid_prefixes)
+                and suffix in _HYBRID_NATIVE_PARAMS
             ):
                 native.append(master)
+            elif (
+                rwkv_prefixes and name.startswith(rwkv_prefixes)
+                and suffix in _RWKV_CONTROL_PARAMS
+            ):
+                controls.append(master)
             elif gdn_prefixes and name.startswith(gdn_prefixes):
                 gdn_masters.append(master)
             else:
@@ -1298,6 +1349,7 @@ def run_on_policy_gkd(
             group for group in (
                 {"params": main_masters, "lr": lr},
                 {"params": native, "lr": lr * projection_lr_scale},
+                {"params": controls, "lr": lr * decay_lr_scale},
                 {"params": gdn_masters, "lr": lr * gdn_lr_scale},
             )
             if group["params"]
@@ -1343,6 +1395,24 @@ def run_on_policy_gkd(
             metrics = _gkd_rollout_metrics(
                 responses, eos, max_generate_length, rank, world_size, device,
             )
+            train_responses = responses
+            if trim_loops:
+                train_responses = [_trim_repetition_loop(row) for row in responses]
+                pairs = list(zip(train_responses, responses, strict=True))
+                trim_stats = torch.tensor(
+                    [
+                        sum(len(t) < len(r) for t, r in pairs),
+                        len(responses),
+                        sum(len(r) - len(t) for t, r in pairs),
+                        sum(map(len, responses)),
+                    ],
+                    device=device, dtype=torch.long,
+                )
+                if world_size > 1:
+                    dist.all_reduce(trim_stats)
+                trimmed_n, total_n, dropped_toks, total_toks = trim_stats.tolist()
+                metrics["gkd/trimmed_rollout_rate"] = trimmed_n / max(total_n, 1)
+                metrics["gkd/trimmed_token_frac"] = dropped_toks / max(total_toks, 1)
             generated = time.perf_counter()
 
             student.train()
@@ -1355,11 +1425,12 @@ def run_on_policy_gkd(
                 a_start = (mb * len(anchors)) // updates_per_step
                 a_end = ((mb + 1) * len(anchors)) // updates_per_step
                 part_metrics, part_grad_norm = _gkd_train_batch(
-                    teacher, student, prompt_ids[p_start:p_end], responses[p_start:p_end],
+                    teacher, student, prompt_ids[p_start:p_end], train_responses[p_start:p_end],
                     params, masters, logit_chunk_size, world_size, device,
                     anchors=anchors[a_start:a_end],
                     anchor_weight=anchor_weight if anchor is not None else 0.0,
                     hidden_weight=hidden_weight,
+                    reverse_kl_weight=reverse_kl_weight,
                 )
                 mb_metrics.append(part_metrics)
                 if part_grad_norm is not None:
@@ -1464,12 +1535,24 @@ def main():
         help="Scale LR on native local-attention frontend weights (0.0 locks local W window)",
     )
     gkd.add_argument(
+        "--decay-lr-scale", type=float, default=1.0,
+        help="Scale LR on RWKV control weights (w/a/k_k/k_a/r_k/g_norm)",
+    )
+    gkd.add_argument(
         "--gdn-lr-scale", type=float, default=1.0,
         help="Scale LR on retained GDN layer weights when training tmix/all",
     )
     gkd.add_argument(
         "--hidden-weight", type=float, default=0.0,
         help="Auxiliary final hidden-state normalized MSE weight alongside logit KL",
+    )
+    gkd.add_argument(
+        "--reverse-kl-weight", type=float, default=0.0,
+        help="Mix weight in [0, 1] for on-policy Reverse KL (0=Forward KL, 1=Reverse KL)",
+    )
+    gkd.add_argument(
+        "--trim-loops", action=argparse.BooleanOptionalAction, default=False,
+        help="Trim student rollouts right before the first repeated 32-token block",
     )
     gkd.add_argument("--warmup-steps", type=int, default=2)
     gkd.add_argument("--logit-chunk-size", type=int, default=1024)
