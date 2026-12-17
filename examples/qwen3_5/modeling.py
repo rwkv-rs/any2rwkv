@@ -70,7 +70,8 @@ def _mixed_precision_dtype(name, compute_dtype, *, preserve_native_gdn_precision
         return torch.float32
     if leaf.startswith("x_") or leaf in {
         "w0", "w1", "w2", "a0", "a1", "a2", "v0", "v1", "v2", "k_k", "k_a", "r_k", "r_scale",
-        "far_q_down", "far_q_up", "far_router_stats",
+        "far_q_down", "far_q_up", "far_router_stats", "far_readout_a", "far_readout_c",
+        "far_readout_b",
     }:
         return torch.float32
     return compute_dtype
@@ -123,6 +124,7 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         gqa_far_q_rank: int = 0,
         gqa_far_write_gate: bool = False,
         gqa_far_router_stats: bool = False,
+        gqa_far_readout_rank: int = 0,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -144,12 +146,15 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.gqa_far_q_rank = gqa_far_q_rank
         self.gqa_far_write_gate = gqa_far_write_gate
         self.gqa_far_router_stats = gqa_far_router_stats
+        self.gqa_far_readout_rank = gqa_far_readout_rank
         if min(gqa_local_window, gqa_sink_tokens) < 0:
             raise ValueError("GQA window and sink sizes must be nonnegative")
         if gqa_far_agqa_rank < 0:
             raise ValueError("gqa_far_agqa_rank must be nonnegative")
         if gqa_far_q_rank < 0:
             raise ValueError("gqa_far_q_rank must be nonnegative")
+        if gqa_far_readout_rank < 0:
+            raise ValueError("gqa_far_readout_rank must be nonnegative")
         geometry = detect_variant(source_config)
         self.variant = geometry.kind if variant is None else variant
         self.vocab_size = source_config["vocab_size"]
@@ -266,6 +271,7 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             or self.gqa_far_agqa_rank or self.gqa_far_eviction_only
             or not self.gqa_far_rope or not self.gqa_far_shortcut
             or self.gqa_far_q_rank or self.gqa_far_write_gate or self.gqa_far_router_stats
+            or self.gqa_far_readout_rank
         ):
             return {}
         # Default conversions retain the frontend fingerprint used by resumable checkpoints.
@@ -295,6 +301,8 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             frontend["far_write_gate"] = True
         if self.gqa_far_router_stats:
             frontend["far_router_stats"] = True
+        if self.gqa_far_readout_rank:
+            frontend["far_readout_rank"] = self.gqa_far_readout_rank
         return frontend
 
     @classmethod

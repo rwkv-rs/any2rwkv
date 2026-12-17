@@ -387,14 +387,20 @@ def test_far_retrieval_zero_init_and_first_gradients(eviction):
     baseline.step1_math_init(source, reference, hidden)
     surgeon = GQA2RWKVSurgeon(frontend_kwargs=frontend | {
         "far_q_rank": 8, "far_write_gate": True, "far_router_stats": True,
+        "far_readout_rank": 8,
     }, dynamic_init=False)
     spec = surgeon.step0_load_architecture(source)
     target = spec.target
     initial_down = target.far_q_down.detach().clone()
+    readout = (target.far_readout_a, target.far_readout_c)
+    initial_readout = [p.detach().clone() for p in readout]
     surgeon.step1_math_init(source, spec, hidden)
     assert initial_down.shape == (2, 256, 8) and torch.equal(target.far_q_down, initial_down)
+    assert not torch.equal(*readout)
+    for param, initial in zip(readout, initial_readout, strict=True):
+        assert param.shape == (2, 256, 8) and torch.equal(param, initial)
     params = (target.far_q_up, target.far_write_gate.weight, target.far_write_gate.bias,
-              target.far_router_stats)
+              target.far_router_stats, target.far_readout_b)
     assert all(p.count_nonzero() == 0 for p in params)
     actual, first = target(hidden)
     with torch.no_grad():
@@ -404,6 +410,11 @@ def test_far_retrieval_zero_init_and_first_gradients(eviction):
     for p in params:
         assert p.grad.isfinite().all() and p.grad.count_nonzero() > 0
     assert (target.far_router_stats.grad.abs().sum(0) > 0).all()
+    assert all(p.grad.count_nonzero() == 0 for p in readout)
+    with torch.no_grad():
+        target.far_readout_b.add_(target.far_readout_b.grad.sign(), alpha=-0.01)
+    grads = torch.autograd.grad(target(hidden)[0].square().mean(), readout)
+    assert all(grad.isfinite().all() and grad.count_nonzero() > 0 for grad in grads)
 
 
 @pytest.mark.parametrize("far_rope", [True, False])

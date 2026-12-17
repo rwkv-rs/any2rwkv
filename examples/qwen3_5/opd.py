@@ -51,7 +51,14 @@ from any2rwkv.tmix.base import HybridFrontendRwkvAttention
 from any2rwkv.utils.eval import STANDARD_BENCHMARKS
 from any2rwkv.utils.protocols import distill_lr_schedule
 
-from .convert import _decoder_states, _gqa_recall, _load_global_kl_target, _on_primary, load_source
+from .convert import (
+    _decoder_states,
+    _gqa_recall,
+    _load_calibration_tokens,
+    _load_global_kl_target,
+    _on_primary,
+    load_source,
+)
 from .eval import _flash_prefill, evaluate_qwen35
 from .modeling import (
     Qwen35RWKVConfig,
@@ -1139,18 +1146,19 @@ def _gkd_train_batch(
 @torch.no_grad()
 def _gkd_validate(teacher, student, validation, chunk_size, world_size, device):
     metrics = {}
-    for length in (2048, 4096):
+    lengths = (2048, 4096, 8192) if validation.shape[1] >= 8192 else (2048, 4096)
+    for length in lengths:
         totals = torch.zeros((2, 4), device=device, dtype=torch.float64)
-        if len(validation):
-            ids = validation[:, :length].to(device=device, dtype=torch.long)
+        for batch in validation.split(1):
+            ids = batch[:, :length].to(device=device, dtype=torch.long)
             t_hidden = teacher.model(input_ids=ids, use_cache=False).last_hidden_state
             s_hidden = student.model(input_ids=ids, use_cache=False).last_hidden_state
             kl, _, _, _ = _gkd_token_kl(
                 t_hidden.flatten(0, 1), s_hidden.flatten(0, 1),
                 teacher.lm_head.weight, student.lm_head.weight, chunk_size,
             )
-            totals[0] = kl.reshape(-1, 4, length // 4).sum((0, 2), dtype=torch.float64)
-            totals[1].fill_(ids.numel() // 4)
+            totals[0] += kl.reshape(-1, 4, length // 4).sum((0, 2), dtype=torch.float64)
+            totals[1] += ids.numel() // 4
         if world_size > 1:
             dist.all_reduce(totals)
         prefix = f"gkd/val_kl_{length}"
@@ -1257,8 +1265,13 @@ def run_on_policy_gkd(
         torch.manual_seed(seed + rank)
         validation = None
         if val_bin is not None:
-            validation = torch.from_file(str(val_bin), size=16 * 4096, dtype=torch.int32)
-            validation = validation.reshape(16, 4096)[rank::world_size]
+            val_bin = Path(val_bin).expanduser()
+            if val_bin.with_suffix(".json").is_file():
+                validation = _load_calibration_tokens(val_bin)
+            else:
+                validation = torch.from_file(str(val_bin), size=16 * 4096, dtype=torch.int32)
+                validation = validation.reshape(16, 4096)
+            validation = validation[rank::world_size]
         anchor = None
         if anchor_bin is not None:
             anchor_bin = Path(anchor_bin).expanduser()
@@ -1396,12 +1409,15 @@ def run_on_policy_gkd(
         eos = {eos} if isinstance(eos, int) else set(eos or ())
 
         best_kl = math.inf
+        selection_metric = "gkd/val_kl_4096"
         history = []
         if validation is not None:
             baseline = _gkd_validate(
                 teacher, student, validation, logit_chunk_size, world_size, device,
             )
-            best_kl = baseline["gkd/val_kl_4096"]
+            if "gkd/val_kl_8192" in baseline:
+                selection_metric = "gkd/val_kl_8192"
+            best_kl = baseline[selection_metric]
             if rank == 0:
                 print(f"GKD_BASELINE {json.dumps(baseline)}", flush=True)
         for step in range(1, steps + 1):
@@ -1477,7 +1493,7 @@ def run_on_policy_gkd(
                 val_metrics = _gkd_validate(
                     teacher, student, validation, logit_chunk_size, world_size, device,
                 )
-            val_kl = val_metrics.get("gkd/val_kl_4096", math.inf)
+            val_kl = val_metrics.get(selection_metric, math.inf)
             improved = val_kl < best_kl
             outputs = [output / "best"] if improved else []
             if step % save_interval == 0 or step == steps:

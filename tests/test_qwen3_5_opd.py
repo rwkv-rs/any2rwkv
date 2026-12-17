@@ -592,6 +592,25 @@ def test_gkd_analytical_gradient_matches_autograd():
     torch.testing.assert_close(entropy.float(), expected_entropy)
 
 
+def test_gkd_validation_8192_quarters():
+    def model(input_ids, use_cache):
+        return SimpleNamespace(last_hidden_state=input_ids.float().unsqueeze(-1))
+
+    teacher = SimpleNamespace(model=model, lm_head=SimpleNamespace(weight=torch.zeros(2, 1)))
+    weight = torch.tensor([[0.0], [1.0]])
+    student = SimpleNamespace(model=model, lm_head=SimpleNamespace(weight=weight))
+    ids = torch.arange(8).reshape(2, 4).repeat_interleave(2048, dim=1)
+    metrics = opd._gkd_validate(teacher, student, ids, 4096, 1, "cpu")
+    # KL from a uniform teacher to softmax([0, x]) is log(cosh(x / 2)).
+    expected = (ids.double() / 2).cosh().log()
+    for length in (2048, 4096, 8192):
+        prefix = f"gkd/val_kl_{length}"
+        segment = expected[:, :length]
+        assert metrics[prefix] == pytest.approx(segment.mean().item(), abs=1e-6)
+        for i, quarter in enumerate(segment.chunk(4, dim=1), start=1):
+            assert metrics[f"{prefix}_q{i}"] == pytest.approx(quarter.mean().item(), abs=1e-6)
+
+
 def test_gkd_validation_interval(student, tokenizer, tmp_path, monkeypatch, capsys):
     student_path, teacher_path = tmp_path / "student", tmp_path / "teacher"
     student.save_pretrained(student_path)
@@ -599,15 +618,21 @@ def test_gkd_validation_interval(student, tokenizer, tmp_path, monkeypatch, caps
     tiny_qwen("2b").save_pretrained(teacher_path)
     train_data, val_bin = tmp_path / "train.parquet", tmp_path / "validation.bin"
     pq.write_table(pa.table({"prompt": [[{"role": "user", "content": "question"}]]}), train_data)
-    torch.zeros((16, 4096), dtype=torch.int32).numpy().tofile(val_bin)
-    validate = Mock(return_value={"gkd/val_kl_4096": 1.0})
+    documents = torch.arange(3 * 8192, dtype=torch.int32).reshape(3, 8192)
+    documents.numpy().tofile(val_bin)
+    val_bin.with_suffix(".json").write_text(json.dumps({"rows": 3, "context": 8192}))
+    validate = Mock(side_effect=[
+        {"gkd/val_kl_4096": short, "gkd/val_kl_8192": long}
+        for short, long in [(0.1, 1.0), (0.2, 0.8), (0.15, 0.9), (0.05, 1.1)]
+    ])
+    save = Mock(return_value=({}, True))
     monkeypatch.setattr(opd, "_gkd_validate", validate)
-    monkeypatch.setattr(opd, "_gkd_save", Mock(return_value=({}, True)))
+    monkeypatch.setattr(opd, "_gkd_save", save)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(sys, "argv", [
         "opd", "gkd", "--student", str(student_path), "--teacher", str(teacher_path),
         "--train-data", str(train_data), "--val-bin", str(val_bin), "--output", str(tmp_path),
-        "--steps", "5", "--val-interval", "2", "--batch-per-gpu", "1",
+        "--steps", "5", "--val-interval", "2", "--save-interval", "5", "--batch-per-gpu", "1",
         "--max-generate-length", "2", "--temperature", "0",
     ])
     opd.main()
@@ -618,6 +643,12 @@ def test_gkd_validation_interval(student, tokenizer, tmp_path, monkeypatch, caps
     assert [row["step"] for row in history] == [1, 2, 3, 4, 5]
     assert [row["step"] for row in history if "gkd/val_kl_4096" in row] == [2, 4, 5]
     assert validate.call_count == 4  # Baseline, interval steps and the final step.
+    for call in validate.call_args_list:
+        assert torch.equal(call.args[2].int(), documents)
+    assert [call.args[4] for call in save.call_args_list] == [
+        [tmp_path / "best"], [tmp_path / "step_5"],
+    ]
+    assert "gkd/checkpoint_accepted" in history[1]
 
 
 @pytest.mark.parametrize("val_kl, bank_recall", [(None, 1.0), (0.8, 1.0), (1.2, 1.0), (0.8, 0.8)])
@@ -747,6 +778,7 @@ def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_pa
     source = tiny_qwen(variant)
     initial = modeling.apply_mixed_precision(_hybrid_student(
         source, gqa_far_q_rank=8, gqa_far_write_gate=True, gqa_far_router_stats=True,
+        gqa_far_readout_rank=8,
     ))
     student_path, teacher_path = tmp_path / "student", tmp_path / "teacher"
     initial.save_pretrained(student_path)
@@ -780,7 +812,7 @@ def test_gkd_hybrid_frozen_weights(variant, scope, proj_scale, tokenizer, tmp_pa
     assert before.keys() == after.keys()
     for name in (
         "far_router.weight", "far_q_up", "far_write_gate.weight", "far_write_gate.bias",
-        "far_router_stats",
+        "far_router_stats", "far_readout_b",
     ):
         key = f"model.layers.1.tmix.{name}"
         assert not torch.equal(before[key], after[key]), name

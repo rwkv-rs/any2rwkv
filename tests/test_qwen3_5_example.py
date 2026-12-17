@@ -3,7 +3,7 @@ import math
 import shlex
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy, deepcopy
 from datetime import timedelta
 from pathlib import Path
@@ -45,8 +45,10 @@ from any2rwkv.utils.protocols import distill_parameter_groups, fit_outputs
 from examples.qwen3_5.convert import (
     _CmixLoRALinear,
     _downstream_norm_block_loss,
+    _far_query_positions,
     _load_calibration_tokens,
     _load_global_kl_target,
+    _sampled_far_targets,
     _training_batches,
     convert_qwen35,
     global_kl_polish,
@@ -506,6 +508,7 @@ def test_hybrid_decode_graph_and_generate(variant, device, far_rope):
         gqa_far_eviction_only=eviction, gqa_far_rope=far_rope is not False,
         gqa_far_shortcut=not eviction, gqa_far_q_rank=8 if eviction else 0,
         gqa_far_write_gate=eviction, gqa_far_router_stats=eviction,
+        gqa_far_readout_rank=8 if eviction else 0,
     )
     model = Qwen35RWKVForCausalLM(config)
     model.model.layers[0].tmix = source.model.layers[0].linear_attn
@@ -527,6 +530,7 @@ def test_hybrid_decode_graph_and_generate(variant, device, far_rope):
     mixer.far_v_up.weight.normal_(std=0.1)
     if eviction:
         _activate_far_retrieval(mixer)
+        mixer.far_readout_b.normal_(std=0.2)
     options = dict(
         max_new_tokens=12, do_sample=False, eos_token_id=None,
         output_logits=True, return_dict_in_generate=True,
@@ -628,6 +632,7 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path, eviction):
         gqa_local_window=16, gqa_sink_tokens=4, gqa_far_agqa_rank=8,
         gqa_far_eviction_only=eviction, gqa_far_rope=not eviction, gqa_far_shortcut=not eviction,
         gqa_far_q_rank=8, gqa_far_write_gate=True, gqa_far_router_stats=True,
+        gqa_far_readout_rank=8,
     )
     model = Qwen35RWKVForCausalLM(config).train()
     model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
@@ -635,7 +640,7 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path, eviction):
     outputs = model(ids, use_cache=True)
     assert outputs.cache is None
     mixer = model.model.layers[1].tmix
-    adapters = (mixer.far_k_up.weight, mixer.far_v_up.weight, mixer.far_q_up,
+    adapters = (mixer.far_k_up.weight, mixer.far_v_up.weight, mixer.far_q_up, mixer.far_readout_b,
                 mixer.far_write_gate.weight, mixer.far_write_gate.bias, mixer.far_router_stats)
     params = (mixer.q_norm.weight, mixer.k_norm.weight, mixer.far_router.weight,
               mixer.r_proj.weight, mixer.k_proj.weight, mixer.v_proj.weight, mixer.w0, *adapters)
@@ -660,6 +665,7 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path, eviction):
     assert restored.config.gqa_qk_norm and restored.config.gqa_rope
     assert restored.config.gqa_far_agqa_rank == 8
     assert restored.config.gqa_far_q_rank == 8
+    assert restored.config.gqa_far_readout_rank == 8
     assert restored.config.gqa_far_write_gate and restored.config.gqa_far_router_stats
     mixer = restored.model.layers[1].tmix
     assert mixer.far_eviction_only == eviction
@@ -670,7 +676,7 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path, eviction):
     for name in (
         "far_k_down.weight", "far_k_up.weight", "far_v_down.weight", "far_v_up.weight",
         "far_q_down", "far_q_up", "far_write_gate.weight", "far_write_gate.bias",
-        "far_router_stats",
+        "far_router_stats", "far_readout_a", "far_readout_c", "far_readout_b",
     ):
         weight = mixer.get_parameter(name)
         assert weight.dtype == torch.float32
@@ -680,6 +686,40 @@ def test_gqa_frontend_checkpointed_gradient_and_reload(tmp_path, eviction):
         torch.testing.assert_close(
             restored(ids, use_cache=False).logits, model(ids, use_cache=False).logits,
         )
+
+
+@torch.no_grad()
+def test_global_kl_adds_far_readout_without_changing_cache(tmp_path):
+    torch.manual_seed(17)
+    source = tiny_qwen("27b")
+    config = Qwen35RWKVConfig(
+        source.config, keep_gdn=True, gqa_local_window=5, gqa_sink_tokens=2,
+        gqa_far_eviction_only=True, gqa_far_q_rank=8, gqa_rope=True,
+    )
+    assert "far_readout_rank" not in config.gqa_frontend_kwargs()
+    original = Qwen35RWKVForCausalLM(config).eval()
+    original.save_pretrained(tmp_path)
+    upgraded = _load_global_kl_target(
+        tmp_path, source, "cpu", torch.float32, gqa_far_readout_rank=8,
+    )
+    assert upgraded.config.gqa_far_readout_rank == 8
+    mixer = upgraded.model.layers[1].tmix
+    ids = torch.randint(3, 31, (2, 17))
+    baseline = original(ids, use_cache=True)
+    assert torch.equal(baseline.logits, upgraded(ids, use_cache=True).logits)
+    mixer.far_readout_b.normal_(std=0.3)
+    result = upgraded(ids, use_cache=True)
+    assert torch.equal(result.logits[:, :7], baseline.logits[:, :7])
+    assert not torch.equal(result.logits[:, 7:], baseline.logits[:, 7:])
+    for before, after in zip(
+        baseline.cache.frontend_states[1], result.cache.frontend_states[1], strict=True,
+    ):
+        assert torch.equal(before, after)
+    for field in ("conv_states", "recurrent_states"):
+        before = getattr(baseline.cache.layers[1], field)
+        after = getattr(result.cache.layers[1], field)
+        assert before.keys() == after.keys()
+        assert torch.equal(before[0], after[0])
 
 
 @pytest.mark.parametrize("sharded", [False, True])
@@ -1022,6 +1062,8 @@ def test_global_kl_checkpointed_training_matches_eager(variant, device, monkeypa
     monkeypatch.setattr(modeling_utils, "checkpoint", count_checkpoint)
     monkeypatch.setattr(torch.optim.AdamW, "step", capture_gradients)
     options = dict(validation_ids=ids, steps=2, lr=5e-5, hidden_weight=0.01)
+    if variant == "27b":
+        options.update(far_weight=0.1, far_queries=2)
     ordinary = global_kl_polish(source, eager, ids, **options)
     assert checkpoint_calls == 0
     with checkpointed.model.register_forward_pre_hook(check_mode):
@@ -1044,6 +1086,14 @@ def test_global_kl_checkpointed_training_matches_eager(variant, device, monkeypa
     metric_tolerance = {"abs": 1e-5, "rel": 0.015} if device == "cuda" else {"abs": 1e-8}
     for name in ("training_kl", "training_hidden_nmse", "validation_kl_after"):
         assert replayed[name] == pytest.approx(ordinary[name], **metric_tolerance)
+    if variant == "27b":
+        assert replayed["training_far_nmse"] == pytest.approx(
+            ordinary["training_far_nmse"], **metric_tolerance,
+        )
+        for step in replayed["validation_history"]:
+            layers = step["validation_far_nmse_by_layer"]
+            assert layers.keys() == {1, 3}
+            assert step["validation_far_nmse"] == pytest.approx((layers[1] + layers[3]) / 2)
 
 
 @pytest.mark.parametrize(
@@ -1299,6 +1349,101 @@ def test_global_kl_rejects_recall_regression_above_threshold(prefix, monkeypatch
     )
     assert result["best_step"] == 0
     assert result["recall_failures"] == {1: "recall regressed against the pre-polish model"}
+
+
+@pytest.mark.parametrize("sink", [0, 3])
+def test_sampled_far_targets_match_full_sequence_attention(sink):
+    torch.manual_seed(12)
+    source = tiny_qwen("27b")
+    attn = source.model.layers[1].self_attn
+    rotary = source.model.rotary_emb
+    window, length = 5, 27
+    hidden = torch.randn(2, length, source.config.hidden_size, requires_grad=True)
+    positions = torch.arange(length)
+    start = window + sink
+    generator = torch.Generator().manual_seed(76)
+    queries = _far_query_positions(hidden, start, 5, generator)
+    assert torch.equal(queries, _far_query_positions(hidden, start, 5, generator.manual_seed(76)))
+    assert not torch.equal(queries, _far_query_positions(hidden, start, 5, generator))
+    assert (queries >= start).all() and (queries < length).all() and (queries.diff() > 0).all()
+    grid = _far_query_positions(hidden, start, 5)
+    assert torch.equal(grid[0], grid[1]) and grid[0, [0, -1]].tolist() == [start, length - 1]
+    assert torch.equal(_far_query_positions(hidden, start, 256)[0], positions[start:])
+    full, local = _sampled_far_targets(attn, rotary, hidden, queries, window, sink)
+    assert not full.requires_grad and not local.requires_grad
+    causal = torch.ones(length, length, dtype=torch.bool).tril()
+    recent = causal.triu(1 - window)
+    recent[:, :sink] = causal[:, :sink]
+    for actual, valid in ((full, causal), (local, recent)):
+        mask = torch.zeros(length, length).masked_fill(~valid, -torch.inf)
+        expected = attn(hidden, rotary(hidden, positions[None]), mask[None, None])[0]
+        torch.testing.assert_close(actual, expected[torch.arange(2)[:, None], queries])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_global_kl_checkpointed_far_gradients(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("FlashRWKV2 requires CUDA")
+    torch.manual_seed(43)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    source = tiny_qwen("27b").to(device, dtype=dtype)
+    ids = torch.randint(3, 31, (2, 22))
+    target, _ = convert_qwen35(
+        source, calibration_ids=ids[:, :8], keep_gdn=True, gqa_qk_norm=True, gqa_rope=True,
+        gqa_local_window=6, gqa_sink_tokens=2, gqa_far_agqa_rank=8, gqa_far_q_rank=8,
+        gqa_far_readout_rank=8, gqa_far_write_gate=True, gqa_far_router_stats=True,
+        gqa_far_eviction_only=True, gqa_far_shortcut=False,
+    )
+    layer = target.model.layers[1]
+    mixer = layer.tmix
+    with torch.no_grad():
+        # Make both the student input and the native projection differ from the teacher.
+        layer.input_layernorm.weight.add_(0.1)
+        mixer.o_proj.weight.mul_(0.9)
+        mixer.far_router.bias.fill_(-1)
+    batch = next(_training_batches((ids,), 2, 42, rank=0, world_size=1)).to(device)
+    captured = []
+    with mixer.register_forward_hook(lambda _, args, out: captured.append((args[0], out[0]))):
+        target.model(batch, use_cache=False)
+    [(hidden, prediction)] = captured
+    queries = _far_query_positions(batch, 8, 256)
+    full, local = _sampled_far_targets(
+        source.model.layers[1].self_attn, source.model.rotary_emb, hidden, queries, 6, 2,
+    )
+    loss = (prediction[:, 8:].float() - full.float()).square().sum()
+    loss = loss / (full.float() - local.float()).square().sum().clamp_min(1e-8)
+    params = (
+        mixer.far_q_up, mixer.far_k_up.weight, mixer.far_v_up.weight,
+        mixer.far_write_gate.weight, mixer.far_readout_b, mixer.far_router.weight,
+        mixer.far_router_stats,
+    )
+    expected = torch.autograd.grad(0.3 * loss, params)
+    actual = {}
+    with ExitStack() as hooks:
+        for param in params:
+            # Keep the raw gradient before the optimizer clips its FP32 buffer in place.
+            hooks.enter_context(param.register_hook(
+                lambda grad, p=param: actual.update({p: grad.detach().clone()})
+            ))
+        report = global_kl_polish(
+            source, target, ids, validation_ids=ids, steps=1, gradient_checkpointing=True,
+            far_weight=0.3, logit_weight=0.0, hidden_weight=0.0, projection_lr_scale=0.0,
+            min_gqa_recall=None,
+        )
+    for param, ref in zip(params, expected, strict=True):
+        grad = actual[param]
+        assert grad.isfinite().all() and grad.count_nonzero()
+        if dtype == torch.bfloat16:
+            # Check each adapter separately across BF16 recurrent kernel reductions.
+            assert (grad - ref).norm() <= 0.02 * ref.norm()
+        else:
+            torch.testing.assert_close(grad, ref, atol=1e-7, rtol=1e-4)
+    assert report["training_far_nmse"] == pytest.approx([loss.item()], rel=1e-5)
+    assert report["validation_far_nmse_before"] == pytest.approx(loss.item(), rel=1e-5)
+    [step] = report["validation_history"]
+    assert step["validation_far_nmse_by_layer"] == {1: step["validation_far_nmse"]}
+    assert report["recall_before"][1] and report["recall_after"][1]
+    assert not report["recall_failures"]
 
 
 @pytest.mark.parametrize("recall, accepted", [(0.9375, True), (0.875, False)])

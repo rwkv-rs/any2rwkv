@@ -146,11 +146,14 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         norm_eps: float = 1e-6, num_kv_heads: int | None = None, far_agqa_rank: int = 0,
         far_eviction_only: bool = False, far_rope: bool = True, far_shortcut: bool = True,
         far_q_rank: int = 0, far_write_gate: bool = False, far_router_stats: bool = False,
+        far_readout_rank: int = 0,
     ):
         if far_agqa_rank < 0:
             raise ValueError("far_agqa_rank must be nonnegative")
         if far_q_rank < 0:
             raise ValueError("far_q_rank must be nonnegative")
+        if far_readout_rank < 0:
+            raise ValueError("far_readout_rank must be nonnegative")
         super().__init__(config, layer_idx)
         self.num_kv_heads = self.num_heads if num_kv_heads is None else num_kv_heads
         if self.num_kv_heads <= 0 or self.num_heads % self.num_kv_heads:
@@ -189,6 +192,15 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             self.far_q_down = nn.Parameter(torch.empty(self.num_heads, self.head_size, far_q_rank))
             self.far_q_up = nn.Parameter(torch.zeros(self.num_heads, far_q_rank, self.head_size))
             self._initialize_far_q()
+        self.far_readout_rank = far_readout_rank
+        if far_readout_rank:
+            shape = (self.num_heads, self.head_size, far_readout_rank)
+            self.far_readout_a = nn.Parameter(torch.empty(shape))
+            self.far_readout_c = nn.Parameter(torch.empty(shape))
+            self.far_readout_b = nn.Parameter(
+                torch.zeros(self.num_heads, far_readout_rank, self.head_size)
+            )
+            self._initialize_far_readout()
         self.far_write_gate = None
         if far_write_gate:
             self.far_write_gate = nn.Linear(self.w1.shape[1] + self.a1.shape[1], self.num_heads)
@@ -203,6 +215,27 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         )
         self.far_q_down.copy_(weight * 0.01)
         nn.init.zeros_(self.far_q_up)
+
+    @torch.no_grad()
+    def _initialize_far_readout(self):
+        generator = torch.Generator(device="cpu").manual_seed(0)
+        for param in (self.far_readout_a, self.far_readout_c):
+            weight = torch.randn(
+                param.shape, generator=generator, device="cpu", dtype=torch.float32,
+            )
+            param.copy_(weight * 0.01)
+        nn.init.zeros_(self.far_readout_b)
+
+    def _far_readout(self, far, q_far):
+        if not self.far_readout_rank:
+            return far
+        dtype = self.far_readout_a.dtype
+        bias = self.g_norm.bias.reshape(1, 1, self.num_heads, self.head_size)
+        centered = far.to(dtype) - bias.to(dtype)
+        gate = F.silu(torch.einsum("bthd,hdr->bthr", q_far.to(dtype), self.far_readout_c))
+        proj = torch.einsum("bthd,hdr->bthr", centered, self.far_readout_a)
+        delta = torch.einsum("bthr,hrd->bthd", gate * proj, self.far_readout_b)
+        return far + delta.to(far.dtype)
 
     @torch.no_grad()
     def _initialize_far_agqa(self):
@@ -789,11 +822,15 @@ def _readout_boundary(attn, raw, r, k, v):
                                   norm.bias.float(), norm.eps)
     else:
         normalized = norm(raw.to(norm.weight.dtype))
-    if isinstance(attn, HybridFrontendRwkvAttention) and not attn.far_shortcut:
-        return normalized.reshape_as(r).float()
+    far = normalized.reshape_as(r).float()
+    if isinstance(attn, HybridFrontendRwkvAttention):
+        if attn.far_readout_rank:
+            far = attn._far_readout(far.unflatten(-1, shape), r.unflatten(-1, shape)).flatten(-2)
+        if not attn.far_shortcut:
+            return far
     shortcut = (r.float() * k.float()).unflatten(-1, shape) * attn.r_k.float()
     shortcut = shortcut.sum(-1, keepdim=True) * v.float().unflatten(-1, shape)
-    return normalized.reshape_as(r).float() + shortcut.flatten(-2)
+    return far + shortcut.flatten(-2)
 
 
 def readout(attn, raw, r, k, v, gate):
@@ -922,6 +959,8 @@ def initialize_controls(target: RwkvAttention):
                 target._initialize_far_agqa()
             if target.far_q_rank:
                 target._initialize_far_q()
+            if target.far_readout_rank:
+                target._initialize_far_readout()
         if not getattr(target.g2, "_is_hf_initialized", False):
             target.g2[0].fill_(2)
     return assigned
