@@ -126,6 +126,7 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         gqa_far_router_stats: bool = False,
         gqa_far_readout_rank: int = 0,
         gqa_far_positive_bank: bool = False,
+        gqa_far_salience_slots: int = 0,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -149,6 +150,7 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.gqa_far_router_stats = gqa_far_router_stats
         self.gqa_far_readout_rank = gqa_far_readout_rank
         self.gqa_far_positive_bank = gqa_far_positive_bank
+        self.gqa_far_salience_slots = gqa_far_salience_slots
         if min(gqa_local_window, gqa_sink_tokens) < 0:
             raise ValueError("GQA window and sink sizes must be nonnegative")
         if gqa_far_agqa_rank < 0:
@@ -268,6 +270,14 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             raise ValueError("The GQA frontend requires one bank with the source head geometry")
 
     def gqa_frontend_kwargs(self):
+        if self.gqa_far_salience_slots < 0:
+            raise ValueError("gqa_far_salience_slots must be nonnegative")
+        if self.gqa_far_salience_slots and (
+            self.gqa_local_window <= 0 or not self.gqa_far_eviction_only
+        ):
+            raise ValueError(
+                "gqa_far_salience_slots requires gqa_local_window > 0 and gqa_far_eviction_only"
+            )
         if self.gqa_far_positive_bank and self.gqa_local_window <= 0:
             raise ValueError("gqa_far_positive_bank requires a positive gqa_local_window")
         if not (
@@ -309,6 +319,8 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             frontend["far_readout_rank"] = self.gqa_far_readout_rank
         if self.gqa_far_positive_bank:
             frontend["far_positive_bank"] = True
+        if self.gqa_far_salience_slots:
+            frontend["far_salience_slots"] = self.gqa_far_salience_slots
         return frontend
 
     @classmethod
@@ -364,6 +376,9 @@ class Qwen35RWKVConfig(PreTrainedConfig):
 
     def is_rwkv_layer(self, layer_idx):
         return self.tmix_types[layer_idx] == "rwkv"
+
+
+_EMPTY_FRONTEND = {"sink_pos": -1, "win_pos": -1, "sal_pos": -1, "sal_score": -1.0}
 
 
 class Qwen35RWKVCache(RwkvCache):
@@ -436,7 +451,7 @@ class Qwen35RWKVCache(RwkvCache):
             if layer not in self.frontend_states:
                 self.frontend_states[layer] = HybridFrontendState(*(
                     tensor.new_full(
-                        (batch, *tensor.shape[1:]), -1 if name in ("sink_pos", "win_pos") else 0,
+                        (batch, *tensor.shape[1:]), _EMPTY_FRONTEND.get(name, 0),
                     )
                     for name, tensor in zip(state._fields, state, strict=True)
                 ))
@@ -460,7 +475,7 @@ class Qwen35RWKVCache(RwkvCache):
             for layer, state in self.frontend_states.items():
                 self.frontend_states[layer] = HybridFrontendState(*(
                     tensor.index_fill(0, batch_indices.to(tensor.device),
-                                      -1 if name in ("sink_pos", "win_pos") else 0)
+                                      _EMPTY_FRONTEND.get(name, 0))
                     for name, tensor in zip(state._fields, state, strict=True)
                 ))
 

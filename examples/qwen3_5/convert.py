@@ -121,10 +121,12 @@ def _matches_checkpoint(weight, reference, dtype):
 @torch.no_grad()
 def _load_global_kl_target(
     checkpoint, source, device, dtype, *, restore_gdn=False, gqa_far_readout_rank=0,
-    gqa_far_positive_bank=False,
+    gqa_far_positive_bank=False, gqa_far_salience_slots=0,
 ):
     """Load a student while reusing matching weights from its resident teacher."""
     config = Qwen35RWKVConfig.from_pretrained(checkpoint)
+    if gqa_far_salience_slots:
+        config.gqa_far_salience_slots = gqa_far_salience_slots
     add_positive = gqa_far_positive_bank and not config.gqa_far_positive_bank
     if add_positive:
         config.gqa_far_positive_bank = True
@@ -359,7 +361,9 @@ def _far_query_positions(ids, start, count, generator=None):
 
 
 @torch.no_grad()
-def _sampled_far_targets(attn, rotary, hidden, queries, window, sink, *, positive=False):
+def _sampled_far_targets(
+    attn, rotary, hidden, queries, window, sink, *, positive=False, salient_mask=None,
+):
     """Project full and local teacher attention on the same normalized student inputs."""
     hidden = hidden.to(attn.q_proj.weight)
     query, key, value, gate = _parts(attn, hidden, rotary)[-4:]
@@ -372,7 +376,11 @@ def _sampled_far_targets(attn, rotary, hidden, queries, window, sink, *, positiv
     causal = delta >= 0
     local = causal & ((delta < window) | (positions < sink))
 
-    local_scores = scores.masked_fill(~local[:, None], -torch.inf)
+    exact = local[:, None]
+    if salient_mask is not None:
+        groups = scores.size(1) // salient_mask.size(1)
+        exact = exact | salient_mask.repeat_interleave(groups, 1)
+    local_scores = scores.masked_fill(~exact, -torch.inf)
     local_heads = local_scores.softmax(-1) @ value
     local_out = _project_output(attn, local_heads, gate)
     if not positive:
@@ -380,7 +388,7 @@ def _sampled_far_targets(attn, rotary, hidden, queries, window, sink, *, positiv
         return _project_output(attn, full, gate), local_out
     log_z_l = local_scores.logsumexp(-1)
     del local_scores
-    far_scores = scores.masked_fill_(~(causal & ~local)[:, None], -torch.inf)
+    far_scores = scores.masked_fill_(~(causal[:, None] & ~exact), -torch.inf)
     log_z_f = far_scores.logsumexp(-1)
     mass = (log_z_f - log_z_l).sigmoid()
     far_probs = far_scores.softmax(-1)
@@ -607,7 +615,7 @@ def global_kl_polish(
         index for index, mixer in gqa.items() if isinstance(mixer, HybridFrontendRwkvAttention)
     }
     far_starts = {
-        i: mixer.local_window + mixer.sink_tokens
+        i: mixer.far_start
         for i, mixer in gqa.items()
         if i in frontend_gqa and mixer.local_window > 0 and (far_weight or mixer.far_positive_bank)
     }
@@ -773,12 +781,15 @@ def global_kl_polish(
                 teacher, teacher_layers = _decoder_states(source.model, ids, capture=capture)
                 teacher = teacher.detach().flatten(0, 1)
                 teacher_layers = tuple(h.detach() for h in teacher_layers)
-        captured, masses = {}, {}
+        captured, masses, traces = {}, {}, {}
         errors, energies = [], []
         aux_losses, logz_errors = [], []
 
         def capture_far(mixer, args, output):
             captured[mixer.layer_idx] = args[0].detach(), output[0]
+
+        def capture_trace(module, args, output):
+            traces[module] = output
 
         def capture_mass(module, args, output):
             masses[module] = output, args[1]
@@ -794,9 +805,13 @@ def global_kl_polish(
             )
             rows = torch.arange(len(ids), device=device)[:, None]
             sampled = prediction[rows, queries]
+            salient = None
+            if mixer.far_salience_slots:
+                salient = traces.pop(mixer.salience_router).mask(queries)
             targets = _sampled_far_targets(
                 source.model.layers[index].self_attn, source.model.rotary_emb, hidden,
                 queries, mixer.local_window, mixer.sink_tokens, positive=mixer.far_positive_bank,
+                salient_mask=salient,
             )
             full, local = targets[:2]
             errors.append((sampled.float() - full.float()).square().sum())
@@ -817,6 +832,10 @@ def global_kl_polish(
             for index, start in far_starts.items():
                 if start < ids.size(1) and (not training or far_weight or pos_aux_weight):
                     layer = target.model.layers[index]
+                    if layer.tmix.far_salience_slots:
+                        hooks.enter_context(layer.tmix.salience_router.register_forward_hook(
+                            capture_trace,
+                        ))
                     if layer.tmix.far_positive_bank:
                         hooks.enter_context(layer.tmix.far_pos_mass.register_forward_hook(
                             capture_mass,
@@ -1433,7 +1452,7 @@ def _calibrate_positive_banks(source, target, ids, *, sequences=32, steps=192):
     config = target.config
     if not config.gqa_far_positive_bank:
         raise ValueError("Positive calibration requires a positive bank")
-    start = config.gqa_local_window + config.gqa_sink_tokens
+    start = config.gqa_local_window + config.gqa_sink_tokens + config.gqa_far_salience_slots
     if ids.size(1) <= start or not len(ids) or sequences < 1:
         raise ValueError("Positive calibration requires long sequences with far-active queries")
     device = target.device
@@ -1459,11 +1478,19 @@ def _calibrate_positive_banks(source, target, ids, *, sequences=32, steps=192):
                         first = None if first is None else first.to(device)
                         inputs = layer.input_layernorm(hidden)
                         queries = _far_query_positions(inputs, start, 64, generator)
+                        frontend = salient = None
+                        if mixer.far_salience_slots:
+                            pos = torch.arange(inputs.size(1), device=device)[None]
+                            frontend = mixer._frontend_inputs(
+                                inputs, pos, first, return_salience=True,
+                            )
+                            salient = frontend[-1].trace.mask(queries)
                         teacher = _sampled_far_targets(
                             source.model.layers[i].self_attn, source.model.rotary_emb, inputs,
                             queries, mixer.local_window, mixer.sink_tokens, positive=True,
+                            salient_mask=salient,
                         )
-                        yield inputs, first, queries, teacher
+                        yield inputs, first, queries, teacher, frontend
 
                 metrics[i] = calibrate_positive_bank(mixer, samples(), steps=steps)
                 print(f"Positive bank layer {i} {json.dumps(metrics[i])}", flush=True)
@@ -1527,6 +1554,7 @@ def convert_qwen35(
     gqa_far_router_stats: bool = False,
     gqa_far_readout_rank: int = 0,
     gqa_far_positive_bank: bool = False,
+    gqa_far_salience_slots: int = 0,
     calibrate_positive_bank: bool = False,
     positive_bank_calibration_seqs: int = 32,
     gqa_static_init=False,
@@ -1575,6 +1603,7 @@ def convert_qwen35(
         gqa_far_router_stats=gqa_far_router_stats,
         gqa_far_readout_rank=gqa_far_readout_rank,
         gqa_far_positive_bank=gqa_far_positive_bank,
+        gqa_far_salience_slots=gqa_far_salience_slots,
     )
     frontend = config.gqa_frontend_kwargs()
     config.rwkv_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
@@ -2057,6 +2086,7 @@ def main():
     parser.add_argument("--gqa-far-router-stats", action="store_true")
     parser.add_argument("--gqa-far-readout-rank", type=int, default=0)
     parser.add_argument("--gqa-far-positive-bank", action="store_true")
+    parser.add_argument("--gqa-far-salience-slots", type=int, default=0)
     parser.add_argument("--calibrate-positive-bank", action="store_true")
     parser.add_argument("--positive-bank-calibration-seqs", type=int, default=32)
     parser.add_argument("--gqa-static-init", action="store_true",
@@ -2166,6 +2196,8 @@ def main():
         parser.error("Restoring source GDN precision requires --global-kl-from with frozen GDN")
     if args.global_kl_logit_chunk_size < 1:
         parser.error("--global-kl-logit-chunk-size must be positive")
+    if args.gqa_far_salience_slots < 0:
+        parser.error("--gqa-far-salience-slots must be nonnegative")
     if args.gqa_far_readout_rank < 0:
         parser.error("--gqa-far-readout-rank must be nonnegative")
     if not 0 <= args.global_kl_far_weight < math.inf:
@@ -2187,11 +2219,14 @@ def main():
     launch_distributed = world_size > 1 and not initialized
     if launch_distributed and (args.mode == "audit" or not args.device.startswith("cuda")):
         parser.error("torchrun requires CUDA and a conversion or Global KL run")
-    if args.global_kl_from and (
-        not args.calibration_tokens
-        or not (args.global_kl_steps or args.calibrate_positive_bank or args.gqa_far_positive_bank)
-    ):
-        parser.error("--global-kl-from requires tokens and KL steps or bank calibration")
+    if args.global_kl_from:
+        needs_tokens = (
+            args.global_kl_steps or args.calibrate_positive_bank or args.gqa_far_positive_bank
+        )
+        if needs_tokens and not args.calibration_tokens:
+            parser.error("--global-kl-from requires tokens for KL steps or bank calibration")
+        if not needs_tokens and not args.gqa_far_salience_slots:
+            parser.error("--global-kl-from requires KL steps, bank calibration or salience slots")
     separate_packs = (
         args.global_kl_training_tokens or args.global_kl_validation_tokens
         or args.global_kl_validation_context_length is not None
@@ -2264,7 +2299,7 @@ def _run_conversion(args, parser, rank):
         ids = _load_calibration_tokens(
             args.calibration_tokens, count=args.calibration_count, length=args.context_length
         )
-    elif args.mode == "full":
+    elif args.mode == "full" and not args.global_kl_from:
         ids = build_packed_sequences(
             tokenizer, count=args.calibration_count or 8, context_length=args.context_length or 64
         ).input_ids
@@ -2289,6 +2324,7 @@ def _run_conversion(args, parser, rank):
             restore_gdn=restore_gdn,
             gqa_far_readout_rank=args.gqa_far_readout_rank,
             gqa_far_positive_bank=args.gqa_far_positive_bank,
+            gqa_far_salience_slots=args.gqa_far_salience_slots,
         )
         calibration = None
         if args.calibrate_positive_bank or (
@@ -2371,6 +2407,7 @@ def _run_conversion(args, parser, rank):
         gqa_far_router_stats=args.gqa_far_router_stats,
         gqa_far_readout_rank=args.gqa_far_readout_rank,
         gqa_far_positive_bank=args.gqa_far_positive_bank,
+        gqa_far_salience_slots=args.gqa_far_salience_slots,
         calibrate_positive_bank=args.calibrate_positive_bank,
         positive_bank_calibration_seqs=args.positive_bank_calibration_seqs,
         gqa_static_init=args.gqa_static_init,

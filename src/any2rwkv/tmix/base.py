@@ -1,6 +1,7 @@
 """Shared surgery operations on the canonical RWKV-7 TimeMix."""
 
 from dataclasses import asdict
+from heapq import heapify, heapreplace
 from typing import NamedTuple
 
 import torch
@@ -136,6 +137,183 @@ class HybridFrontendState(NamedTuple):
     win_a_lr: torch.Tensor
     win_k_raw: torch.Tensor
     pos_z: torch.Tensor
+    win_sal: torch.Tensor
+    sal_k: torch.Tensor
+    sal_v: torch.Tensor
+    sal_pos: torch.Tensor
+    sal_score: torch.Tensor
+    sal_w_lr: torch.Tensor
+    sal_a_lr: torch.Tensor
+    sal_k_raw: torch.Tensor
+
+
+if torch.version.cuda is not None:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _window_sum_kernel(Delta, Scores, length, window: tl.constexpr, block: tl.constexpr):
+        # Each lane owns one source and visits its future queries in time order.
+        row = tl.program_id(1)
+        i = tl.program_id(0) * block + tl.arange(0, block)
+        dst = Scores + row * (length + window) + i
+        score = tl.load(dst, i < length + window, 0.0)
+        for lag in range(1, window):
+            t = i - window + lag
+            ptr = Delta + (row * length + t) * window + window - 1 - lag
+            score += tl.load(ptr, (t >= 0) & (t < length), 0.0)
+        tl.store(dst, score, i < length + window)
+
+    @triton.jit
+    def _salience_kernel(
+        Scores, Old, Bounds, Writes, Updates, Initial, Final,
+        length, stride, heads: tl.constexpr, capacity: tl.constexpr, chunk: tl.constexpr,
+        block: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        begin = tl.load(Bounds + row // heads * 2)
+        end = tl.load(Bounds + row // heads * 2 + 1)
+        slots = tl.arange(0, block)
+        active = slots < capacity
+        priorities = tl.load(Old + row * capacity + slots, active, float("inf"))
+        sources = tl.where(priorities >= 0, slots, -1)
+        # One warp per stream. Keep priorities in registers and export only the
+        # chunk snapshots and one replacement event per token.
+        for t in range(length):
+            if t % chunk == 0:
+                tile = row * tl.cdiv(length, chunk) + t // chunk
+                tl.store(Initial + tile * capacity + slots, sources, active)
+            score = tl.load(Scores + row * stride + t)
+            minimum, index = tl.min(priorities, 0, return_indices=True)
+            evict = (t >= begin) & (t < end)
+            take = evict & (score > minimum)
+            update = take & (slots == index)
+            displaced = tl.max(tl.where(update, sources, -1), 0)
+            incoming = capacity + t
+            source = tl.where(take, displaced, tl.where(evict, incoming, -1))
+            tl.store(Writes + row * length + t, source)
+            tl.store(Updates + row * length + t, tl.where(take, index, capacity))
+            priorities = tl.where(update, score, priorities)
+            sources = tl.where(update, incoming, sources)
+        tl.store(Final + row * capacity + slots, sources, active)
+
+
+_SAL_CHUNK = 64
+
+
+class _SalienceTrace(NamedTuple):
+    # Source order is [previous salient slots, chronological ring, current tokens].
+    writes: torch.Tensor
+    candidates: torch.Tensor
+    slots: torch.Tensor
+    final: torch.Tensor
+    scores: torch.Tensor
+    win_sal: torch.Tensor
+
+    def mask(self, queries):
+        """Sample the exact salient set for a fresh (uncached) document."""
+        b, h, length = self.writes.shape
+        rows = torch.arange(b, device=queries.device)[:, None, None]
+        heads = torch.arange(h, device=queries.device)[None, :, None]
+        q = queries[:, None]
+        candidates = self.candidates[rows, heads, q // _SAL_CHUNK]
+        slots = self.slots[rows, heads, q // _SAL_CHUNK, q % _SAL_CHUNK]
+        start = self.final.size(-1) + self.win_sal.size(-1)
+        indices = candidates.gather(-1, slots) - start
+        # Give empty slots their own column so they cannot erase source zero.
+        mask = queries.new_zeros(b, h, queries.size(1), length + 1, dtype=torch.bool)
+        return mask.scatter_(-1, (indices + 1).clamp_min(0), True)[..., 1:]
+
+
+class _Salience(NamedTuple):
+    local: torch.Tensor
+    log_z: torch.Tensor
+    key: torch.Tensor
+    value: torch.Tensor
+    trace: _SalienceTrace | None
+    state: tuple
+
+
+def _gather_heads(x, indices):
+    """Gather independent token indices for each KV head, preserving gradients."""
+    flat = indices.reshape(*indices.shape[:2], -1)
+    selected = x.gather(2, flat.unsqueeze(-1).expand(-1, -1, -1, x.size(-1)))
+    return selected.view(*indices.shape, x.size(-1))
+
+
+class _SalienceRouter(nn.Module):
+    """Simulate strict top-M replacement once, without retaining an autograd graph."""
+
+    @torch.no_grad()
+    def forward(self, scores, previous, pos, mask, window, sink, capacity):
+        b, heads, total = scores.shape
+        length = total - window
+        chunk = _SAL_CHUNK
+        device = scores.device
+        counts = mask.sum(1) if mask is not None else pos.new_full((b,), length)
+        start = pos[:, 0].expand(b)
+        bounds = torch.stack(((window + sink - start).clamp_min(0), counts), -1)
+        old = (
+            scores.new_full((b, heads, capacity), -1.0) if previous is None else previous.sal_score
+        )
+        if scores.is_cuda:
+            writes = pos.new_empty(b, heads, length)
+            updates = torch.empty_like(writes)
+            initial = pos.new_empty(b, heads, triton.cdiv(length, chunk), capacity)
+            final = pos.new_empty(b, heads, capacity)
+            _salience_kernel[(b * heads,)](
+                scores, old, bounds, writes, updates, initial, final,
+                length, total, heads, capacity, chunk, triton.next_power_of_2(capacity),
+                num_warps=1,
+            )
+        else:
+            # A tuple heap has the same first-minimum tie break as Tensor.min in decode.
+            bounds = bounds.tolist()
+            stream = torch.cat((old, scores[..., :length]), -1).flatten(0, 1).tolist()
+            traces = []
+            for i, values in enumerate(stream):
+                begin, end = bounds[i // heads]
+                heap = [(value, j) for j, value in enumerate(values[:capacity])]
+                heapify(heap)
+                slots = [j if value >= 0 else -1 for j, value in enumerate(values[:capacity])]
+                writes = [-1] * length
+                replacements = [capacity] * length
+                initial = []
+                for t in range(0, length, chunk):
+                    initial.extend(slots)
+                    for step in range(max(t, begin), min(t + chunk, end)):
+                        incoming = capacity + step
+                        value = values[incoming]
+                        minimum, slot = heap[0]
+                        if value > minimum:
+                            heapreplace(heap, (value, slot))
+                            replacements[step] = slot
+                            writes[step], slots[slot] = slots[slot], incoming
+                        else:
+                            writes[step] = incoming
+                traces.append(writes + replacements + initial + slots)
+            packed = torch.tensor(traces, device=device, dtype=torch.long).view(b, heads, -1)
+            writes, updates, initial, final = packed.split(
+                [length, length, packed.size(-1) - 2 * length - capacity, capacity], -1,
+            )
+            initial = initial.unflatten(-1, (-1, capacity))
+        # Within each chunk, candidate M+i is the token evicted at offset i.
+        # The latest replacement of a slot wins. The extra column discards rejects.
+        evicted = torch.arange(initial.size(2) * chunk, device=device).view(-1, chunk)
+        candidates = torch.cat((
+            initial, (capacity + evicted.clamp_max(length - 1)).expand(b, heads, -1, -1),
+        ), -1)
+        updates = F.pad(updates, (0, -length % chunk), value=capacity).unflatten(-1, (-1, chunk))
+        slots = torch.arange(capacity + 1, device=device).expand(*updates.shape, -1).clone()
+        offsets = capacity + torch.arange(chunk, device=device)
+        slots.scatter_(-1, updates[..., None], offsets.expand_as(updates)[..., None])
+        slots = slots[..., :capacity].cummax(3).values
+        score = torch.cat((old, scores), -1).gather(2, final.clamp_min(0))
+        score.masked_fill_(final < 0, -1.0)
+        ring = torch.arange(window, device=device)
+        last = counts[:, None] + (ring - start[:, None] - counts[:, None]) % window
+        win_sal = scores.gather(2, last[:, None].expand(-1, heads, -1))
+        return _SalienceTrace(writes, candidates, slots, final, score, win_sal)
 
 
 class _HeadMLP(nn.Module):
@@ -174,7 +352,14 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         far_eviction_only: bool = False, far_rope: bool = True, far_shortcut: bool = True,
         far_q_rank: int = 0, far_write_gate: bool = False, far_router_stats: bool = False,
         far_readout_rank: int = 0, far_positive_bank: bool = False,
+        far_salience_slots: int = 0,
     ):
+        if far_salience_slots < 0:
+            raise ValueError("far_salience_slots must be nonnegative")
+        if far_salience_slots and (local_window <= 0 or not far_eviction_only):
+            raise ValueError(
+                "far_salience_slots requires positive local_window and far_eviction_only"
+            )
         if far_agqa_rank < 0:
             raise ValueError("far_agqa_rank must be nonnegative")
         if far_q_rank < 0:
@@ -200,6 +385,8 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         )
         self.local_window = local_window
         self.sink_tokens = sink_tokens
+        self.far_salience_slots = far_salience_slots
+        self.far_start = local_window + sink_tokens + far_salience_slots
         self.far_eviction_only = far_eviction_only and local_window > 0
         self.far_rope = far_rope
         self.far_shortcut = far_shortcut
@@ -235,6 +422,8 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             self.far_write_gate = nn.Linear(self.w1.shape[1] + self.a1.shape[1], self.num_heads)
             nn.init.zeros_(self.far_write_gate.weight)
             nn.init.zeros_(self.far_write_gate.bias)
+        if far_salience_slots:
+            self.salience_router = _SalienceRouter()
         self.far_positive_bank = far_positive_bank
         if far_positive_bank:
             h, d = self.num_heads, self.head_size
@@ -425,8 +614,14 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
     def _gate_write(self, write, w_lr, a_lr):
         if self.far_write_gate is None:
             return write
-        ctrl = torch.cat((w_lr, a_lr), dim=-1).to(self.far_write_gate.weight.dtype)
-        omega = 2.0 * self.far_write_gate(ctrl).float().sigmoid()
+        gate = self.far_write_gate
+        ctrl = torch.cat((w_lr, a_lr), dim=-1).to(gate.weight.dtype)
+        if ctrl.ndim == 4:
+            weight = gate.weight.unflatten(0, (self.num_kv_heads, self.kv_groups))
+            logits = torch.einsum("bthd,hgd->bthg", ctrl, weight).flatten(2) + gate.bias
+        else:
+            logits = gate(ctrl)
+        omega = 2.0 * logits.float().sigmoid()
         return write * omega.unsqueeze(-1)
 
     def _write_inputs(self, key, value, w_lr, a_lr, rotary, dtype):
@@ -434,8 +629,21 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         key = self._far_key(key)
         if rotary is not None:
             key = self._far_rotary(key, rotary)
+        return self._write_vectors(key, value, w_lr, a_lr, dtype)
+
+    def _write_vectors(self, key, value, w_lr, a_lr, dtype):
         shape = (self.num_heads, self.head_size)
-        decay, rate = self._controls(w_lr, a_lr)
+        if w_lr.ndim == 4:
+            # Each KV head can receive a different source during salience eviction.
+            def project(x, weight):
+                blocks = weight.unflatten(1, (self.num_kv_heads, self.kv_groups * self.head_size))
+                return torch.einsum("bthr,rhf->bthf", x, blocks).flatten(2)
+
+            decay = project(w_lr, self.w2)
+            rate = (self.a0.flatten().float() + project(a_lr, self.a2).float()).sigmoid()
+            rate = rate.to(self.a0.dtype).float()
+        else:
+            decay, rate = self._controls(w_lr, a_lr)
         direction = F.normalize(key.float() * self.k_k.float().reshape(shape), dim=-1)
         rate = rate.unflatten(-1, shape)
         write = key.float() * (1 + (rate - 1) * self.k_a.float().reshape(shape))
@@ -477,7 +685,201 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             for index, tensor in enumerate(writes)
         )
 
-    def _frontend_inputs(self, hidden, pos, v_first, shift=None, previous=None):
+    def _salience_prefill(self, q, k, v, controls, pos, mask, previous):
+        b, length = q.shape[:2]
+        h, w, m = self.num_kv_heads, self.local_window, self.far_salience_slots
+        pos = pos.expand(b, -1)
+        start = pos[:, 0]
+        order = (start[:, None] + torch.arange(w, device=q.device)) % w
+        order = order[:, None].expand(-1, h, -1)
+
+        def history(x, name):
+            if x.ndim == 3:
+                x = x[:, None].expand(-1, h, -1, -1)
+            else:
+                x = x.transpose(1, 2)
+            if previous is None:
+                return F.pad(x, (0, 0, m + w, 0))
+            old = getattr(previous, "win_" + name)
+            if old.ndim == 3:
+                old = old[:, None].expand(-1, h, -1, -1)
+            return torch.cat((getattr(previous, "sal_" + name), _gather_heads(old, order), x), 2)
+
+        keys, values = history(k, "k"), history(v, "v")
+        ring_pos = start[:, None] + torch.arange(-w, length, device=q.device)
+        local, log_z, trace = self._salience_attention(
+            q, keys, values, pos, mask, previous, order, ring_pos,
+        )
+        past = pos.new_full((b, h, m), -1) if previous is None else previous.sal_pos
+        positions = torch.cat((past, ring_pos[:, None].expand(-1, h, -1)), 2)
+        sal_pos = positions.gather(2, trace.final.clamp_min(0)).masked_fill(trace.final < 0, -1)
+        final, writes = [], []
+        for x in (keys, values, *(history(t, name) for t, name in zip(
+            controls, ("w_lr", "a_lr", "k_raw"), strict=True,
+        ))):
+            final.append(_gather_heads(x, trace.final.clamp_min(0)).masked_fill(
+                (trace.final < 0)[..., None], 0,
+            ))
+            writes.append(_gather_heads(x, trace.writes.clamp_min(0)).transpose(1, 2))
+        state = (trace.win_sal, *final[:2], sal_pos, trace.scores, *final[2:])
+        data = _Salience(local, log_z, *writes[:2], trace, state)
+        return writes, trace.writes.transpose(1, 2) >= 0, data
+
+    def _salience_attention(self, q, k, v, pos, mask, previous, order, ring_pos):
+        b, length = q.shape[:2]
+        h, g = self.num_kv_heads, self.kv_groups
+        w, s, m = self.local_window, self.sink_tokens, self.far_salience_slots
+        sink = torch.arange(s, device=q.device)
+        offset = sink - pos[:, :1]
+        index = m + w + offset.clamp(0, length - 1)
+
+        def with_sinks(x, old):
+            if not s:
+                return x.float()
+            current = _gather_heads(x, index[:, None].expand(-1, h, -1))
+            sinks = torch.where((offset < 0)[:, None, :, None], old, current)
+            return torch.cat((sinks, x), 2).float()
+
+        query = q.unflatten(2, (h, g)).transpose(1, 2).float().contiguous()
+        key = with_sinks(k, 0 if previous is None else previous.sink_k)
+
+        # Batch eight 64-query chunks so their overlapping windows share K/V.
+        block = 8 * _SAL_CHUNK
+        offsets = torch.arange(min(block, length), device=q.device)
+        lag = offsets[:, None] - torch.arange(-w, len(offsets), device=q.device)
+        window = (lag >= 0) & (lag < w)
+        bank = torch.arange(m, device=q.device)
+        ring = torch.arange(s + m, s + m + w + length, device=q.device)
+
+        def scores(i, end, trace=None):
+            # Window column j is evicted at query i+j, so it can later serve
+            # as a salient source without gathering a second copy.
+            valid = window[:end - i, :w + end - i] & (ring_pos[:, None, i:w + end] >= s)
+            valid = valid[:, None].expand(-1, h, -1, -1)
+            sources = [sink.expand(b, h, -1)]
+            if trace is not None:
+                tiles = slice(i // _SAL_CHUNK, (i + block) // _SAL_CHUNK)
+                cand = trace.candidates[:, :, tiles]
+                sources.append(s + cand[:, :, 0, :m].clamp_min(0))
+                slots = trace.slots[:, :, tiles]
+                live = cand.unsqueeze(3).expand(-1, -1, -1, _SAL_CHUNK, -1).gather(-1, slots)
+                live = live.flatten(2, 3)[:, :, :end - i]
+                # A slot holds either its initial source or an eviction from this block.
+                indices = torch.where(live < m + i, bank, live - i)
+                valid = F.pad(valid, (m, 0)).scatter_(-1, indices, live >= 0)
+            sources.append(ring[i:w + end].expand(b, h, -1))
+            sources = torch.cat(sources, -1)
+            sinks = (sink <= pos[:, i:end, None])[:, None].expand(-1, h, -1, -1)
+            valid = torch.cat((sinks, valid), -1)
+            rows = query[:, :, i:end].flatten(2, 3)
+            logits = (rows @ _gather_heads(key, sources).mT).unflatten(2, (end - i, g))
+            logits = (logits * self.attn_scaling).masked_fill_(~valid.unsqueeze(3), -torch.inf)
+            return logits, sources
+
+        # Score each eviction using only local attention. Retain one probability
+        # per KV head and lag, never the overlapping K/V windows or query logits.
+        with torch.no_grad():
+            delta = query.new_empty(b, h, length, w)
+            size = 2 * _SAL_CHUNK
+            columns = offsets[:size, None] + torch.arange(s + 1, s + w + 1, device=q.device)
+            for i in range(0, length, size):
+                end = min(i + size, length)
+                logits, _ = scores(i, end)
+                probs = logits.softmax(-1).sum(3)
+                delta[:, :, i:end] = probs.gather(-1, columns[:end - i].expand(b, h, -1, -1))
+            if mask is not None:
+                delta.masked_fill_(~mask[:, None, :, None], 0)
+            # The diagonal (self) never contributes. Each source accumulates in
+            # query order, starting with the score carried in the previous ring.
+            totals = delta.new_zeros(b, h, length + w)
+            if previous is not None:
+                totals[..., :w] = previous.win_sal.gather(2, order)
+            if delta.is_cuda:
+                _window_sum_kernel[(triton.cdiv(length + w, 32), b * h)](
+                    delta, totals, length, w, 32, num_warps=1,
+                )
+            else:
+                for j in range(w - 2, -1, -1):
+                    totals[..., j + 1:j + 1 + length] += delta[..., j]
+            trace = self.salience_router(totals, previous, pos, mask, w, s, m)
+        del delta
+
+        # Replay the live slots for each query, including multiple replacements
+        # of the same slot within one chunk.
+        local_grad = q.requires_grad or k.requires_grad or v.requires_grad
+        if previous is not None:
+            local_grad = local_grad or any(t.requires_grad for t in previous)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and local_grad):
+            value = with_sinks(v, 0 if previous is None else previous.sink_v)
+            chunks, normalizers = [], []
+            for i in range(0, length, block):
+                end = min(i + block, length)
+                logits, sources = scores(i, end, trace)
+                normalizers.append(logits.logsumexp(-1).transpose(1, 2))
+                local = logits.softmax(-1).flatten(2, 3) @ _gather_heads(value, sources)
+                chunks.append(local.unflatten(2, (end - i, g)).transpose(1, 2))
+            local = torch.cat(chunks, 1).flatten(2, 3)
+            log_z = torch.cat(normalizers, 1).flatten(2, 3)
+            if mask is not None:
+                log_z = log_z.masked_fill(~mask[..., None], 0)
+        return local, log_z, trace
+
+    def _salience_step(self, q, k, v, controls, state):
+        b = len(q)
+        w, s = self.local_window, self.sink_tokens
+        rows = torch.arange(b, device=q.device)
+        slot = state.row_pos % w
+        score = state.win_sal[rows, :, slot]
+        minimum, index = state.sal_score.min(-1)
+        take = (state.row_pos[:, None] >= w + s) & (score > minimum)
+        idx = index.unsqueeze(-1)
+        displaced = state.sal_pos.gather(2, idx).squeeze(-1)
+        valid = (state.row_pos[:, None] >= w + s) & (~take | (displaced >= 0))
+        incoming = state.win_pos[rows, slot, None]
+        state.sal_pos.scatter_(2, idx, torch.where(take, incoming, displaced).unsqueeze(-1))
+        state.sal_score.scatter_(2, idx, torch.where(take, score, minimum).unsqueeze(-1))
+        writes = []
+        for name in ("k", "v", "w_lr", "a_lr", "k_raw"):
+            ring = getattr(state, "win_" + name)
+            bank = getattr(state, "sal_" + name)
+            evicted = ring[rows, :, slot] if ring.ndim == 4 else ring[rows, slot, None]
+            old = _gather_heads(bank, idx).squeeze(2)
+            new = torch.where(take[..., None], evicted, old)
+            writes.append(torch.where(take[..., None], old, evicted)[:, None])
+            bank.scatter_(2, idx[..., None].expand(-1, -1, -1, bank.size(-1)), new.unsqueeze(2))
+
+        self._update_frontend_state_step(k, v, state, controls)
+        local, log_z = self._local_attention_step(q, state, slot)
+        return writes, valid[:, None], _Salience(local, log_z, *writes[:2], None, ())
+
+    def _salience_writes(self, sources, valid, dtype):
+        # KV heads may now be writing completely different tokens. Use only the
+        # matching input and output block of each AGQA adapter.
+        key, value, w_lr, a_lr, raw = sources
+        h, g, d = self.num_kv_heads, self.kv_groups, self.head_size
+
+        def expand(x, name):
+            base = x.unsqueeze(-2).expand(-1, -1, -1, g, -1).flatten(-2)
+            if self.far_agqa_rank:
+                down = getattr(self, f"far_{name}_down").weight.unflatten(1, (h, d))
+                up = getattr(self, f"far_{name}_up").weight.unflatten(0, (h, g * d))
+                z = torch.einsum("bthd,rhd->bthr", x.to(down), down)
+                delta = torch.einsum("bthr,hfr->bthf", F.silu(z), up)
+                base = base + delta.to(base.dtype)
+            return base.flatten(2)
+
+        key = expand(key if self.far_rope else raw, "k").unflatten(-1, (self.num_heads, d))
+        writes = self._write_vectors(key, expand(value, "v"), w_lr, a_lr, dtype)
+        inactive = ~valid.repeat_interleave(g * d, -1)
+        return tuple(
+            x.masked_fill(inactive, -torch.inf if i == 0 else 0)
+            for i, x in enumerate(writes)
+        )
+
+    def _frontend_inputs(
+        self, hidden, pos, v_first, shift=None, previous=None, *, mask=None, step_fast=False,
+        return_salience=False,
+    ):
         shifted = _shift_inputs(self, hidden, shift)
         q, w_lr, key, value, a_lr, gate, first, local_value = self._project_wkv(
             *shifted, v_first, mix_value=not self.far_eviction_only,
@@ -488,6 +890,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         if self.q_norm is not None:
             q, key = self.q_norm(q), self.k_norm(key)
         q_far, key_far = self._far_query(q), key
+        raw_key = key
         far_rotary = None
         if self.rotary is not None:
             rotary = self.rotary(hidden, pos)
@@ -498,6 +901,25 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                     far_rotary = rotary
                 else:
                     key_far = key
+        if self.far_salience_slots:
+            v = local_value.unflatten(-1, kv_shape)
+            controls = (w_lr, a_lr, key[..., :0] if self.far_rope else raw_key)
+            with torch.autocast(device_type=hidden.device.type, enabled=False):
+                if step_fast:
+                    sources, valid, data = self._salience_step(q, key, v, controls, previous)
+                else:
+                    sources, valid, data = self._salience_prefill(
+                        q, key, v, controls, pos, mask, previous,
+                    )
+                writes = self._salience_writes(sources, valid, hidden.dtype)
+            shortcut = (None, None)
+            if self.far_shortcut:
+                shortcut = self._write_inputs(
+                    key_far, value, w_lr, a_lr, far_rotary, hidden.dtype,
+                )[1:3]
+            inputs = (q_far.flatten(-2).to(hidden.dtype), *writes)
+            result = (inputs, gate, first, q, key, v, controls, shortcut)
+            return (*result, data) if return_salience else result
         # Zero-width tensors keep cache operations uniform without allocating unused rings.
         if self.far_eviction_only:
             raw_key = key_far if key_far is not key else key[..., :0]
@@ -515,7 +937,9 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         if self.far_eviction_only:
             writes = self._evicted_writes(hidden, pos, previous, writes)
         inputs = (q_far.flatten(-2).to(hidden.dtype), *writes)
-        return inputs, gate, first, q, key, local_value.unflatten(-1, kv_shape), controls, shortcut
+        v = local_value.unflatten(-1, kv_shape)
+        result = (inputs, gate, first, q, key, v, controls, shortcut)
+        return (*result, None) if return_salience else result
 
     def _scan(self, inputs, hidden, state=None, cache=None, mask=None, *, positive=None):
         flash = hidden.is_cuda and hidden.dtype == torch.bfloat16
@@ -649,56 +1073,70 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
                 in_sink, row_pos, previous.sink_pos[rows, s_slot],
             )
 
-    def _local_attention_step(self, q, state):
-        """Attend to the updated ring and non-overlapping sinks in place."""
-        row_pos = state.row_pos
-        # Accumulate in FP32 without materializing FP32 copies of the window on CUDA.
+    def _local_attention_step(self, q, state, slot=None):
+        """Read the updated ring and optional salient bank in physical slot order."""
+        # Accumulate in FP32 without materializing FP32 copies of either bank on CUDA.
         fp32 = self.far_eviction_only or self.far_positive_bank
         precise = fp32 and q.is_cuda and state.win_k.dtype == torch.bfloat16
         dtype = torch.float32 if fp32 else state.win_k.dtype
-        q_step = q[:, 0].unflatten(1, (self.num_kv_heads, self.kv_groups))
-        if precise:
-            win_score = torch.bmm(
-                q_step.flatten(0, 1), state.win_k.flatten(0, 1).mT, out_dtype=torch.float32,
-            ).unflatten(0, q_step.shape[:2])
-        else:
-            win_score = (q_step.to(dtype) @ state.win_k.to(dtype).transpose(-1, -2)).float()
-        win_score = win_score * self.attn_scaling
-        win_valid = (state.win_pos >= 0) & (row_pos[:, None] - state.win_pos < self.local_window)
-        win_score = win_score.masked_fill(~win_valid[:, None, None, :], -torch.inf)
-        if self.sink_tokens:
-            sink_score = (q_step.to(dtype) @ state.sink_k.to(dtype).transpose(-1, -2)).float()
-            sink_score = sink_score * self.attn_scaling
-            sink_valid = (
-                (state.sink_pos >= 0) & (state.sink_pos <= row_pos[:, None] - self.local_window)
-            )
-            sink_score = sink_score.masked_fill(~sink_valid[:, None, None, :], -torch.inf)
-            score = torch.cat((sink_score, win_score), dim=-1)
-        else:
-            score = win_score
-        probs = score.softmax(-1)
-        win_w = probs[..., self.sink_tokens :].to(dtype)
-        if precise:
+        query = q[:, 0].unflatten(1, (self.num_kv_heads, self.kv_groups))
+
+        def scores(keys):
+            if precise:
+                return torch.bmm(
+                    query.flatten(0, 1), keys.flatten(0, 1).mT, out_dtype=torch.float32,
+                ).unflatten(0, query.shape[:2])
+            return (query.to(dtype) @ keys.to(dtype).mT).float()
+
+        def read(weights, values):
+            if not precise:
+                return weights.to(dtype) @ values.to(dtype)
             # Split probabilities into two BF16 rows for a single grouped matmul.
-            high = win_w.bfloat16()
-            weights = torch.cat((high, (win_w - high).bfloat16()), dim=-2)
-            values = torch.bmm(
-                weights.flatten(0, 1), state.win_v.flatten(0, 1), out_dtype=torch.float32,
-            ).unflatten(0, q_step.shape[:2])
-            hi, lo = values.chunk(2, dim=-2)
-            local = hi + lo
+            high = weights.bfloat16()
+            pair = torch.cat((high, (weights - high).bfloat16()), dim=-2)
+            result = torch.bmm(
+                pair.flatten(0, 1), values.flatten(0, 1), out_dtype=torch.float32,
+            ).unflatten(0, query.shape[:2])
+            hi, lo = result.chunk(2, dim=-2)
+            return hi + lo
+
+        s, w = self.sink_tokens, self.local_window
+        score = scores(state.win_k) * self.attn_scaling
+        if slot is not None:
+            # Sinks always use their dedicated slots and accrue no window salience.
+            valid = state.win_pos >= s
         else:
-            local = win_w @ state.win_v.to(dtype)
-        if self.sink_tokens:
-            sink_w = probs[..., : self.sink_tokens].to(dtype)
-            local = sink_w @ state.sink_v.to(dtype) + local
+            valid = (state.win_pos >= 0) & (state.row_pos[:, None] - state.win_pos < w)
+        score.masked_fill_(~valid[:, None, None], -torch.inf)
+        if s:
+            sink = (query.to(dtype) @ state.sink_k.to(dtype).mT).float() * self.attn_scaling
+            valid = state.sink_pos >= 0
+            if slot is None:
+                valid = valid & (state.sink_pos <= state.row_pos[:, None] - w)
+            sink.masked_fill_(~valid[:, None, None], -torch.inf)
+            score = torch.cat((sink, score), -1)
+        if slot is not None:
+            # Only local attention received from later queries affects eviction.
+            delta = score.softmax(-1)[..., s:].sum(dim=2)
+            index = slot[:, None, None].expand(-1, self.num_kv_heads, -1)
+            delta.scatter_(2, index, 0.0)
+            state.win_sal.scatter_(2, index, 0.0).add_(delta)
+            sal = scores(state.sal_k) * self.attn_scaling
+            sal.masked_fill_(state.sal_pos[:, :, None] < 0, -torch.inf)
+            score = torch.cat((score, sal), -1)
+        probs = score.softmax(-1)
+        local = read(probs[..., s:s + w], state.win_v)
+        if s:
+            local = probs[..., :s].to(dtype) @ state.sink_v.to(dtype) + local
+        if slot is not None:
+            local = local + read(probs[..., s + w:], state.sal_v)
         log_z_l = None
-        if self.far_router_stats is not None or self.far_positive_bank:
-            log_z_l = score.logsumexp(dim=-1).flatten(1, 2).unsqueeze(1)
+        if slot is not None or self.far_router_stats is not None or self.far_positive_bank:
+            log_z_l = score.logsumexp(-1).flatten(1, 2).unsqueeze(1)
         return local.float().flatten(1, 2).unsqueeze(1), log_z_l
 
     def _router_stats(self, log_z_l, pos, raw):
-        far_n = (pos - self.local_window - self.sink_tokens + 1).clamp_min(0)
+        far_n = (pos - self.far_start + 1).clamp_min(0)
         log_far_n = far_n.float().log1p().unsqueeze(-1).expand_as(log_z_l)
         read = raw.float().reshape(*log_z_l.shape, self.head_size)
         log_read_rms = read.square().mean(dim=-1).add(1e-6).sqrt().log1p()
@@ -708,7 +1146,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         stats = torch.stack((log_z_l, log_n, log_rms), dim=-1)
         return (stats * self.far_router_stats).sum(dim=-1)
 
-    def _next_frontend_state(self, k, v, row_pos, count, previous, controls, pos_z):
+    def _next_frontend_state(self, k, v, row_pos, count, previous, controls, pos_z, salience):
         end = row_pos + count
 
         def update(slots, old_pos, tensors):
@@ -745,7 +1183,17 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
         )
         if pos_z is None:
             pos_z = k.new_empty(len(k), self.num_heads, 0, dtype=torch.float32)
-        return HybridFrontendState(end, *sinks, win_k, win_v, win_pos, win_w, win_a, win_raw, pos_z)
+        if salience is None:
+            empty = (len(k), self.num_kv_heads, 0)
+            score = k.new_empty(empty, dtype=torch.float32)
+            kv = k.new_empty(*empty, self.head_size)
+            ctrl = k.new_empty(*empty, 0)
+            extra = (score, kv, kv, k.new_empty(empty, dtype=torch.long), score, ctrl, ctrl, ctrl)
+        else:
+            extra = salience.state
+        return HybridFrontendState(
+            end, *sinks, win_k, win_v, win_pos, win_w, win_a, win_raw, pos_z, *extra,
+        )
 
     def forward(self, hidden, v_first=None, *, cache=None, position_ids=None, attention_mask=None):
         batch, length = hidden.shape[:2]
@@ -786,14 +1234,24 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             )
         elif position_ids is not None:
             pos = position_ids.expand_as(pos)
-        inputs, gate, first, q, k, v, controls, shortcut = self._frontend_inputs(
-            hidden, pos, v_first, shift, previous,
+        inputs, gate, first, q, k, v, controls, shortcut, salience = self._frontend_inputs(
+            hidden, pos, v_first, shift, previous, mask=mask, step_fast=step_fast,
+            return_salience=True,
         )
         positive = pos_z = None
         if self.far_positive_bank:
             with torch.autocast(device_type=hidden.device.type, enabled=False):
                 pi, log_scale = self._positive_query(q)
-                phi, native = self._positive_writes(k, v, pos, mask, previous)
+                if salience is None:
+                    phi, native = self._positive_writes(k, v, pos, mask, previous)
+                else:
+                    inactive = (pos < self.far_start) if mask is None else (
+                        (pos < self.far_start) | ~mask
+                    )
+                    key = salience.key.repeat_interleave(self.kv_groups, 2)
+                    native = salience.value.repeat_interleave(self.kv_groups, 2)
+                    phi = self._positive_key(key).masked_fill(inactive[..., None, None], 0)
+                    native = native.masked_fill(inactive[..., None, None], 0)
             positive = pi, phi, native
         raw, next_state = self._scan(inputs, hidden, state, cache, mask, positive=positive)
         if self.far_positive_bank:
@@ -806,7 +1264,9 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             -1, (self.num_heads, self.head_size),
         )
         if self.local_window:
-            if step_fast:
+            if salience is not None:
+                local, log_z_l = salience.local, salience.log_z
+            elif step_fast:
                 self._update_frontend_state_step(k, v, previous, controls)
                 local, log_z_l = self._local_attention_step(q, previous)
             else:
@@ -821,7 +1281,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             if self.far_router_stats is not None:
                 router_logits = router_logits + self._router_stat_logits(log_z_l, log_n, log_rms)
             alpha = router_logits.sigmoid()
-            far_active = (pos >= self.local_window + self.sink_tokens).unsqueeze(-1)
+            far_active = (pos >= self.far_start).unsqueeze(-1)
             alpha = (alpha * far_active).unsqueeze(-1)
             baseline = (1 - alpha) * local + alpha * far
             if self.far_positive_bank:
@@ -847,6 +1307,7 @@ class HybridFrontendRwkvAttention(GaugeRwkvAttention):
             else:
                 cache.frontend_states[self.layer_idx] = self._next_frontend_state(
                     k, v, row_pos, length if mask is None else count, previous, controls, pos_z,
+                    salience,
                 )
         if order is not None:
             out = out.masked_fill(~mask.unsqueeze(-1), 0)[rows, destination]
