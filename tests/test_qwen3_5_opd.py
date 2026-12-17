@@ -206,6 +206,29 @@ def test_recurrent_generation_and_weight_sync(student, tokenizer, tmp_path):
     asyncio.run(exercise())
 
 
+@torch.no_grad()
+def test_salience_rollout_cache_rows():
+    model = _hybrid_student(
+        tiny_qwen("27b"), eviction=True, gqa_far_positive_bank=True, gqa_far_salience_slots=8,
+    )
+    prefix = model(torch.randint(3, 31, (2, 28)), use_cache=True).cache
+    cache = Qwen35RWKVCache(model.config)
+    cache.copy_frontend_rows(prefix, torch.tensor([2, 0]), 3)
+    state = cache.frontend_states[1]
+    assert (state.sal_pos[1] == -1).all() and (state.sal_score[1] == -1).all()
+    for copied, original in zip(state, prefix.frontend_states[1], strict=True):
+        assert torch.equal(copied[[2, 0]], original)
+    cache.batch_repeat_interleave(2)
+    cache.batch_select_indices(torch.tensor([4, 0, 5]))
+    cache.reset(torch.tensor([2]))
+    reset = cache.frontend_states[1]
+    for x, y in zip(reset, prefix.frontend_states[1], strict=True):
+        assert torch.equal(x[:2], y)
+    assert (reset.sal_pos[2] == -1).all() and (reset.sal_score[2] == -1).all()
+    assert not reset.win_sal[2].count_nonzero()
+    assert not reset.pos_z[2].count_nonzero()
+
+
 @pytest.mark.parametrize(("device", "eviction"), [("cpu", False), ("cuda", False), ("cuda", True)])
 @torch.no_grad()
 def test_hybrid_generation_matches_uncached_forward(tokenizer, device, eviction):

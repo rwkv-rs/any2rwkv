@@ -374,6 +374,69 @@ def _gqa():
     ).eval()
 
 
+@pytest.mark.parametrize("window", [1, 16])
+@torch.no_grad()
+def test_salience_partition_and_displaced_sources(window):
+    torch.manual_seed(412)
+    sink, capacity, length = 4, 8, 85
+    mixer = HybridFrontendRwkvAttention(
+        RwkvConfig(hidden_size=256, head_size=64), 0, num_kv_heads=2,
+        local_window=window, sink_tokens=sink, far_eviction_only=True,
+        far_positive_bank=True, far_salience_slots=capacity, far_shortcut=False,
+    )
+    initialize_controls(mixer)
+    hidden = torch.randn(2, length, 256)
+    pos = torch.arange(length).expand(len(hidden), -1)
+    inputs, gate, _, q, k, v, _, _, data = mixer._frontend_inputs(
+        hidden, pos, None, return_salience=True,
+    )
+    scores = (q.transpose(1, 2) @ k.transpose(1, 2).repeat_interleave(2, 1).mT) / 8
+    delta = pos[0, :, None] - pos[0]
+    local = (delta >= 0) & ((delta < window) | (pos[0] < sink))
+    probs = scores.masked_fill(~local, -torch.inf).softmax(-1)
+    received = probs.masked_fill((delta <= 0) | (delta >= window), 0)
+    received = received.unflatten(1, (2, 2)).sum(2).sum(2)
+    salient = data.trace.mask(pos)
+    writes = data.trace.writes
+    written = torch.zeros_like(received, dtype=torch.long)
+    slots = torch.full((2, 2, capacity), -1)
+    priorities = torch.full_like(slots, -1.0, dtype=torch.float32)
+    for t in range(length):
+        if t >= window + sink:
+            minimum, index = priorities.min(-1, keepdim=True)
+            score = received[:, :, t - window, None]
+            accept = score > minimum
+            old = slots.gather(2, index)
+            source = torch.where(accept, old, t - window)
+            slots.scatter_(2, index, torch.where(accept, t - window, old))
+            priorities.scatter_(2, index, torch.where(accept, score, minimum))
+        if t < mixer.far_start:
+            assert (writes[:, :, t] == -1).all()
+        else:
+            assert torch.equal(writes[:, :, t:t + 1], source + capacity + window)
+            written.scatter_add_(2, source, torch.ones_like(source))
+            for native, selected in ((k, data.key), (v, data.value)):
+                src = source[..., None].expand(-1, -1, -1, 64)
+                expected = native.transpose(1, 2).gather(2, src).squeeze(2)
+                assert torch.equal(selected[:, t], expected)
+        partition = written + salient[:, :, t].long() + local[t].long()
+        assert (partition == (pos[0] <= t).long()).all()
+    assert torch.equal(data.trace.final - window - capacity, slots)
+    torch.testing.assert_close(data.trace.scores, priorities)
+    if window == 1:
+        # All scores tie at zero. Fill slots in order and never replace on equality.
+        assert (slots == torch.arange(sink, sink + capacity)).all()
+    assert inputs[1][:, :mixer.far_start].isneginf().all()
+    assert all(not t[:, :mixer.far_start].count_nonzero() for t in inputs[2:])
+    exact = local | salient.repeat_interleave(2, 1)
+    logits = scores.masked_fill(~exact, -torch.inf)
+    expected = (logits.softmax(-1) @ v.transpose(1, 2).repeat_interleave(2, 1)).transpose(1, 2)
+    torch.testing.assert_close(data.local, expected)
+    torch.testing.assert_close(data.log_z, logits.logsumexp(-1).transpose(1, 2))
+    full = mixer.o_proj(expected.flatten(2) * gate)
+    torch.testing.assert_close(mixer(hidden)[0][:, :mixer.far_start], full[:, :mixer.far_start])
+
+
 @torch.no_grad()
 def test_positive_prototypes_cluster_in_key_covariance_metric():
     mixer = HybridFrontendRwkvAttention(
