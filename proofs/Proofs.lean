@@ -32,9 +32,26 @@ public import Proofs.SampleComplexity
 #print axioms Proofs.student_prefix_distillation_error
 #print axioms Proofs.student_prefix_distillation_ceiling
 #print axioms Proofs.student_prefix_distillation_ceiling_strict
+#print axioms Proofs.attention_mass_content_error
+#print axioms Proofs.positive_read_mixture
+#print axioms Proofs.free_mass_mixture
+#print axioms Proofs.shared_normalizer_mixture
+#print axioms Proofs.projected_retrieval_certificate
+#print axioms Proofs.projected_retrieval_sharp
+#print axioms Proofs.projected_retrieval_optimum
+#print axioms Proofs.exact_indexed_recall_bits
 #print axioms Proofs.static_attention_rank_bound
 #print axioms Proofs.static_attention_identity_lower_bound
 #print axioms Proofs.static_attention_identity_lower_bound_tight
+#print axioms Proofs.value_partition_recurrence_equiv
+#print axioms Proofs.delta_order_commutator
+#print axioms Proofs.diagonal_delta_energy_identity
+#print axioms Proofs.diagonal_delta_energy_bound
+#print axioms Proofs.orthogonal_dplr_exact_overwrite_energy
+#print axioms Proofs.orthogonal_dplr_exact_overwrite_energy_iff
+#print axioms Proofs.diagonal_scale_recurrence_conjugacy
+#print axioms Proofs.bounded_correction_gate_gain
+#print axioms Proofs.microhead_gate_monotone
 
 #print axioms Proofs.sample_matrix_nonzero_kernel
 #print axioms Proofs.linear_identifiability_sample_lower_bound

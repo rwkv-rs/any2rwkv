@@ -1,0 +1,199 @@
+"""Unit tests for MicroHeadDPLR, Lean P0 numerical invariants, and LESSPositiveState."""
+
+import torch
+import torch.nn.functional as F
+
+from any2rwkv.tmix import (
+    LESSPositiveState,
+    MicroHeadDPLR,
+    chunk_dplr_parallel_reads,
+    chunk_dplr_scan,
+    sequential_dplr_scan,
+)
+from paper.experiments.grouped import GroupedState
+from paper.experiments.micro_eval import boundary_blend, exact_swa_full, window_targets
+
+
+def test_value_partition_equivalence_p0_1():
+    """Verify Lean P0-1: 4x64x64 MicroHeadDPLR matches 1x64x256 GroupedState to FP64 precision."""
+    torch.manual_seed(7)
+    src = GroupedState(groups=2, heads=8, width=256, rank=64, erase=True).eval()
+    micro = MicroHeadDPLR.from_grouped_state(
+        src, mode="shared_scalar", indep_qk_rank=0, dynamic_gate=False,
+    ).eval()
+
+    g_dim, heads, length, width, chunk = 2, 8, 128, 256, 32
+    key = torch.randn(g_dim, length, width, dtype=torch.float64)
+    val = torch.randn(g_dim, length, width, dtype=torch.float64)
+    query = torch.randn(length // chunk, heads, width, dtype=torch.float64)
+
+    with torch.no_grad():
+        u0 = F.normalize(key @ src.key.double() + src.offset.double(), dim=-1)
+        r_ctrl, d_ctrl = (key @ src.control.double() + src.initial.double()).unbind(-1)
+        beta0 = r_ctrl.sigmoid().unsqueeze(-1)
+        lw0 = -F.softplus(d_ctrl.clamp(-14.0, -3.0)).unsqueeze(-1)
+        q0 = (
+            F.normalize(query.transpose(0, 1) @ src.query.double() + src.read_bias.double(), dim=-1)
+            * src.scale.double()[:, None, None]
+        )
+        q0 = q0.unflatten(0, (g_dim, -1)).transpose(1, 2)
+
+        state = torch.zeros(g_dim, 64, width, dtype=torch.float64)
+        ref_reads = []
+        for t in range(length):
+            mem = lw0[:, t].exp().unsqueeze(-1) * state
+            err = val[:, t] - (u0[:, t].unsqueeze(1) @ mem).squeeze(1)
+            state = mem + (u0[:, t] * beta0[:, t]).unsqueeze(-1) * err.unsqueeze(1)
+            if (t + 1) % chunk == 0:
+                ref_reads.append((q0[:, (t + 1) // chunk - 1] @ state).flatten(0, 1))
+        ref_reads = torch.stack(ref_reads, dim=0)
+
+        u, eta, log_w, delta = micro.writes(key, dtype=torch.float64)
+        v_blocks = val.unflatten(-1, (4, 64)).transpose(1, 2).flatten(0, 1)
+        states = chunk_dplr_scan(
+            u, v_blocks, eta, log_w, delta, chunk=chunk,
+        ).unflatten(0, (g_dim, 4))
+        r = micro.reads(query, dtype=torch.float64)
+        micro_reads = (r @ states).permute(2, 0, 3, 1, 4).flatten(1, 2).flatten(2)
+
+    assert (ref_reads - micro_reads).abs().max().item() < 1e-12
+
+
+def test_ortho_dplr_chunk_parallel_and_energy_p0_4():
+    """Verify Lean P0-4 orthogonality, exact overwrite, energy bound, and scan equivalence."""
+    torch.manual_seed(11)
+    net = MicroHeadDPLR(mode="ortho_dplr", indep_qk_rank=8, dynamic_gate=True).eval()
+    with torch.no_grad():
+        net.w_up.normal_(0, 0.3)
+        net.d_up.normal_(0, 0.5)
+        net.k_up.normal_(0, 0.1)
+        net.q_up.normal_(0, 0.1)
+
+    g_dim, heads, length, width, chunk = 2, 8, 96, 256, 32
+    key = torch.randn(g_dim, length, width, dtype=torch.float64)
+    val = torch.randn(g_dim, length, width, dtype=torch.float64)
+    query = torch.randn(length, heads, width, dtype=torch.float64)
+
+    with torch.no_grad():
+        u, eta, log_w, delta = net.writes(key, dtype=torch.float64)
+        assert delta is not None
+        assert (u * delta).sum(-1).abs().max().item() < 1e-12
+
+        v_blocks = val.unflatten(-1, (4, 64)).transpose(1, 2).flatten(0, 1)
+        st_chunk = chunk_dplr_scan(u, v_blocks, eta, log_w, delta, chunk=chunk)
+        st_seq, _, _ = sequential_dplr_scan(
+            u, v_blocks, eta, log_w, delta, chunk=chunk, state_dtype=torch.float64,
+        )
+        assert (st_chunk - st_seq).abs().max().item() < 1e-12
+
+        # Verify causal per-token parallel readout matches token-by-token sequential
+        r = net.reads(query, dtype=torch.float64).flatten(0, 1)
+        par_out, par_st = chunk_dplr_parallel_reads(
+            u, v_blocks, eta, log_w, r, delta, chunk=chunk, s_batch=2,
+        )
+        all_st, seq_st, _ = sequential_dplr_scan(
+            u, v_blocks, eta, log_w, delta, chunk=1, state_dtype=torch.float64,
+        )
+        seq_out = torch.einsum("htqd,htdv->htqv", r, all_st)
+        assert (par_out - seq_out).abs().max().item() < 1e-12
+        assert (par_st - seq_st).abs().max().item() < 1e-12
+
+        # Verify step-by-step Lean P0-4 energy inequality ||S'||_F^2 <= ||S||_F^2 + eta ||v||^2
+        prev = torch.zeros(8, 64, 64, dtype=torch.float64)
+        for t in range(length):
+            nxt = all_st[:, t]
+            lhs = nxt.square().sum(dim=(-2, -1))
+            rhs = (
+                prev.square().sum(dim=(-2, -1)) + eta[:, t, 0] * v_blocks[:, t].square().sum(dim=-1)
+            )
+            assert (lhs <= rhs + 1e-10).all()
+            prev = nxt
+
+
+def test_byte_budgets_and_less_consistency():
+    """Verify exact 64 KiB persistent state budgets and LESS parallel/sequential equivalence."""
+    torch.manual_seed(13)
+    micro = MicroHeadDPLR(mode="ortho_dplr").eval()
+    less = LESSPositiveState(groups=2, heads=8, width=256, rank=62).eval()
+
+    g_dim, heads, length, width = 2, 8, 96, 256
+    key = torch.randn(g_dim, length, width)
+    val = torch.randn(g_dim, length, width)
+    query = torch.randn(length, heads, width)
+    logz = torch.randn(length, heads)
+    local = torch.randn(length, heads, width)
+
+    with torch.no_grad():
+        _, micro_st = micro.sequential_blend(
+            key, val, query, logz, local, state_dtype=torch.float16,
+        )
+        assert micro_st.untyped_storage().nbytes() == 65536
+
+        par_l, (h_par, z_par) = less.parallel_blend(key, val, query, logz, local)
+        seq_l, (h_seq, z_seq) = less.sequential_blend(
+            key, val, query, logz, local, state_dtype=torch.float32,
+        )
+        assert less.persistent_bytes(torch.float16) == 63984 <= 65536
+        assert (par_l - seq_l).abs().max().item() < 1e-4
+        assert (h_par.float() - h_seq).abs().max().item() < 5e-2
+        assert (z_par - z_seq).abs().max().item() < 1e-4
+
+
+def test_slowest_channel_bounds_orthogonal_erase():
+    net = MicroHeadDPLR(groups=1, heads=2, width=8, blocks=2, rank=4)
+    with torch.no_grad():
+        net.initial[..., 1].fill_(-14)
+        net.d_bias[..., 1].fill_(1000)
+        u, eta, log_w, delta = net.writes(torch.zeros(1, 1, 8), dtype=torch.float64)
+    g2 = log_w.exp().amax(dim=-1).square()
+    bound = (1 - g2) * (1 - g2 * (1 - eta[..., 0]))
+    assert (g2 * delta.square().sum(-1) <= bound).all()
+    torch.testing.assert_close((u * delta).sum(-1), torch.zeros_like(g2))
+
+
+def test_causal_blend_short_chunks_and_capped_router():
+    torch.manual_seed(32)
+    k, v = torch.randn(2, 2, 67, 8)
+    q, local = torch.randn(2, 67, 4, 8)
+    logz = torch.randn(67, 4)
+    micro = MicroHeadDPLR(groups=2, heads=4, width=8, blocks=2, rank=4)
+    positive = LESSPositiveState(groups=2, heads=4, width=8, rank=4)
+    with torch.no_grad():
+        micro.ratio.normal_(0, 0.1)
+        micro.rel_w.normal_(0, 0.1)
+        micro.d_up.normal_(0, 0.1)
+    for net in (micro, positive):
+        full, _ = net.parallel_blend(k, v, q, logz, local, clamp_counts=17)
+        ref, _ = net.sequential_blend(k, v, q, logz, local, state_dtype=torch.float32,
+                                      clamp_counts=17)
+        torch.testing.assert_close(full, ref, rtol=1e-5, atol=2e-6)
+        idx = torch.tensor([31, 63])
+        case = dict(key=k, value=v, query=q[idx], local=local[idx], logz=logz[idx], q_ev_idx=idx)
+        boundary = boundary_blend(net, case)
+        raw, _ = net.parallel_blend(k, v, q, logz, local)
+        torch.testing.assert_close(boundary, raw[idx], rtol=1e-5, atol=2e-6)
+        boundary.square().mean().backward()
+        assert all(p.grad is not None and p.grad.isfinite().all() for p in net.parameters())
+    u, eta, lw, delta = micro.writes(k[:, :7])
+    vb = v[:, :7].unflatten(-1, (2, 4)).transpose(1, 2).flatten(0, 1)
+    states = chunk_dplr_scan(u, vb, eta, lw, delta, chunk=32)
+    seq, last, _ = sequential_dplr_scan(u, vb, eta, lw, delta, chunk=32, state_dtype=torch.float32)
+    assert seq.shape == states.shape == (4, 0, 4, 4)
+    _, final = micro.parallel_blend(k[:, :7], v[:, :7], q[:7], logz[:7], local[:7])
+    torch.testing.assert_close(final, last, rtol=1e-5, atol=2e-6)
+
+
+def test_chronological_targets_recover_dense_attention():
+    torch.manual_seed(5)
+    q = torch.randn(1, 17, 4, 8)
+    k, v = torch.randn(2, 1, 17, 2, 8)
+    idx = torch.arange(6, 17)
+    y, z = exact_swa_full(q, k, v, window=4, sinks=2, block=3)
+    local, logz, mass, far = window_targets(q, k, v, idx, window=4, sinks=2)
+    torch.testing.assert_close(local, y[0, idx])
+    torch.testing.assert_close(logz, z[0, idx])
+    dense = F.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=True, enable_gqa=True,
+    )
+    expected = dense[0].transpose(0, 1)[idx]
+    torch.testing.assert_close(torch.lerp(local, far, mass[..., None]), expected)
