@@ -62,8 +62,9 @@ OUTPUTS = {
     "64k": "v2_2b_64k_fp16.json",
     "systems": "v2_systems_concurrency.json",
     "mass": "v2_2b_mass_control.json",
+    "mechanism": "v2_2b_mechanism_64k.json",
 }
-DEVICES = {"64k": (0, 1, 2, 3), "systems": (4,), "mass": (5, 6, 7)}
+DEVICES = {"64k": (0, 1, 2, 3), "systems": (4,), "mass": (5, 6, 7), "mechanism": tuple(range(8))}
 
 
 def papers(args):
@@ -189,6 +190,176 @@ def segment_kls(blocks):
             for name, (a, b) in SEGMENTS.items()}
 
 
+MECH_KEYS = (
+    "true_mass_m", "oracle_g_star", "oracle_g_star_head", "learned_g_raw", "capped_g_cap",
+    "abs_err_raw", "abs_err_cap", "cos_align", "mse_zero", "mse_raw", "mse_cap", "mse_star",
+)
+
+
+def measure_layer_mechanism(layer, net, hidden_states, position_embeddings):
+    q, k, v, _ = projections(layer, hidden_states, position_embeddings)
+    local, logz, trace, geometry, start = retain(q, k, v, SLOTS, WINDOW, SINKS)
+    key, value = evictions(k, v, trace, start)
+    query, z, retained = q[0, start:], logz[0, start:], local[0, start:]
+    effective = net.effective_gates
+    captured = {}
+
+    def capture(q_in, z_in, counts, read, local_blocks):
+        g_raw = effective(q_in, z_in, counts, read, local_blocks)
+        g_cap = effective(q_in, z_in, counts.clamp(max=fp16.CAP), read, local_blocks)
+        captured["read"] = read.detach().clone()
+        captured["local_blocks"] = local_blocks.detach().clone()
+        captured["g_raw"] = g_raw.detach().clone()
+        captured["g_cap"] = g_cap.detach().clone()
+        return g_raw
+
+    with patch.object(net, "effective_gates", capture):
+        _, state = net.sequential_blend(key, value, query, z, retained, state_dtype=torch.float16)
+    assert state.dtype == torch.float16 and state.nbytes == 65_536
+    assert torch.isfinite(state).all().item()
+    read_all = captured["read"].float()
+    local_all = captured["local_blocks"].float()
+    g_raw_all = captured["g_raw"].float()
+    g_cap_all = captured["g_cap"].float()
+    captured.clear()
+    del key, value, query, z, retained, state
+
+    info = SimpleNamespace(log_z=logz, trace=trace)
+    data = (None, None, None, q, k, v, info)
+    out = {}
+    for seg_name, (lo, hi) in SEGMENTS.items():
+        seg_lo = max(lo, start)
+        if seg_lo >= hi:
+            continue
+        totals = dict.fromkeys(MECH_KEYS, 0.0)
+        count = 0
+        positions = torch.arange(seg_lo, hi, device=q.device)
+        for pos in positions.split(256):
+            idx = pos - start
+            mass, far = dense_far(geometry, data, pos)
+            m = mass[0].float()  # [B, H]
+            far_b = far[0].float().unflatten(-1, (4, 64))  # [B, H, 4, 64]
+            loc_b = local_all[idx]
+            read_b = read_all[idx]
+            g_r = g_raw_all[idx]
+            g_c = g_cap_all[idx]
+            diff_f = far_b - loc_b
+            r = m[..., None, None] * diff_f  # exact Y* - L
+            dR = read_b - loc_b
+            dot = (r * dR).sum(dim=-1)
+            denom = (dR * dR).sum(dim=-1)
+            g_star = torch.where(denom > 1e-12, (dot / denom.clamp_min(1e-12)).clamp(0.0, 1.0),
+                                 torch.zeros_like(dot))
+            dot_h = dot.sum(dim=-1)
+            denom_h = denom.sum(dim=-1)
+            g_star_h = torch.where(denom_h > 1e-12,
+                                   (dot_h / denom_h.clamp_min(1e-12)).clamp(0.0, 1.0),
+                                   torch.zeros_like(dot_h))
+            # Cosine similarity between F - L and R - L per block
+            f_norm = diff_f.norm(dim=-1).clamp_min(1e-12)
+            r_norm = dR.norm(dim=-1).clamp_min(1e-12)
+            cos_sim = ((diff_f * dR).sum(dim=-1) / (f_norm * r_norm)).clamp(-1.0, 1.0)
+
+            mse_zero = r.square().sum(dim=-1)
+            mse_raw = (r - g_r[..., None] * dR).square().sum(dim=-1)
+            mse_cap = (r - g_c[..., None] * dR).square().sum(dim=-1)
+            mse_star = (r - g_star[..., None] * dR).square().sum(dim=-1)
+
+            n_el = g_star.numel()
+            count += n_el
+            totals["true_mass_m"] += m.sum().item() * 4.0
+            totals["oracle_g_star"] += g_star.sum().item()
+            totals["oracle_g_star_head"] += g_star_h.sum().item() * 4.0
+            totals["learned_g_raw"] += g_r.sum().item()
+            totals["capped_g_cap"] += g_c.sum().item()
+            totals["abs_err_raw"] += (g_r - g_star).abs().sum().item()
+            totals["abs_err_cap"] += (g_c - g_star).abs().sum().item()
+            totals["cos_align"] += cos_sim.sum().item()
+            totals["mse_zero"] += mse_zero.sum().item()
+            totals["mse_raw"] += mse_raw.sum().item()
+            totals["mse_cap"] += mse_cap.sum().item()
+            totals["mse_star"] += mse_star.sum().item()
+        row = {k: totals[k] / count for k in MECH_KEYS}
+        row["tokens"] = hi - seg_lo
+        row["nmse_raw"] = totals["mse_raw"] / max(totals["mse_zero"], 1e-12)
+        row["nmse_cap"] = totals["mse_cap"] / max(totals["mse_zero"], 1e-12)
+        row["nmse_star"] = totals["mse_star"] / max(totals["mse_zero"], 1e-12)
+        out[seg_name] = row
+    del read_all, local_all, g_raw_all, g_cap_all, local, logz, trace
+    return out
+
+
+def evaluate_mechanism_document(model, nets, tokens, meta):
+    layer_stats = {}
+
+    def make_hook(idx, orig_forward):
+        def wrapped(*, hidden_states, position_embeddings, **kwargs):
+            layer_stats[str(idx)] = measure_layer_mechanism(
+                model.model.layers[idx].self_attn, nets[RAW, idx],
+                hidden_states, position_embeddings,
+            )
+            return orig_forward(hidden_states=hidden_states,
+                                position_embeddings=position_embeddings, **kwargs)
+        return wrapped
+
+    with ExitStack() as stack:
+        for i in fp16.ALL_LAYERS:
+            attn = model.model.layers[i].self_attn
+            stack.enter_context(patch.object(attn, "forward", make_hook(i, attn.forward)))
+        model.model(input_ids=tokens, use_cache=False)
+    torch.cuda.empty_cache()
+    return [dict(**meta, layers=layer_stats)]
+
+
+def mechanism_result(docs, rows):
+    rows.sort(key=lambda r: r["index"])
+    assert len(rows) == len(docs)
+    draws = {}
+    segments = {}
+    for seg in SEGMENTS:
+        seg_summary = {}
+        for key in (*MECH_KEYS, "nmse_raw", "nmse_cap", "nmse_star"):
+            if key.startswith("mse_"):
+                continue
+            per_doc = np.array([
+                np.mean([r["layers"][str(i)][seg][key] for i in fp16.ALL_LAYERS])
+                for r in rows
+            ], dtype=float)
+            seg_summary[key] = fp16.bootstrap(per_doc, draws)
+        # Pooled NMSE across layers per document (exact ratio of summed MSEs)
+        for tag in ("raw", "cap", "star"):
+            per_doc_nmse = np.array([
+                sum(r["layers"][str(i)][seg][f"mse_{tag}"] for i in fp16.ALL_LAYERS) /
+                max(sum(r["layers"][str(i)][seg]["mse_zero"] for i in fp16.ALL_LAYERS), 1e-12)
+                for r in rows
+            ], dtype=float)
+            seg_summary[f"pooled_nmse_{tag}"] = fp16.bootstrap(per_doc_nmse, draws)
+        # Per-layer means
+        per_layer = {}
+        for i in fp16.ALL_LAYERS:
+            per_layer[str(i)] = {
+                key: float(np.mean([r["layers"][str(i)][seg][key] for r in rows]))
+                for key in ("true_mass_m", "oracle_g_star", "learned_g_raw",
+                            "capped_g_cap", "cos_align", "nmse_raw", "nmse_cap", "nmse_star")
+            }
+        seg_summary["per_layer"] = per_layer
+        segments[seg] = seg_summary
+    return dict(
+        task="mechanism", seed=SEED, gamma_cap=1.0, state_dtype="float16",
+        sinks=SINKS, window=WINDOW, slots=SLOTS, clamp_counts=fp16.CAP,
+        n_docs=len(rows), layers=list(fp16.ALL_LAYERS),
+        measurement=(
+            "Exact teacher attention mass m, Proposition 2 optimal gate g* = "
+            "clip_[0,1](<Y*-L, R-L>/||R-L||^2), uncapped learned gate g, and capped gate "
+            "g_cap evaluated on exact teacher layer activations with genuine sequential "
+            "FP16 Blockwise RWKV-7 states across all post-eviction tokens of 16 unseen 64K papers."
+        ),
+        bootstrap=dict(draws=DRAWS, seed=SEED, unit="document", interval="percentile 95%"),
+        segments=segments,
+        rows=rows,
+    )
+
+
 def evaluate_document(model, nets, tokens, task, meta):
     logits = {}
 
@@ -298,7 +469,10 @@ def worker(rank, args, docs, shards):
     rows = []
     for meta, ids in docs[rank::args.gpus]:
         tokens = torch.tensor(ids.astype(np.int64)[None], device=device)
-        rows.extend(evaluate_document(model, nets, tokens, args.task, meta))
+        if args.task == "mechanism":
+            rows.extend(evaluate_mechanism_document(model, nets, tokens, meta))
+        else:
+            rows.extend(evaluate_document(model, nets, tokens, args.task, meta))
         print(f"[rank {rank}] {args.task} document {meta['index']} complete", flush=True)
     shards[rank] = rows
 
@@ -549,7 +723,7 @@ def benchmark_model(path, checkpoint, device, total_vram):
     architecture.update(gqa_layers=cfg.layer_types.count("full_attention"),
                         gdn_layers=cfg.layer_types.count("linear_attention"),
                         bf16_weight_bytes=bf16, resident_parameter_bytes=weights)
-    result = dict(model=str(path), architecture=architecture, one_token_cache=one_token,
+    result = dict(model=path.name, architecture=architecture, one_token_cache=one_token,
                   gdn={k: dict(shape_per_layer=c.shape, dtype=str(c.dtype), bytes=c.nbytes)
                        for k, c in gdn.items()})
     for mode in ("blockwise_rwkv7", "original"):
@@ -640,13 +814,15 @@ def main():
     if args.task == "systems":
         result = systems(args)
     else:
-        docs = papers(args) if args.task == "64k" else heldout_documents(args.data_dir)
+        docs = (papers(args) if args.task in ("64k", "mechanism")
+                else heldout_documents(args.data_dir))
         with mp.get_context("spawn").Manager() as manager:
             shards = manager.dict()
             mp.spawn(worker, args=(args, docs, shards), nprocs=args.gpus)
             rows = [r for rank in range(args.gpus) for r in shards[rank]]
-        result = document_result(args.task, docs, rows)
-        result["model"] = str(args.model)
+        result = (mechanism_result(docs, rows) if args.task == "mechanism"
+                  else document_result(args.task, docs, rows))
+        result["model"] = args.model.name
     path = args.out_dir / OUTPUTS[args.task]
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(fp16.json_safe(result), indent=2, allow_nan=False) + "\n")
