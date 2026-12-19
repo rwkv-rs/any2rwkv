@@ -1,0 +1,1264 @@
+{
+  "task": "systems",
+  "seed": 20270104,
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+  "torch": "2.13.0+cu130",
+  "sinks": 4,
+  "window": 1024,
+  "slots": 384,
+  "gamma_cap": 1.0,
+  "total_vram_bytes": 102036537344,
+  "runtime_headroom_bytes": 4294967296,
+  "cache_measurement": "Static tensors across all GQA and GDN layers. Capacity subtracts live model allocations and runtime headroom. Each successful capacity trial includes a batched step on the first GQA layer.",
+  "latency_measurement": "One saturated GQA layer with synthetic cache and hidden inputs, real projections, attention, cache update and output projection. Blockwise includes FP16 write, read and gate. CUDA event mean of 10 steps after 4 warmups, with only the measured layer's cache allocated.",
+  "models": {
+    "2B": {
+      "model": "/home/caizus/Weights/Qwen/Qwen3.5-2B",
+      "architecture": {
+        "num_hidden_layers": 24,
+        "layer_types": [
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention"
+        ],
+        "num_attention_heads": 8,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "linear_conv_kernel_dim": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 16,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "gqa_layers": 6,
+        "gdn_layers": 18,
+        "bf16_weight_bytes": 3763650176,
+        "resident_parameter_bytes": 3763655360
+      },
+      "one_token_cache": {
+        "total": 19771392,
+        "attention": 12288,
+        "backbone": 19759104
+      },
+      "gdn": {
+        "conv": {
+          "shape_per_layer": [
+            6144,
+            4
+          ],
+          "dtype": "torch.bfloat16",
+          "bytes": 884736
+        },
+        "recurrent": {
+          "shape_per_layer": [
+            16,
+            128,
+            128
+          ],
+          "dtype": "torch.float32",
+          "bytes": 18874368
+        }
+      },
+      "blockwise_rwkv7": {
+        "resident_bytes": 3808735232,
+        "usable_cache_bytes": 93932834816,
+        "free_before_probes": 97476018176,
+        "contexts": {
+          "8192": {
+            "gqa_bytes_per_request": 17811504,
+            "gdn_bytes_per_request": 19759104,
+            "total_bytes_per_request": 37570608,
+            "budget_max_batch": 2500,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 3808735232,
+              "allocated_bytes": 37571072,
+              "storage_bytes": {
+                "keys": 8675328,
+                "values": 8675328,
+                "priority": 67584,
+                "cursor": 48,
+                "state": 393216,
+                "conv": 884736,
+                "recurrent": 18874368
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 37571072
+            },
+            "verified_max_batch": 2500,
+            "capacity_trials": [
+              {
+                "batch": 2500,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 93929461248,
+                "storage_bytes": {
+                  "keys": 21688320000,
+                  "values": 21688320000,
+                  "priority": 168960000,
+                  "cursor": 120000,
+                  "state": 983040000,
+                  "conv": 2211840000,
+                  "recurrent": 47185920000
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 95798418944
+              }
+            ]
+          },
+          "32768": {
+            "gqa_bytes_per_request": 17811504,
+            "gdn_bytes_per_request": 19759104,
+            "total_bytes_per_request": 37570608,
+            "budget_max_batch": 2500,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 3808735232,
+              "allocated_bytes": 37571072,
+              "storage_bytes": {
+                "keys": 8675328,
+                "values": 8675328,
+                "priority": 67584,
+                "cursor": 48,
+                "state": 393216,
+                "conv": 884736,
+                "recurrent": 18874368
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 37571072
+            },
+            "verified_max_batch": 2500,
+            "capacity_trials": [
+              {
+                "batch": 2500,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 93929461248,
+                "storage_bytes": {
+                  "keys": 21688320000,
+                  "values": 21688320000,
+                  "priority": 168960000,
+                  "cursor": 120000,
+                  "state": 983040000,
+                  "conv": 2211840000,
+                  "recurrent": 47185920000
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 95798418944
+              }
+            ],
+            "layer_latency": [
+              {
+                "batch": 1,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 2969088,
+                "storage_bytes": {
+                  "keys": 1445888,
+                  "values": 1445888,
+                  "priority": 11264,
+                  "cursor": 8,
+                  "state": 65536
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.5885663986206056,
+                "tokens_per_second": 386.3142164453961,
+                "status": "ok",
+                "peak_bytes_above_baseline": 4001792
+              },
+              {
+                "batch": 16,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 47497728,
+                "storage_bytes": {
+                  "keys": 23134208,
+                  "values": 23134208,
+                  "priority": 180224,
+                  "cursor": 128,
+                  "state": 1048576
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.7413919448852537,
+                "tokens_per_second": 5836.451088233467,
+                "status": "ok",
+                "peak_bytes_above_baseline": 59507712
+              },
+              {
+                "batch": 64,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 189989376,
+                "storage_bytes": {
+                  "keys": 92536832,
+                  "values": 92536832,
+                  "priority": 720896,
+                  "cursor": 512,
+                  "state": 4194304
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.75784969329834,
+                "tokens_per_second": 23206.48589207816,
+                "status": "ok",
+                "peak_bytes_above_baseline": 238406144
+              }
+            ]
+          },
+          "65536": {
+            "gqa_bytes_per_request": 17811504,
+            "gdn_bytes_per_request": 19759104,
+            "total_bytes_per_request": 37570608,
+            "budget_max_batch": 2500,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 3808735232,
+              "allocated_bytes": 37571072,
+              "storage_bytes": {
+                "keys": 8675328,
+                "values": 8675328,
+                "priority": 67584,
+                "cursor": 48,
+                "state": 393216,
+                "conv": 884736,
+                "recurrent": 18874368
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 37571072
+            },
+            "verified_max_batch": 2500,
+            "capacity_trials": [
+              {
+                "batch": 2500,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 93929461248,
+                "storage_bytes": {
+                  "keys": 21688320000,
+                  "values": 21688320000,
+                  "priority": 168960000,
+                  "cursor": 120000,
+                  "state": 983040000,
+                  "conv": 2211840000,
+                  "recurrent": 47185920000
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 95798418944
+              }
+            ]
+          },
+          "131072": {
+            "gqa_bytes_per_request": 17811504,
+            "gdn_bytes_per_request": 19759104,
+            "total_bytes_per_request": 37570608,
+            "budget_max_batch": 2500,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 3808735232,
+              "allocated_bytes": 37571072,
+              "storage_bytes": {
+                "keys": 8675328,
+                "values": 8675328,
+                "priority": 67584,
+                "cursor": 48,
+                "state": 393216,
+                "conv": 884736,
+                "recurrent": 18874368
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 37571072
+            },
+            "verified_max_batch": 2500,
+            "capacity_trials": [
+              {
+                "batch": 2500,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 93929461248,
+                "storage_bytes": {
+                  "keys": 21688320000,
+                  "values": 21688320000,
+                  "priority": 168960000,
+                  "cursor": 120000,
+                  "state": 983040000,
+                  "conv": 2211840000,
+                  "recurrent": 47185920000
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 95798418944
+              }
+            ],
+            "layer_latency": [
+              {
+                "batch": 1,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 2969088,
+                "storage_bytes": {
+                  "keys": 1445888,
+                  "values": 1445888,
+                  "priority": 11264,
+                  "cursor": 8,
+                  "state": 65536
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.5597536087036135,
+                "tokens_per_second": 390.66259994705104,
+                "status": "ok",
+                "peak_bytes_above_baseline": 4001792
+              },
+              {
+                "batch": 16,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 47497728,
+                "storage_bytes": {
+                  "keys": 23134208,
+                  "values": 23134208,
+                  "priority": 180224,
+                  "cursor": 128,
+                  "state": 1048576
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.722435188293457,
+                "tokens_per_second": 5877.091241253574,
+                "status": "ok",
+                "peak_bytes_above_baseline": 59507712
+              },
+              {
+                "batch": 64,
+                "baseline_bytes": 3808735232,
+                "allocated_bytes": 189989376,
+                "storage_bytes": {
+                  "keys": 92536832,
+                  "values": 92536832,
+                  "priority": 720896,
+                  "cursor": 512,
+                  "state": 4194304
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.7479904174804686,
+                "tokens_per_second": 23289.74642447234,
+                "status": "ok",
+                "peak_bytes_above_baseline": 238406144
+              }
+            ]
+          }
+        }
+      },
+      "original": {
+        "resident_bytes": 3797227520,
+        "usable_cache_bytes": 93944342528,
+        "free_before_probes": 97486503936,
+        "contexts": {
+          "8192": {
+            "gqa_bytes_per_request": 100663296,
+            "gdn_bytes_per_request": 19759104,
+            "total_bytes_per_request": 120422400,
+            "budget_max_batch": 780,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 3797227520,
+              "allocated_bytes": 120422400,
+              "storage_bytes": {
+                "keys": 50331648,
+                "values": 50331648,
+                "conv": 884736,
+                "recurrent": 18874368
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 120422400
+            },
+            "verified_max_batch": 780,
+            "capacity_trials": [
+              {
+                "batch": 780,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 93929472000,
+                "storage_bytes": {
+                  "keys": 39258685440,
+                  "values": 39258685440,
+                  "conv": 690094080,
+                  "recurrent": 14722007040
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 93957834240
+              }
+            ]
+          },
+          "32768": {
+            "gqa_bytes_per_request": 402653184,
+            "gdn_bytes_per_request": 19759104,
+            "total_bytes_per_request": 422412288,
+            "budget_max_batch": 222,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 3797227520,
+              "allocated_bytes": 422412288,
+              "storage_bytes": {
+                "keys": 201326592,
+                "values": 201326592,
+                "conv": 884736,
+                "recurrent": 18874368
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 422412288
+            },
+            "verified_max_batch": 222,
+            "capacity_trials": [
+              {
+                "batch": 222,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 93776248832,
+                "storage_bytes": {
+                  "keys": 44694503424,
+                  "values": 44694503424,
+                  "conv": 196411392,
+                  "recurrent": 4190109696
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 93784594432
+              }
+            ],
+            "layer_latency": [
+              {
+                "batch": 1,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 67108864,
+                "storage_bytes": {
+                  "keys": 33554432,
+                  "values": 33554432
+                },
+                "decode_ok": true,
+                "ms_per_step": 0.4456064224243164,
+                "tokens_per_second": 2244.132825912858,
+                "status": "ok",
+                "peak_bytes_above_baseline": 68187136
+              },
+              {
+                "batch": 16,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 1073741824,
+                "storage_bytes": {
+                  "keys": 536870912,
+                  "values": 536870912
+                },
+                "decode_ok": true,
+                "ms_per_step": 0.763974380493164,
+                "tokens_per_second": 20943.110670375638,
+                "status": "ok",
+                "peak_bytes_above_baseline": 1075424256
+              },
+              {
+                "batch": 64,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 4294967296,
+                "storage_bytes": {
+                  "keys": 2147483648,
+                  "values": 2147483648
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.7184127807617187,
+                "tokens_per_second": 23543.15005172494,
+                "status": "ok",
+                "peak_bytes_above_baseline": 4299060736
+              }
+            ],
+            "at_blockwise_batch": {
+              "batch": 2500,
+              "baseline_bytes": 3797227520,
+              "status": "oom",
+              "stage": "allocation",
+              "message": "CUDA out of memory. Tried to allocate 468.75 GiB. GPU 0 has a total capacity of 95.03 GiB of which 90.79 GiB is free. Including non-PyTorch memory, this process has 4.23 GiB memory in use. Of the allocated memory 3.54 GiB is allocated by PyTorch, and 4.68 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+              "peak_bytes_above_baseline": 0
+            }
+          },
+          "65536": {
+            "gqa_bytes_per_request": 805306368,
+            "gdn_bytes_per_request": 19759104,
+            "total_bytes_per_request": 825065472,
+            "budget_max_batch": 113,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 3797227520,
+              "allocated_bytes": 825065472,
+              "storage_bytes": {
+                "keys": 402653184,
+                "values": 402653184,
+                "conv": 884736,
+                "recurrent": 18874368
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 825065472
+            },
+            "verified_max_batch": 113,
+            "capacity_trials": [
+              {
+                "batch": 113,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 93233086464,
+                "storage_bytes": {
+                  "keys": 45499809792,
+                  "values": 45499809792,
+                  "conv": 99975168,
+                  "recurrent": 2132803584
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 93237993472
+              }
+            ]
+          },
+          "131072": {
+            "gqa_bytes_per_request": 1610612736,
+            "gdn_bytes_per_request": 19759104,
+            "total_bytes_per_request": 1630371840,
+            "budget_max_batch": 57,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 3797227520,
+              "allocated_bytes": 1630371840,
+              "storage_bytes": {
+                "keys": 805306368,
+                "values": 805306368,
+                "conv": 884736,
+                "recurrent": 18874368
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 1630371840
+            },
+            "verified_max_batch": 57,
+            "capacity_trials": [
+              {
+                "batch": 57,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 92931194880,
+                "storage_bytes": {
+                  "keys": 45902462976,
+                  "values": 45902462976,
+                  "conv": 50429952,
+                  "recurrent": 1075838976
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 92934268928
+              }
+            ],
+            "layer_latency": [
+              {
+                "batch": 1,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 268435456,
+                "storage_bytes": {
+                  "keys": 134217728,
+                  "values": 134217728
+                },
+                "decode_ok": true,
+                "ms_per_step": 0.4484096050262451,
+                "tokens_per_second": 2230.1038800037986,
+                "status": "ok",
+                "peak_bytes_above_baseline": 269399040
+              },
+              {
+                "batch": 16,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 4294967296,
+                "storage_bytes": {
+                  "keys": 2147483648,
+                  "values": 2147483648
+                },
+                "decode_ok": true,
+                "ms_per_step": 4.023561477661133,
+                "tokens_per_second": 3976.576495433763,
+                "status": "ok",
+                "peak_bytes_above_baseline": 4296649728
+              },
+              {
+                "batch": 64,
+                "baseline_bytes": 3797227520,
+                "allocated_bytes": 17179869184,
+                "storage_bytes": {
+                  "keys": 8589934592,
+                  "values": 8589934592
+                },
+                "decode_ok": true,
+                "ms_per_step": 11.341782379150391,
+                "tokens_per_second": 5642.85205451052,
+                "status": "ok",
+                "peak_bytes_above_baseline": 17183962624
+              }
+            ],
+            "at_blockwise_batch": {
+              "batch": 2500,
+              "baseline_bytes": 3797227520,
+              "status": "oom",
+              "stage": "allocation",
+              "message": "CUDA out of memory. Tried to allocate 1875.00 GiB. GPU 0 has a total capacity of 95.03 GiB of which 90.79 GiB is free. Including non-PyTorch memory, this process has 4.23 GiB memory in use. Of the allocated memory 3.54 GiB is allocated by PyTorch, and 4.68 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+              "peak_bytes_above_baseline": 0
+            }
+          }
+        }
+      }
+    },
+    "27B": {
+      "model": "/home/caizus/Weights/Qwen/Qwen3.5-27B",
+      "architecture": {
+        "num_hidden_layers": 64,
+        "layer_types": [
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention",
+          "linear_attention",
+          "linear_attention",
+          "linear_attention",
+          "full_attention"
+        ],
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "linear_conv_kernel_dim": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "gqa_layers": 16,
+        "gdn_layers": 48,
+        "bf16_weight_bytes": 53791996928,
+        "resident_parameter_bytes": 53792013824
+      },
+      "one_token_cache": {
+        "total": 154992640,
+        "attention": 65536,
+        "backbone": 154927104
+      },
+      "gdn": {
+        "conv": {
+          "shape_per_layer": [
+            10240,
+            4
+          ],
+          "dtype": "torch.bfloat16",
+          "bytes": 3932160
+        },
+        "recurrent": {
+          "shape_per_layer": [
+            48,
+            128,
+            128
+          ],
+          "dtype": "torch.float32",
+          "bytes": 150994944
+        }
+      },
+      "blockwise_rwkv7": {
+        "resident_bytes": 53908237312,
+        "usable_cache_bytes": 43833332736,
+        "free_before_probes": 47312142336,
+        "contexts": {
+          "8192": {
+            "gqa_bytes_per_request": 94994560,
+            "gdn_bytes_per_request": 154927104,
+            "total_bytes_per_request": 249921664,
+            "budget_max_batch": 175,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 53908237312,
+              "allocated_bytes": 249922048,
+              "storage_bytes": {
+                "keys": 46268416,
+                "values": 46268416,
+                "priority": 360448,
+                "cursor": 128,
+                "state": 2097152,
+                "conv": 3932160,
+                "recurrent": 150994944
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 249922048
+            },
+            "verified_max_batch": 175,
+            "capacity_trials": [
+              {
+                "batch": 175,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 43736553472,
+                "storage_bytes": {
+                  "keys": 8096972800,
+                  "values": 8096972800,
+                  "priority": 63078400,
+                  "cursor": 22400,
+                  "state": 367001600,
+                  "conv": 688128000,
+                  "recurrent": 26424115200
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 44032653824
+              }
+            ]
+          },
+          "32768": {
+            "gqa_bytes_per_request": 94994560,
+            "gdn_bytes_per_request": 154927104,
+            "total_bytes_per_request": 249921664,
+            "budget_max_batch": 175,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 53908237312,
+              "allocated_bytes": 249922048,
+              "storage_bytes": {
+                "keys": 46268416,
+                "values": 46268416,
+                "priority": 360448,
+                "cursor": 128,
+                "state": 2097152,
+                "conv": 3932160,
+                "recurrent": 150994944
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 249922048
+            },
+            "verified_max_batch": 175,
+            "capacity_trials": [
+              {
+                "batch": 175,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 43736553472,
+                "storage_bytes": {
+                  "keys": 8096972800,
+                  "values": 8096972800,
+                  "priority": 63078400,
+                  "cursor": 22400,
+                  "state": 367001600,
+                  "conv": 688128000,
+                  "recurrent": 26424115200
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 44032653824
+              }
+            ],
+            "layer_latency": [
+              {
+                "batch": 1,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 5937664,
+                "storage_bytes": {
+                  "keys": 2891776,
+                  "values": 2891776,
+                  "priority": 22528,
+                  "cursor": 8,
+                  "state": 131072
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.5810047149658204,
+                "tokens_per_second": 387.44601828952597,
+                "status": "ok",
+                "peak_bytes_above_baseline": 8725504
+              },
+              {
+                "batch": 16,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 94994944,
+                "storage_bytes": {
+                  "keys": 46268416,
+                  "values": 46268416,
+                  "priority": 360448,
+                  "cursor": 128,
+                  "state": 2097152
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.76824951171875,
+                "tokens_per_second": 5779.825818542608,
+                "status": "ok",
+                "peak_bytes_above_baseline": 123842048
+              },
+              {
+                "batch": 64,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 380109312,
+                "storage_bytes": {
+                  "keys": 185073664,
+                  "values": 185073664,
+                  "priority": 1441792,
+                  "cursor": 512,
+                  "state": 8388608
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.8003328323364256,
+                "tokens_per_second": 22854.42618140585,
+                "status": "ok",
+                "peak_bytes_above_baseline": 488628736
+              }
+            ]
+          },
+          "65536": {
+            "gqa_bytes_per_request": 94994560,
+            "gdn_bytes_per_request": 154927104,
+            "total_bytes_per_request": 249921664,
+            "budget_max_batch": 175,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 53908237312,
+              "allocated_bytes": 249922048,
+              "storage_bytes": {
+                "keys": 46268416,
+                "values": 46268416,
+                "priority": 360448,
+                "cursor": 128,
+                "state": 2097152,
+                "conv": 3932160,
+                "recurrent": 150994944
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 249922048
+            },
+            "verified_max_batch": 175,
+            "capacity_trials": [
+              {
+                "batch": 175,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 43736553472,
+                "storage_bytes": {
+                  "keys": 8096972800,
+                  "values": 8096972800,
+                  "priority": 63078400,
+                  "cursor": 22400,
+                  "state": 367001600,
+                  "conv": 688128000,
+                  "recurrent": 26424115200
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 44032653824
+              }
+            ]
+          },
+          "131072": {
+            "gqa_bytes_per_request": 94994560,
+            "gdn_bytes_per_request": 154927104,
+            "total_bytes_per_request": 249921664,
+            "budget_max_batch": 175,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 53908237312,
+              "allocated_bytes": 249922048,
+              "storage_bytes": {
+                "keys": 46268416,
+                "values": 46268416,
+                "priority": 360448,
+                "cursor": 128,
+                "state": 2097152,
+                "conv": 3932160,
+                "recurrent": 150994944
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 249922048
+            },
+            "verified_max_batch": 175,
+            "capacity_trials": [
+              {
+                "batch": 175,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 43736553472,
+                "storage_bytes": {
+                  "keys": 8096972800,
+                  "values": 8096972800,
+                  "priority": 63078400,
+                  "cursor": 22400,
+                  "state": 367001600,
+                  "conv": 688128000,
+                  "recurrent": 26424115200
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 44032653824
+              }
+            ],
+            "layer_latency": [
+              {
+                "batch": 1,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 5937664,
+                "storage_bytes": {
+                  "keys": 2891776,
+                  "values": 2891776,
+                  "priority": 22528,
+                  "cursor": 8,
+                  "state": 131072
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.5728832244873048,
+                "tokens_per_second": 388.6690194419021,
+                "status": "ok",
+                "peak_bytes_above_baseline": 8725504
+              },
+              {
+                "batch": 16,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 94994944,
+                "storage_bytes": {
+                  "keys": 46268416,
+                  "values": 46268416,
+                  "priority": 360448,
+                  "cursor": 128,
+                  "state": 2097152
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.7470239639282226,
+                "tokens_per_second": 5824.4850463991315,
+                "status": "ok",
+                "peak_bytes_above_baseline": 123842048
+              },
+              {
+                "batch": 64,
+                "baseline_bytes": 53908237312,
+                "allocated_bytes": 380109312,
+                "storage_bytes": {
+                  "keys": 185073664,
+                  "values": 185073664,
+                  "priority": 1441792,
+                  "cursor": 512,
+                  "state": 8388608
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.7500703811645506,
+                "tokens_per_second": 23272.131665553385,
+                "status": "ok",
+                "peak_bytes_above_baseline": 488628736
+              }
+            ]
+          }
+        }
+      },
+      "original": {
+        "resident_bytes": 53825604608,
+        "usable_cache_bytes": 43915965440,
+        "free_before_probes": 47404417024,
+        "contexts": {
+          "8192": {
+            "gqa_bytes_per_request": 536870912,
+            "gdn_bytes_per_request": 154927104,
+            "total_bytes_per_request": 691798016,
+            "budget_max_batch": 63,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 53825604608,
+              "allocated_bytes": 691798016,
+              "storage_bytes": {
+                "keys": 268435456,
+                "values": 268435456,
+                "conv": 3932160,
+                "recurrent": 150994944
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 691798016
+            },
+            "verified_max_batch": 63,
+            "capacity_trials": [
+              {
+                "batch": 63,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 43583275008,
+                "storage_bytes": {
+                  "keys": 16911433728,
+                  "values": 16911433728,
+                  "conv": 247726080,
+                  "recurrent": 9512681472
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 43592742400
+              }
+            ]
+          },
+          "32768": {
+            "gqa_bytes_per_request": 2147483648,
+            "gdn_bytes_per_request": 154927104,
+            "total_bytes_per_request": 2302410752,
+            "budget_max_batch": 19,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 53825604608,
+              "allocated_bytes": 2302410752,
+              "storage_bytes": {
+                "keys": 1073741824,
+                "values": 1073741824,
+                "conv": 3932160,
+                "recurrent": 150994944
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 2302410752
+            },
+            "verified_max_batch": 19,
+            "capacity_trials": [
+              {
+                "batch": 19,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 43746590720,
+                "storage_bytes": {
+                  "keys": 20401094656,
+                  "values": 20401094656,
+                  "conv": 74711040,
+                  "recurrent": 2868903936
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 43751791616
+              }
+            ],
+            "layer_latency": [
+              {
+                "batch": 1,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 134217728,
+                "storage_bytes": {
+                  "keys": 67108864,
+                  "values": 67108864
+                },
+                "decode_ok": true,
+                "ms_per_step": 0.46284799575805663,
+                "tokens_per_second": 2160.5365242258226,
+                "status": "ok",
+                "peak_bytes_above_baseline": 136108032
+              },
+              {
+                "batch": 16,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 2147483648,
+                "storage_bytes": {
+                  "keys": 1073741824,
+                  "values": 1073741824
+                },
+                "decode_ok": true,
+                "ms_per_step": 2.347683143615723,
+                "tokens_per_second": 6815.229748320303,
+                "status": "ok",
+                "peak_bytes_above_baseline": 2150447616
+              },
+              {
+                "batch": 64,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 8589934592,
+                "storage_bytes": {
+                  "keys": 4294967296,
+                  "values": 4294967296
+                },
+                "decode_ok": true,
+                "ms_per_step": 5.46627197265625,
+                "tokens_per_second": 11708.162403946431,
+                "status": "ok",
+                "peak_bytes_above_baseline": 8600206848
+              }
+            ],
+            "at_blockwise_batch": {
+              "batch": 175,
+              "baseline_bytes": 53825604608,
+              "status": "oom",
+              "stage": "allocation",
+              "message": "CUDA out of memory. Tried to allocate 175.00 GiB. GPU 0 has a total capacity of 95.03 GiB of which 44.15 GiB is free. Including non-PyTorch memory, this process has 50.87 GiB memory in use. Of the allocated memory 50.13 GiB is allocated by PyTorch, and 53.90 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+              "peak_bytes_above_baseline": 0
+            }
+          },
+          "65536": {
+            "gqa_bytes_per_request": 4294967296,
+            "gdn_bytes_per_request": 154927104,
+            "total_bytes_per_request": 4449894400,
+            "budget_max_batch": 9,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 53825604608,
+              "allocated_bytes": 4449894400,
+              "storage_bytes": {
+                "keys": 2147483648,
+                "values": 2147483648,
+                "conv": 3932160,
+                "recurrent": 150994944
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 4449894400
+            },
+            "verified_max_batch": 9,
+            "capacity_trials": [
+              {
+                "batch": 9,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 40049049600,
+                "storage_bytes": {
+                  "keys": 19327352832,
+                  "values": 19327352832,
+                  "conv": 35389440,
+                  "recurrent": 1358954496
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 40051514880
+              }
+            ]
+          },
+          "131072": {
+            "gqa_bytes_per_request": 8589934592,
+            "gdn_bytes_per_request": 154927104,
+            "total_bytes_per_request": 8744861696,
+            "budget_max_batch": 5,
+            "single_request": {
+              "batch": 1,
+              "baseline_bytes": 53825604608,
+              "allocated_bytes": 8744861696,
+              "storage_bytes": {
+                "keys": 4294967296,
+                "values": 4294967296,
+                "conv": 3932160,
+                "recurrent": 150994944
+              },
+              "status": "ok",
+              "peak_bytes_above_baseline": 8744861696
+            },
+            "verified_max_batch": 5,
+            "capacity_trials": [
+              {
+                "batch": 5,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 43724308480,
+                "storage_bytes": {
+                  "keys": 21474836480,
+                  "values": 21474836480,
+                  "conv": 19660800,
+                  "recurrent": 754974720
+                },
+                "decode_ok": true,
+                "status": "ok",
+                "peak_bytes_above_baseline": 43726542336
+              }
+            ],
+            "layer_latency": [
+              {
+                "batch": 1,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 536870912,
+                "storage_bytes": {
+                  "keys": 268435456,
+                  "values": 268435456
+                },
+                "decode_ok": true,
+                "ms_per_step": 0.8081888198852539,
+                "tokens_per_second": 1237.3346121540994,
+                "status": "ok",
+                "peak_bytes_above_baseline": 538958848
+              },
+              {
+                "batch": 16,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 8589934592,
+                "storage_bytes": {
+                  "keys": 4294967296,
+                  "values": 4294967296
+                },
+                "decode_ok": true,
+                "ms_per_step": 5.432729721069336,
+                "tokens_per_second": 2945.1124612270764,
+                "status": "ok",
+                "peak_bytes_above_baseline": 8592898560
+              },
+              {
+                "batch": 64,
+                "baseline_bytes": 53825604608,
+                "allocated_bytes": 34359738368,
+                "storage_bytes": {
+                  "keys": 17179869184,
+                  "values": 17179869184
+                },
+                "decode_ok": true,
+                "ms_per_step": 21.08341064453125,
+                "tokens_per_second": 3035.5619913232936,
+                "status": "ok",
+                "peak_bytes_above_baseline": 34370010624
+              }
+            ],
+            "at_blockwise_batch": {
+              "batch": 175,
+              "baseline_bytes": 53825604608,
+              "status": "oom",
+              "stage": "allocation",
+              "message": "CUDA out of memory. Tried to allocate 700.00 GiB. GPU 0 has a total capacity of 95.03 GiB of which 44.15 GiB is free. Including non-PyTorch memory, this process has 50.87 GiB memory in use. Of the allocated memory 50.13 GiB is allocated by PyTorch, and 53.90 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+              "peak_bytes_above_baseline": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}

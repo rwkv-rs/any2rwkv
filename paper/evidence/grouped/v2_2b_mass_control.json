@@ -1,0 +1,2450 @@
+{
+  "task": "mass",
+  "seed": 20270104,
+  "gamma_cap": 1.0,
+  "state_dtype": "float16",
+  "sinks": 4,
+  "window": 1024,
+  "slots": 384,
+  "rows": [
+    {
+      "index": 32,
+      "source": "math",
+      "row": 117,
+      "digest": "71c2c44765cf0abcf9d1ec5f2a4eb83949c2655189b72189c397a5baae7a958e",
+      "mode": "keep-384",
+      "kl": 0.05606473982334137,
+      "prefix": 0.0005781646468676627,
+      "tail": 0.09244516491889954,
+      "nll": 1.1072012186050415,
+      "teacher_nll": 1.0422263145446777,
+      "state_bytes": 0
+    },
+    {
+      "index": 32,
+      "source": "math",
+      "row": 117,
+      "digest": "71c2c44765cf0abcf9d1ec5f2a4eb83949c2655189b72189c397a5baae7a958e",
+      "mode": "learned_gate",
+      "kl": 0.04751492291688919,
+      "prefix": 0.0005781646468676627,
+      "tail": 0.07802832126617432,
+      "nll": 1.0995275974273682,
+      "teacher_nll": 1.0422263145446777,
+      "state_bytes": 65536
+    },
+    {
+      "index": 32,
+      "source": "math",
+      "row": 117,
+      "digest": "71c2c44765cf0abcf9d1ec5f2a4eb83949c2655189b72189c397a5baae7a958e",
+      "mode": "exact_mass_m",
+      "kl": 0.08449380844831467,
+      "prefix": 0.0005781646468676627,
+      "tail": 0.14217498898506165,
+      "nll": 1.1504430770874023,
+      "teacher_nll": 1.0422263145446777,
+      "state_bytes": 65536
+    },
+    {
+      "index": 32,
+      "source": "math",
+      "row": 117,
+      "digest": "71c2c44765cf0abcf9d1ec5f2a4eb83949c2655189b72189c397a5baae7a958e",
+      "mode": "exact_content_F",
+      "kl": 0.030534490942955017,
+      "prefix": 0.0005781646468676627,
+      "tail": 0.048966020345687866,
+      "nll": 1.078181505203247,
+      "teacher_nll": 1.0422263145446777,
+      "state_bytes": 65536
+    },
+    {
+      "index": 33,
+      "source": "arxiv_cs",
+      "row": 1005,
+      "digest": "a585396a32407197c6afad3a259a03b7787553bff00a6fe9343d748e57884ecb",
+      "mode": "keep-384",
+      "kl": 0.08784376084804535,
+      "prefix": 0.000692133093252778,
+      "tail": 0.12942393124103546,
+      "nll": 1.840024709701538,
+      "teacher_nll": 1.760657787322998,
+      "state_bytes": 0
+    },
+    {
+      "index": 33,
+      "source": "arxiv_cs",
+      "row": 1005,
+      "digest": "a585396a32407197c6afad3a259a03b7787553bff00a6fe9343d748e57884ecb",
+      "mode": "learned_gate",
+      "kl": 0.08327269554138184,
+      "prefix": 0.000692133093252778,
+      "tail": 0.12164485454559326,
+      "nll": 1.83700430393219,
+      "teacher_nll": 1.760657787322998,
+      "state_bytes": 65536
+    },
+    {
+      "index": 33,
+      "source": "arxiv_cs",
+      "row": 1005,
+      "digest": "a585396a32407197c6afad3a259a03b7787553bff00a6fe9343d748e57884ecb",
+      "mode": "exact_mass_m",
+      "kl": 0.11251457035541534,
+      "prefix": 0.000692133093252778,
+      "tail": 0.1678335964679718,
+      "nll": 1.8727432489395142,
+      "teacher_nll": 1.760657787322998,
+      "state_bytes": 65536
+    },
+    {
+      "index": 33,
+      "source": "arxiv_cs",
+      "row": 1005,
+      "digest": "a585396a32407197c6afad3a259a03b7787553bff00a6fe9343d748e57884ecb",
+      "mode": "exact_content_F",
+      "kl": 0.04872550815343857,
+      "prefix": 0.000692133093252778,
+      "tail": 0.06468871980905533,
+      "nll": 1.8035277128219604,
+      "teacher_nll": 1.760657787322998,
+      "state_bytes": 65536
+    },
+    {
+      "index": 34,
+      "source": "math",
+      "row": 121,
+      "digest": "325f824efcf3958b5dabacb5953010197105387940a9a549481d50cb3e0feb1c",
+      "mode": "keep-384",
+      "kl": 0.020033303648233414,
+      "prefix": 0.00027361526736058295,
+      "tail": 0.03622117638587952,
+      "nll": 0.5311381220817566,
+      "teacher_nll": 0.5050078630447388,
+      "state_bytes": 0
+    },
+    {
+      "index": 34,
+      "source": "math",
+      "row": 121,
+      "digest": "325f824efcf3958b5dabacb5953010197105387940a9a549481d50cb3e0feb1c",
+      "mode": "learned_gate",
+      "kl": 0.01815611869096756,
+      "prefix": 0.00027361526736058295,
+      "tail": 0.033048391342163086,
+      "nll": 0.5286227464675903,
+      "teacher_nll": 0.5050078630447388,
+      "state_bytes": 65536
+    },
+    {
+      "index": 34,
+      "source": "math",
+      "row": 121,
+      "digest": "325f824efcf3958b5dabacb5953010197105387940a9a549481d50cb3e0feb1c",
+      "mode": "exact_mass_m",
+      "kl": 0.05814803019165993,
+      "prefix": 0.00027361526736058295,
+      "tail": 0.10677103698253632,
+      "nll": 0.5709165334701538,
+      "teacher_nll": 0.5050078630447388,
+      "state_bytes": 65536
+    },
+    {
+      "index": 34,
+      "source": "math",
+      "row": 121,
+      "digest": "325f824efcf3958b5dabacb5953010197105387940a9a549481d50cb3e0feb1c",
+      "mode": "exact_content_F",
+      "kl": 0.008297588676214218,
+      "prefix": 0.00027361526736058295,
+      "tail": 0.014091584831476212,
+      "nll": 0.5172058343887329,
+      "teacher_nll": 0.5050078630447388,
+      "state_bytes": 65536
+    },
+    {
+      "index": 35,
+      "source": "arxiv_math",
+      "row": 1507,
+      "digest": "30a4af93731a0b78c8fa1cff5009832f261dffec6e4ec16bf56b6b9d1adb642d",
+      "mode": "keep-384",
+      "kl": 0.04483792185783386,
+      "prefix": 0.0004512971208896488,
+      "tail": 0.06053107976913452,
+      "nll": 0.8066282272338867,
+      "teacher_nll": 0.7564683556556702,
+      "state_bytes": 0
+    },
+    {
+      "index": 35,
+      "source": "arxiv_math",
+      "row": 1507,
+      "digest": "30a4af93731a0b78c8fa1cff5009832f261dffec6e4ec16bf56b6b9d1adb642d",
+      "mode": "learned_gate",
+      "kl": 0.04345712065696716,
+      "prefix": 0.0004512971208896488,
+      "tail": 0.05845814198255539,
+      "nll": 0.8073853850364685,
+      "teacher_nll": 0.7564683556556702,
+      "state_bytes": 65536
+    },
+    {
+      "index": 35,
+      "source": "arxiv_math",
+      "row": 1507,
+      "digest": "30a4af93731a0b78c8fa1cff5009832f261dffec6e4ec16bf56b6b9d1adb642d",
+      "mode": "exact_mass_m",
+      "kl": 0.07645979523658752,
+      "prefix": 0.0004512971208896488,
+      "tail": 0.11353255808353424,
+      "nll": 0.8466722965240479,
+      "teacher_nll": 0.7564683556556702,
+      "state_bytes": 65536
+    },
+    {
+      "index": 35,
+      "source": "arxiv_math",
+      "row": 1507,
+      "digest": "30a4af93731a0b78c8fa1cff5009832f261dffec6e4ec16bf56b6b9d1adb642d",
+      "mode": "exact_content_F",
+      "kl": 0.0261701587587595,
+      "prefix": 0.0004512971208896488,
+      "tail": 0.03199510648846626,
+      "nll": 0.7870827317237854,
+      "teacher_nll": 0.7564683556556702,
+      "state_bytes": 65536
+    },
+    {
+      "index": 36,
+      "source": "math",
+      "row": 122,
+      "digest": "3a310616204702ea1f6299fc0085edb33e5a3c3fc4d92116d352b6454389f912",
+      "mode": "keep-384",
+      "kl": 0.04745400324463844,
+      "prefix": 0.00031102492357604206,
+      "tail": 0.08458316326141357,
+      "nll": 0.5362080335617065,
+      "teacher_nll": 0.48532307147979736,
+      "state_bytes": 0
+    },
+    {
+      "index": 36,
+      "source": "math",
+      "row": 122,
+      "digest": "3a310616204702ea1f6299fc0085edb33e5a3c3fc4d92116d352b6454389f912",
+      "mode": "learned_gate",
+      "kl": 0.03978129103779793,
+      "prefix": 0.00031102492357604206,
+      "tail": 0.07037939131259918,
+      "nll": 0.5312709808349609,
+      "teacher_nll": 0.48532307147979736,
+      "state_bytes": 65536
+    },
+    {
+      "index": 36,
+      "source": "math",
+      "row": 122,
+      "digest": "3a310616204702ea1f6299fc0085edb33e5a3c3fc4d92116d352b6454389f912",
+      "mode": "exact_mass_m",
+      "kl": 0.08244544267654419,
+      "prefix": 0.00031102492357604206,
+      "tail": 0.14803797006607056,
+      "nll": 0.5792996883392334,
+      "teacher_nll": 0.48532307147979736,
+      "state_bytes": 65536
+    },
+    {
+      "index": 36,
+      "source": "math",
+      "row": 122,
+      "digest": "3a310616204702ea1f6299fc0085edb33e5a3c3fc4d92116d352b6454389f912",
+      "mode": "exact_content_F",
+      "kl": 0.022495867684483528,
+      "prefix": 0.00031102492357604206,
+      "tail": 0.03837979957461357,
+      "nll": 0.5086066126823425,
+      "teacher_nll": 0.48532307147979736,
+      "state_bytes": 65536
+    },
+    {
+      "index": 37,
+      "source": "arxiv_physics",
+      "row": 2507,
+      "digest": "48c258df29b2bea0d3cb79054c0157013ab6e379dba0f9fd13dfbfc1a57647d7",
+      "mode": "keep-384",
+      "kl": 0.039709508419036865,
+      "prefix": 0.0004951818264089525,
+      "tail": 0.06879919767379761,
+      "nll": 1.0964215993881226,
+      "teacher_nll": 1.0552899837493896,
+      "state_bytes": 0
+    },
+    {
+      "index": 37,
+      "source": "arxiv_physics",
+      "row": 2507,
+      "digest": "48c258df29b2bea0d3cb79054c0157013ab6e379dba0f9fd13dfbfc1a57647d7",
+      "mode": "learned_gate",
+      "kl": 0.03778248652815819,
+      "prefix": 0.0004951818264089525,
+      "tail": 0.06539691984653473,
+      "nll": 1.0952266454696655,
+      "teacher_nll": 1.0552899837493896,
+      "state_bytes": 65536
+    },
+    {
+      "index": 37,
+      "source": "arxiv_physics",
+      "row": 2507,
+      "digest": "48c258df29b2bea0d3cb79054c0157013ab6e379dba0f9fd13dfbfc1a57647d7",
+      "mode": "exact_mass_m",
+      "kl": 0.05549003183841705,
+      "prefix": 0.0004951818264089525,
+      "tail": 0.09478205442428589,
+      "nll": 1.1115550994873047,
+      "teacher_nll": 1.0552899837493896,
+      "state_bytes": 65536
+    },
+    {
+      "index": 37,
+      "source": "arxiv_physics",
+      "row": 2507,
+      "digest": "48c258df29b2bea0d3cb79054c0157013ab6e379dba0f9fd13dfbfc1a57647d7",
+      "mode": "exact_content_F",
+      "kl": 0.015343847684562206,
+      "prefix": 0.0004951818264089525,
+      "tail": 0.023838747292757034,
+      "nll": 1.0725367069244385,
+      "teacher_nll": 1.0552899837493896,
+      "state_bytes": 65536
+    },
+    {
+      "index": 38,
+      "source": "math",
+      "row": 136,
+      "digest": "335098ebe7679f187da3dca644a377ff1ce779ee4cbb0cb4b3c59c7daa9895bb",
+      "mode": "keep-384",
+      "kl": 0.044632796198129654,
+      "prefix": 0.0005936907837167382,
+      "tail": 0.06894488632678986,
+      "nll": 1.0809342861175537,
+      "teacher_nll": 1.018416404724121,
+      "state_bytes": 0
+    },
+    {
+      "index": 38,
+      "source": "math",
+      "row": 136,
+      "digest": "335098ebe7679f187da3dca644a377ff1ce779ee4cbb0cb4b3c59c7daa9895bb",
+      "mode": "learned_gate",
+      "kl": 0.03678932040929794,
+      "prefix": 0.0005936907837167382,
+      "tail": 0.055703140795230865,
+      "nll": 1.072141408920288,
+      "teacher_nll": 1.018416404724121,
+      "state_bytes": 65536
+    },
+    {
+      "index": 38,
+      "source": "math",
+      "row": 136,
+      "digest": "335098ebe7679f187da3dca644a377ff1ce779ee4cbb0cb4b3c59c7daa9895bb",
+      "mode": "exact_mass_m",
+      "kl": 0.07587447017431259,
+      "prefix": 0.0005936907837167382,
+      "tail": 0.12223529070615768,
+      "nll": 1.1150344610214233,
+      "teacher_nll": 1.018416404724121,
+      "state_bytes": 65536
+    },
+    {
+      "index": 38,
+      "source": "math",
+      "row": 136,
+      "digest": "335098ebe7679f187da3dca644a377ff1ce779ee4cbb0cb4b3c59c7daa9895bb",
+      "mode": "exact_content_F",
+      "kl": 0.02524814009666443,
+      "prefix": 0.0005936907837167382,
+      "tail": 0.03651946783065796,
+      "nll": 1.056995153427124,
+      "teacher_nll": 1.018416404724121,
+      "state_bytes": 65536
+    },
+    {
+      "index": 39,
+      "source": "github_python",
+      "row": 6061,
+      "digest": "aa025d4b5abcd034981706eeddf3bf63ab80b1cbe1f507671f8cdbbb13a9055a",
+      "mode": "keep-384",
+      "kl": 0.06893499940633774,
+      "prefix": 0.0004718960844911635,
+      "tail": 0.11947627365589142,
+      "nll": 1.1056079864501953,
+      "teacher_nll": 1.041354775428772,
+      "state_bytes": 0
+    },
+    {
+      "index": 39,
+      "source": "github_python",
+      "row": 6061,
+      "digest": "aa025d4b5abcd034981706eeddf3bf63ab80b1cbe1f507671f8cdbbb13a9055a",
+      "mode": "learned_gate",
+      "kl": 0.06816378235816956,
+      "prefix": 0.0004718960844911635,
+      "tail": 0.11846558749675751,
+      "nll": 1.1020665168762207,
+      "teacher_nll": 1.041354775428772,
+      "state_bytes": 65536
+    },
+    {
+      "index": 39,
+      "source": "github_python",
+      "row": 6061,
+      "digest": "aa025d4b5abcd034981706eeddf3bf63ab80b1cbe1f507671f8cdbbb13a9055a",
+      "mode": "exact_mass_m",
+      "kl": 0.09497106820344925,
+      "prefix": 0.0004718960844911635,
+      "tail": 0.16881853342056274,
+      "nll": 1.1325058937072754,
+      "teacher_nll": 1.041354775428772,
+      "state_bytes": 65536
+    },
+    {
+      "index": 39,
+      "source": "github_python",
+      "row": 6061,
+      "digest": "aa025d4b5abcd034981706eeddf3bf63ab80b1cbe1f507671f8cdbbb13a9055a",
+      "mode": "exact_content_F",
+      "kl": 0.030558940023183823,
+      "prefix": 0.0004718960844911635,
+      "tail": 0.048574402928352356,
+      "nll": 1.0675657987594604,
+      "teacher_nll": 1.041354775428772,
+      "state_bytes": 65536
+    },
+    {
+      "index": 40,
+      "source": "math",
+      "row": 148,
+      "digest": "0ffbb232db4ff6423fb4a450159a9f6e23cef27f08d8606429f63186e033c35f",
+      "mode": "keep-384",
+      "kl": 0.03485385701060295,
+      "prefix": 0.0002902854175772518,
+      "tail": 0.060471534729003906,
+      "nll": 0.6333245635032654,
+      "teacher_nll": 0.5921032428741455,
+      "state_bytes": 0
+    },
+    {
+      "index": 40,
+      "source": "math",
+      "row": 148,
+      "digest": "0ffbb232db4ff6423fb4a450159a9f6e23cef27f08d8606429f63186e033c35f",
+      "mode": "learned_gate",
+      "kl": 0.029705556109547615,
+      "prefix": 0.0002902854175772518,
+      "tail": 0.051132261753082275,
+      "nll": 0.6283674836158752,
+      "teacher_nll": 0.5921032428741455,
+      "state_bytes": 65536
+    },
+    {
+      "index": 40,
+      "source": "math",
+      "row": 148,
+      "digest": "0ffbb232db4ff6423fb4a450159a9f6e23cef27f08d8606429f63186e033c35f",
+      "mode": "exact_mass_m",
+      "kl": 0.07582666724920273,
+      "prefix": 0.0002902854175772518,
+      "tail": 0.13138309121131897,
+      "nll": 0.6816868782043457,
+      "teacher_nll": 0.5921032428741455,
+      "state_bytes": 65536
+    },
+    {
+      "index": 40,
+      "source": "math",
+      "row": 148,
+      "digest": "0ffbb232db4ff6423fb4a450159a9f6e23cef27f08d8606429f63186e033c35f",
+      "mode": "exact_content_F",
+      "kl": 0.018701642751693726,
+      "prefix": 0.0002902854175772518,
+      "tail": 0.031164342537522316,
+      "nll": 0.615003764629364,
+      "teacher_nll": 0.5921032428741455,
+      "state_bytes": 65536
+    },
+    {
+      "index": 41,
+      "source": "arxiv_cs",
+      "row": 1007,
+      "digest": "32802cf3eba0fd59c081b5cb77f8f754404d2346e3c57f932b8864d5ab28a3a4",
+      "mode": "keep-384",
+      "kl": 0.08723336458206177,
+      "prefix": 0.0006925201741978526,
+      "tail": 0.14561504125595093,
+      "nll": 2.265782117843628,
+      "teacher_nll": 2.1786139011383057,
+      "state_bytes": 0
+    },
+    {
+      "index": 41,
+      "source": "arxiv_cs",
+      "row": 1007,
+      "digest": "32802cf3eba0fd59c081b5cb77f8f754404d2346e3c57f932b8864d5ab28a3a4",
+      "mode": "learned_gate",
+      "kl": 0.08417284488677979,
+      "prefix": 0.0006925201741978526,
+      "tail": 0.14072057604789734,
+      "nll": 2.2602992057800293,
+      "teacher_nll": 2.1786139011383057,
+      "state_bytes": 65536
+    },
+    {
+      "index": 41,
+      "source": "arxiv_cs",
+      "row": 1007,
+      "digest": "32802cf3eba0fd59c081b5cb77f8f754404d2346e3c57f932b8864d5ab28a3a4",
+      "mode": "exact_mass_m",
+      "kl": 0.13123956322669983,
+      "prefix": 0.0006925201741978526,
+      "tail": 0.2270841747522354,
+      "nll": 2.3027055263519287,
+      "teacher_nll": 2.1786139011383057,
+      "state_bytes": 65536
+    },
+    {
+      "index": 41,
+      "source": "arxiv_cs",
+      "row": 1007,
+      "digest": "32802cf3eba0fd59c081b5cb77f8f754404d2346e3c57f932b8864d5ab28a3a4",
+      "mode": "exact_content_F",
+      "kl": 0.04054737836122513,
+      "prefix": 0.0006925201741978526,
+      "tail": 0.06302428990602493,
+      "nll": 2.217599630355835,
+      "teacher_nll": 2.1786139011383057,
+      "state_bytes": 65536
+    },
+    {
+      "index": 42,
+      "source": "math",
+      "row": 640,
+      "digest": "1778bd7d931e87c82e80f8c38fc55143c333e376504c90400600675ce7f76095",
+      "mode": "keep-384",
+      "kl": 0.04476988688111305,
+      "prefix": 0.0004378046724013984,
+      "tail": 0.0797259509563446,
+      "nll": 0.6408762335777283,
+      "teacher_nll": 0.5934051871299744,
+      "state_bytes": 0
+    },
+    {
+      "index": 42,
+      "source": "math",
+      "row": 640,
+      "digest": "1778bd7d931e87c82e80f8c38fc55143c333e376504c90400600675ce7f76095",
+      "mode": "learned_gate",
+      "kl": 0.040175650268793106,
+      "prefix": 0.0004378046724013984,
+      "tail": 0.07143830507993698,
+      "nll": 0.6384525895118713,
+      "teacher_nll": 0.5934051871299744,
+      "state_bytes": 65536
+    },
+    {
+      "index": 42,
+      "source": "math",
+      "row": 640,
+      "digest": "1778bd7d931e87c82e80f8c38fc55143c333e376504c90400600675ce7f76095",
+      "mode": "exact_mass_m",
+      "kl": 0.10161055624485016,
+      "prefix": 0.0004378046724013984,
+      "tail": 0.18373221158981323,
+      "nll": 0.7048904895782471,
+      "teacher_nll": 0.5934051871299744,
+      "state_bytes": 65536
+    },
+    {
+      "index": 42,
+      "source": "math",
+      "row": 640,
+      "digest": "1778bd7d931e87c82e80f8c38fc55143c333e376504c90400600675ce7f76095",
+      "mode": "exact_content_F",
+      "kl": 0.02426287904381752,
+      "prefix": 0.0004378046724013984,
+      "tail": 0.041522420942783356,
+      "nll": 0.6199342608451843,
+      "teacher_nll": 0.5934051871299744,
+      "state_bytes": 65536
+    },
+    {
+      "index": 43,
+      "source": "arxiv_math",
+      "row": 1508,
+      "digest": "c5ef5a27477e56e2e6d24a72d91af5e2b81b04b2bd29960178c3f71a6b4238f6",
+      "mode": "keep-384",
+      "kl": 0.06065306067466736,
+      "prefix": 0.0005767533439211547,
+      "tail": 0.07020632922649384,
+      "nll": 1.3989496231079102,
+      "teacher_nll": 1.3397471904754639,
+      "state_bytes": 0
+    },
+    {
+      "index": 43,
+      "source": "arxiv_math",
+      "row": 1508,
+      "digest": "c5ef5a27477e56e2e6d24a72d91af5e2b81b04b2bd29960178c3f71a6b4238f6",
+      "mode": "learned_gate",
+      "kl": 0.05814128369092941,
+      "prefix": 0.0005767533439211547,
+      "tail": 0.06608381122350693,
+      "nll": 1.3983672857284546,
+      "teacher_nll": 1.3397471904754639,
+      "state_bytes": 65536
+    },
+    {
+      "index": 43,
+      "source": "arxiv_math",
+      "row": 1508,
+      "digest": "c5ef5a27477e56e2e6d24a72d91af5e2b81b04b2bd29960178c3f71a6b4238f6",
+      "mode": "exact_mass_m",
+      "kl": 0.08077546954154968,
+      "prefix": 0.0005767533439211547,
+      "tail": 0.10194756090641022,
+      "nll": 1.4253301620483398,
+      "teacher_nll": 1.3397471904754639,
+      "state_bytes": 65536
+    },
+    {
+      "index": 43,
+      "source": "arxiv_math",
+      "row": 1508,
+      "digest": "c5ef5a27477e56e2e6d24a72d91af5e2b81b04b2bd29960178c3f71a6b4238f6",
+      "mode": "exact_content_F",
+      "kl": 0.03164006024599075,
+      "prefix": 0.0005767533439211547,
+      "tail": 0.0335589200258255,
+      "nll": 1.3693737983703613,
+      "teacher_nll": 1.3397471904754639,
+      "state_bytes": 65536
+    },
+    {
+      "index": 44,
+      "source": "math",
+      "row": 652,
+      "digest": "df1d056401ff61125c685d17a824718a9559ea3e45ba5e4c3547da2eb36488d0",
+      "mode": "keep-384",
+      "kl": 0.02479599416255951,
+      "prefix": 0.00047730165533721447,
+      "tail": 0.03601159527897835,
+      "nll": 0.644923985004425,
+      "teacher_nll": 0.6127594113349915,
+      "state_bytes": 0
+    },
+    {
+      "index": 44,
+      "source": "math",
+      "row": 652,
+      "digest": "df1d056401ff61125c685d17a824718a9559ea3e45ba5e4c3547da2eb36488d0",
+      "mode": "learned_gate",
+      "kl": 0.0209195539355278,
+      "prefix": 0.00047730165533721447,
+      "tail": 0.030204564332962036,
+      "nll": 0.6374869346618652,
+      "teacher_nll": 0.6127594113349915,
+      "state_bytes": 65536
+    },
+    {
+      "index": 44,
+      "source": "math",
+      "row": 652,
+      "digest": "df1d056401ff61125c685d17a824718a9559ea3e45ba5e4c3547da2eb36488d0",
+      "mode": "exact_mass_m",
+      "kl": 0.04366049915552139,
+      "prefix": 0.00047730165533721447,
+      "tail": 0.06690150499343872,
+      "nll": 0.6597694158554077,
+      "teacher_nll": 0.6127594113349915,
+      "state_bytes": 65536
+    },
+    {
+      "index": 44,
+      "source": "math",
+      "row": 652,
+      "digest": "df1d056401ff61125c685d17a824718a9559ea3e45ba5e4c3547da2eb36488d0",
+      "mode": "exact_content_F",
+      "kl": 0.014123678207397461,
+      "prefix": 0.00047730165533721447,
+      "tail": 0.019382040947675705,
+      "nll": 0.6313483119010925,
+      "teacher_nll": 0.6127594113349915,
+      "state_bytes": 65536
+    },
+    {
+      "index": 45,
+      "source": "arxiv_physics",
+      "row": 2508,
+      "digest": "f248fef4ba0149a690beac33d17773abd4e35f1fd73687aaf0bdb18a82c995e9",
+      "mode": "keep-384",
+      "kl": 0.042754918336868286,
+      "prefix": 0.0005594539106823504,
+      "tail": 0.07292306423187256,
+      "nll": 1.2384330034255981,
+      "teacher_nll": 1.1950182914733887,
+      "state_bytes": 0
+    },
+    {
+      "index": 45,
+      "source": "arxiv_physics",
+      "row": 2508,
+      "digest": "f248fef4ba0149a690beac33d17773abd4e35f1fd73687aaf0bdb18a82c995e9",
+      "mode": "learned_gate",
+      "kl": 0.041724793612957,
+      "prefix": 0.0005594539106823504,
+      "tail": 0.07105899602174759,
+      "nll": 1.2350817918777466,
+      "teacher_nll": 1.1950182914733887,
+      "state_bytes": 65536
+    },
+    {
+      "index": 45,
+      "source": "arxiv_physics",
+      "row": 2508,
+      "digest": "f248fef4ba0149a690beac33d17773abd4e35f1fd73687aaf0bdb18a82c995e9",
+      "mode": "exact_mass_m",
+      "kl": 0.058807991445064545,
+      "prefix": 0.0005594539106823504,
+      "tail": 0.10125850886106491,
+      "nll": 1.2554181814193726,
+      "teacher_nll": 1.1950182914733887,
+      "state_bytes": 65536
+    },
+    {
+      "index": 45,
+      "source": "arxiv_physics",
+      "row": 2508,
+      "digest": "f248fef4ba0149a690beac33d17773abd4e35f1fd73687aaf0bdb18a82c995e9",
+      "mode": "exact_content_F",
+      "kl": 0.021617844700813293,
+      "prefix": 0.0005594539106823504,
+      "tail": 0.033021051436662674,
+      "nll": 1.2159570455551147,
+      "teacher_nll": 1.1950182914733887,
+      "state_bytes": 65536
+    },
+    {
+      "index": 46,
+      "source": "math",
+      "row": 659,
+      "digest": "047ac783af2c686f585a35382a2644406ebfbcbd2534f073831de8c3d6fb7adb",
+      "mode": "keep-384",
+      "kl": 0.029175907373428345,
+      "prefix": 0.0004290447395760566,
+      "tail": 0.03712040185928345,
+      "nll": 0.5299850702285767,
+      "teacher_nll": 0.5009799003601074,
+      "state_bytes": 0
+    },
+    {
+      "index": 46,
+      "source": "math",
+      "row": 659,
+      "digest": "047ac783af2c686f585a35382a2644406ebfbcbd2534f073831de8c3d6fb7adb",
+      "mode": "learned_gate",
+      "kl": 0.026254495605826378,
+      "prefix": 0.0004290447395760566,
+      "tail": 0.03442152589559555,
+      "nll": 0.5256216526031494,
+      "teacher_nll": 0.5009799003601074,
+      "state_bytes": 65536
+    },
+    {
+      "index": 46,
+      "source": "math",
+      "row": 659,
+      "digest": "047ac783af2c686f585a35382a2644406ebfbcbd2534f073831de8c3d6fb7adb",
+      "mode": "exact_mass_m",
+      "kl": 0.045056842267513275,
+      "prefix": 0.0004290447395760566,
+      "tail": 0.06490601599216461,
+      "nll": 0.5471687912940979,
+      "teacher_nll": 0.5009799003601074,
+      "state_bytes": 65536
+    },
+    {
+      "index": 46,
+      "source": "math",
+      "row": 659,
+      "digest": "047ac783af2c686f585a35382a2644406ebfbcbd2534f073831de8c3d6fb7adb",
+      "mode": "exact_content_F",
+      "kl": 0.01476806029677391,
+      "prefix": 0.0004290447395760566,
+      "tail": 0.014565030112862587,
+      "nll": 0.5146243572235107,
+      "teacher_nll": 0.5009799003601074,
+      "state_bytes": 65536
+    },
+    {
+      "index": 47,
+      "source": "github_python",
+      "row": 6081,
+      "digest": "f1380799015b381bd60cecde8ba419207eb0647e70836f33466936805c417ef4",
+      "mode": "keep-384",
+      "kl": 0.03783482313156128,
+      "prefix": 0.00047091374290175736,
+      "tail": 0.05155318230390549,
+      "nll": 0.9776355624198914,
+      "teacher_nll": 0.942427396774292,
+      "state_bytes": 0
+    },
+    {
+      "index": 47,
+      "source": "github_python",
+      "row": 6081,
+      "digest": "f1380799015b381bd60cecde8ba419207eb0647e70836f33466936805c417ef4",
+      "mode": "learned_gate",
+      "kl": 0.039774324744939804,
+      "prefix": 0.00047091374290175736,
+      "tail": 0.05659714341163635,
+      "nll": 0.9838181138038635,
+      "teacher_nll": 0.942427396774292,
+      "state_bytes": 65536
+    },
+    {
+      "index": 47,
+      "source": "github_python",
+      "row": 6081,
+      "digest": "f1380799015b381bd60cecde8ba419207eb0647e70836f33466936805c417ef4",
+      "mode": "exact_mass_m",
+      "kl": 0.04893641173839569,
+      "prefix": 0.00047091374290175736,
+      "tail": 0.06820188462734222,
+      "nll": 0.9913245439529419,
+      "teacher_nll": 0.942427396774292,
+      "state_bytes": 65536
+    },
+    {
+      "index": 47,
+      "source": "github_python",
+      "row": 6081,
+      "digest": "f1380799015b381bd60cecde8ba419207eb0647e70836f33466936805c417ef4",
+      "mode": "exact_content_F",
+      "kl": 0.021065406501293182,
+      "prefix": 0.00047091374290175736,
+      "tail": 0.02777436003088951,
+      "nll": 0.9601171016693115,
+      "teacher_nll": 0.942427396774292,
+      "state_bytes": 65536
+    },
+    {
+      "index": 48,
+      "source": "math",
+      "row": 692,
+      "digest": "390f2dae0636f3551563583846e4bc280c6255b7b4aea119dfb10c4753c43dea",
+      "mode": "keep-384",
+      "kl": 0.042673759162425995,
+      "prefix": 0.0003947780642192811,
+      "tail": 0.07428151369094849,
+      "nll": 0.8427953720092773,
+      "teacher_nll": 0.7880704402923584,
+      "state_bytes": 0
+    },
+    {
+      "index": 48,
+      "source": "math",
+      "row": 692,
+      "digest": "390f2dae0636f3551563583846e4bc280c6255b7b4aea119dfb10c4753c43dea",
+      "mode": "learned_gate",
+      "kl": 0.03542045131325722,
+      "prefix": 0.0003947780642192811,
+      "tail": 0.06084497272968292,
+      "nll": 0.8340983390808105,
+      "teacher_nll": 0.7880704402923584,
+      "state_bytes": 65536
+    },
+    {
+      "index": 48,
+      "source": "math",
+      "row": 692,
+      "digest": "390f2dae0636f3551563583846e4bc280c6255b7b4aea119dfb10c4753c43dea",
+      "mode": "exact_mass_m",
+      "kl": 0.0890069454908371,
+      "prefix": 0.0003947780642192811,
+      "tail": 0.15655606985092163,
+      "nll": 0.8864799737930298,
+      "teacher_nll": 0.7880704402923584,
+      "state_bytes": 65536
+    },
+    {
+      "index": 48,
+      "source": "math",
+      "row": 692,
+      "digest": "390f2dae0636f3551563583846e4bc280c6255b7b4aea119dfb10c4753c43dea",
+      "mode": "exact_content_F",
+      "kl": 0.023251453414559364,
+      "prefix": 0.0003947780642192811,
+      "tail": 0.039033353328704834,
+      "nll": 0.8187803030014038,
+      "teacher_nll": 0.7880704402923584,
+      "state_bytes": 65536
+    },
+    {
+      "index": 49,
+      "source": "arxiv_cs",
+      "row": 1008,
+      "digest": "9e4434572cef5e7976216062a0c39dafee3b9cf255e5c6f6b37dafcda1b4221f",
+      "mode": "keep-384",
+      "kl": 0.06375439465045929,
+      "prefix": 0.0006085167988203466,
+      "tail": 0.08062395453453064,
+      "nll": 1.4182814359664917,
+      "teacher_nll": 1.3584736585617065,
+      "state_bytes": 0
+    },
+    {
+      "index": 49,
+      "source": "arxiv_cs",
+      "row": 1008,
+      "digest": "9e4434572cef5e7976216062a0c39dafee3b9cf255e5c6f6b37dafcda1b4221f",
+      "mode": "learned_gate",
+      "kl": 0.062121473252773285,
+      "prefix": 0.0006085167988203466,
+      "tail": 0.0782453715801239,
+      "nll": 1.4177510738372803,
+      "teacher_nll": 1.3584736585617065,
+      "state_bytes": 65536
+    },
+    {
+      "index": 49,
+      "source": "arxiv_cs",
+      "row": 1008,
+      "digest": "9e4434572cef5e7976216062a0c39dafee3b9cf255e5c6f6b37dafcda1b4221f",
+      "mode": "exact_mass_m",
+      "kl": 0.08876808732748032,
+      "prefix": 0.0006085167988203466,
+      "tail": 0.11326223611831665,
+      "nll": 1.44523286819458,
+      "teacher_nll": 1.3584736585617065,
+      "state_bytes": 65536
+    },
+    {
+      "index": 49,
+      "source": "arxiv_cs",
+      "row": 1008,
+      "digest": "9e4434572cef5e7976216062a0c39dafee3b9cf255e5c6f6b37dafcda1b4221f",
+      "mode": "exact_content_F",
+      "kl": 0.03723764792084694,
+      "prefix": 0.0006085167988203466,
+      "tail": 0.041818149387836456,
+      "nll": 1.394249439239502,
+      "teacher_nll": 1.3584736585617065,
+      "state_bytes": 65536
+    },
+    {
+      "index": 50,
+      "source": "math",
+      "row": 694,
+      "digest": "3c12d54613735fbd33df492c84dd843cfd8e551839481ad10b1ff65ed9410cf9",
+      "mode": "keep-384",
+      "kl": 0.03481975197792053,
+      "prefix": 0.0005328330444172025,
+      "tail": 0.06149693951010704,
+      "nll": 0.9524120092391968,
+      "teacher_nll": 0.9108695387840271,
+      "state_bytes": 0
+    },
+    {
+      "index": 50,
+      "source": "math",
+      "row": 694,
+      "digest": "3c12d54613735fbd33df492c84dd843cfd8e551839481ad10b1ff65ed9410cf9",
+      "mode": "learned_gate",
+      "kl": 0.029203712940216064,
+      "prefix": 0.0005328330444172025,
+      "tail": 0.051085956394672394,
+      "nll": 0.9457377195358276,
+      "teacher_nll": 0.9108695387840271,
+      "state_bytes": 65536
+    },
+    {
+      "index": 50,
+      "source": "math",
+      "row": 694,
+      "digest": "3c12d54613735fbd33df492c84dd843cfd8e551839481ad10b1ff65ed9410cf9",
+      "mode": "exact_mass_m",
+      "kl": 0.06601318717002869,
+      "prefix": 0.0005328330444172025,
+      "tail": 0.11672702431678772,
+      "nll": 0.9805457592010498,
+      "teacher_nll": 0.9108695387840271,
+      "state_bytes": 65536
+    },
+    {
+      "index": 50,
+      "source": "math",
+      "row": 694,
+      "digest": "3c12d54613735fbd33df492c84dd843cfd8e551839481ad10b1ff65ed9410cf9",
+      "mode": "exact_content_F",
+      "kl": 0.01932712085545063,
+      "prefix": 0.0005328330444172025,
+      "tail": 0.03348521888256073,
+      "nll": 0.9342674612998962,
+      "teacher_nll": 0.9108695387840271,
+      "state_bytes": 65536
+    },
+    {
+      "index": 51,
+      "source": "arxiv_math",
+      "row": 1509,
+      "digest": "d06d82be0acde83175b2e229022c9ce518e3b7b1c063fef551ec7908e20f0728",
+      "mode": "keep-384",
+      "kl": 0.050227511674165726,
+      "prefix": 0.0005016103386878967,
+      "tail": 0.0853317528963089,
+      "nll": 1.1124294996261597,
+      "teacher_nll": 1.0648844242095947,
+      "state_bytes": 0
+    },
+    {
+      "index": 51,
+      "source": "arxiv_math",
+      "row": 1509,
+      "digest": "d06d82be0acde83175b2e229022c9ce518e3b7b1c063fef551ec7908e20f0728",
+      "mode": "learned_gate",
+      "kl": 0.05121982842683792,
+      "prefix": 0.0005016103386878967,
+      "tail": 0.08750789612531662,
+      "nll": 1.1147671937942505,
+      "teacher_nll": 1.0648844242095947,
+      "state_bytes": 65536
+    },
+    {
+      "index": 51,
+      "source": "arxiv_math",
+      "row": 1509,
+      "digest": "d06d82be0acde83175b2e229022c9ce518e3b7b1c063fef551ec7908e20f0728",
+      "mode": "exact_mass_m",
+      "kl": 0.08993326127529144,
+      "prefix": 0.0005016103386878967,
+      "tail": 0.15729013085365295,
+      "nll": 1.1636431217193604,
+      "teacher_nll": 1.0648844242095947,
+      "state_bytes": 65536
+    },
+    {
+      "index": 51,
+      "source": "arxiv_math",
+      "row": 1509,
+      "digest": "d06d82be0acde83175b2e229022c9ce518e3b7b1c063fef551ec7908e20f0728",
+      "mode": "exact_content_F",
+      "kl": 0.030601155012845993,
+      "prefix": 0.0005016103386878967,
+      "tail": 0.051076021045446396,
+      "nll": 1.091606855392456,
+      "teacher_nll": 1.0648844242095947,
+      "state_bytes": 65536
+    },
+    {
+      "index": 52,
+      "source": "math",
+      "row": 709,
+      "digest": "28cc8f99a806fddb0cea7d8e3f79250f3841fa8c17a2fdcc5413ee198a3ede03",
+      "mode": "keep-384",
+      "kl": 0.046482909470796585,
+      "prefix": 0.00026985863223671913,
+      "tail": 0.07827262580394745,
+      "nll": 0.5783848762512207,
+      "teacher_nll": 0.5221983194351196,
+      "state_bytes": 0
+    },
+    {
+      "index": 52,
+      "source": "math",
+      "row": 709,
+      "digest": "28cc8f99a806fddb0cea7d8e3f79250f3841fa8c17a2fdcc5413ee198a3ede03",
+      "mode": "learned_gate",
+      "kl": 0.03911399841308594,
+      "prefix": 0.00026985863223671913,
+      "tail": 0.06534188985824585,
+      "nll": 0.5678127408027649,
+      "teacher_nll": 0.5221983194351196,
+      "state_bytes": 65536
+    },
+    {
+      "index": 52,
+      "source": "math",
+      "row": 709,
+      "digest": "28cc8f99a806fddb0cea7d8e3f79250f3841fa8c17a2fdcc5413ee198a3ede03",
+      "mode": "exact_mass_m",
+      "kl": 0.08303145319223404,
+      "prefix": 0.00026985863223671913,
+      "tail": 0.148377925157547,
+      "nll": 0.6093443632125854,
+      "teacher_nll": 0.5221983194351196,
+      "state_bytes": 65536
+    },
+    {
+      "index": 52,
+      "source": "math",
+      "row": 709,
+      "digest": "28cc8f99a806fddb0cea7d8e3f79250f3841fa8c17a2fdcc5413ee198a3ede03",
+      "mode": "exact_content_F",
+      "kl": 0.024136856198310852,
+      "prefix": 0.00026985863223671913,
+      "tail": 0.03865046054124832,
+      "nll": 0.5533953309059143,
+      "teacher_nll": 0.5221983194351196,
+      "state_bytes": 65536
+    },
+    {
+      "index": 53,
+      "source": "arxiv_physics",
+      "row": 2509,
+      "digest": "dda1febe594ec02600288d2f4d420aa8289b4a5b7bf2845a474076bc79ed5ea8",
+      "mode": "keep-384",
+      "kl": 0.05813352391123772,
+      "prefix": 0.0005685787764377892,
+      "tail": 0.09323690086603165,
+      "nll": 1.0952781438827515,
+      "teacher_nll": 1.0324426889419556,
+      "state_bytes": 0
+    },
+    {
+      "index": 53,
+      "source": "arxiv_physics",
+      "row": 2509,
+      "digest": "dda1febe594ec02600288d2f4d420aa8289b4a5b7bf2845a474076bc79ed5ea8",
+      "mode": "learned_gate",
+      "kl": 0.05650852620601654,
+      "prefix": 0.0005685787764377892,
+      "tail": 0.09051276743412018,
+      "nll": 1.0957973003387451,
+      "teacher_nll": 1.0324426889419556,
+      "state_bytes": 65536
+    },
+    {
+      "index": 53,
+      "source": "arxiv_physics",
+      "row": 2509,
+      "digest": "dda1febe594ec02600288d2f4d420aa8289b4a5b7bf2845a474076bc79ed5ea8",
+      "mode": "exact_mass_m",
+      "kl": 0.08750204741954803,
+      "prefix": 0.0005685787764377892,
+      "tail": 0.14480513334274292,
+      "nll": 1.1366114616394043,
+      "teacher_nll": 1.0324426889419556,
+      "state_bytes": 65536
+    },
+    {
+      "index": 53,
+      "source": "arxiv_physics",
+      "row": 2509,
+      "digest": "dda1febe594ec02600288d2f4d420aa8289b4a5b7bf2845a474076bc79ed5ea8",
+      "mode": "exact_content_F",
+      "kl": 0.029454855248332024,
+      "prefix": 0.0005685787764377892,
+      "tail": 0.04279986768960953,
+      "nll": 1.0652706623077393,
+      "teacher_nll": 1.0324426889419556,
+      "state_bytes": 65536
+    },
+    {
+      "index": 54,
+      "source": "math",
+      "row": 729,
+      "digest": "036942c59379f7f0e9ffb41c4a2be219f29dba5144dc4d6e21d848127bbf058e",
+      "mode": "keep-384",
+      "kl": 0.05425918847322464,
+      "prefix": 0.0005824777763336897,
+      "tail": 0.08708715438842773,
+      "nll": 0.9559705853462219,
+      "teacher_nll": 0.8942844271659851,
+      "state_bytes": 0
+    },
+    {
+      "index": 54,
+      "source": "math",
+      "row": 729,
+      "digest": "036942c59379f7f0e9ffb41c4a2be219f29dba5144dc4d6e21d848127bbf058e",
+      "mode": "learned_gate",
+      "kl": 0.045568108558654785,
+      "prefix": 0.0005824777763336897,
+      "tail": 0.07225405424833298,
+      "nll": 0.9466315507888794,
+      "teacher_nll": 0.8942844271659851,
+      "state_bytes": 65536
+    },
+    {
+      "index": 54,
+      "source": "math",
+      "row": 729,
+      "digest": "036942c59379f7f0e9ffb41c4a2be219f29dba5144dc4d6e21d848127bbf058e",
+      "mode": "exact_mass_m",
+      "kl": 0.10124818980693817,
+      "prefix": 0.0005824777763336897,
+      "tail": 0.16795262694358826,
+      "nll": 0.995838463306427,
+      "teacher_nll": 0.8942844271659851,
+      "state_bytes": 65536
+    },
+    {
+      "index": 54,
+      "source": "math",
+      "row": 729,
+      "digest": "036942c59379f7f0e9ffb41c4a2be219f29dba5144dc4d6e21d848127bbf058e",
+      "mode": "exact_content_F",
+      "kl": 0.02681833505630493,
+      "prefix": 0.0005824777763336897,
+      "tail": 0.04089123010635376,
+      "nll": 0.9262579679489136,
+      "teacher_nll": 0.8942844271659851,
+      "state_bytes": 65536
+    },
+    {
+      "index": 55,
+      "source": "github_python",
+      "row": 6082,
+      "digest": "ea95f3e85936b2e825b4d8118c73e994cfcf7aed74ac3717cfae54155edb3fd3",
+      "mode": "keep-384",
+      "kl": 0.03113606385886669,
+      "prefix": 0.000518262735567987,
+      "tail": 0.05110614374279976,
+      "nll": 0.8115262389183044,
+      "teacher_nll": 0.7841728925704956,
+      "state_bytes": 0
+    },
+    {
+      "index": 55,
+      "source": "github_python",
+      "row": 6082,
+      "digest": "ea95f3e85936b2e825b4d8118c73e994cfcf7aed74ac3717cfae54155edb3fd3",
+      "mode": "learned_gate",
+      "kl": 0.03103492595255375,
+      "prefix": 0.000518262735567987,
+      "tail": 0.05106556415557861,
+      "nll": 0.8118584752082825,
+      "teacher_nll": 0.7841728925704956,
+      "state_bytes": 65536
+    },
+    {
+      "index": 55,
+      "source": "github_python",
+      "row": 6082,
+      "digest": "ea95f3e85936b2e825b4d8118c73e994cfcf7aed74ac3717cfae54155edb3fd3",
+      "mode": "exact_mass_m",
+      "kl": 0.03588075190782547,
+      "prefix": 0.000518262735567987,
+      "tail": 0.05955116078257561,
+      "nll": 0.8182505369186401,
+      "teacher_nll": 0.7841728925704956,
+      "state_bytes": 65536
+    },
+    {
+      "index": 55,
+      "source": "github_python",
+      "row": 6082,
+      "digest": "ea95f3e85936b2e825b4d8118c73e994cfcf7aed74ac3717cfae54155edb3fd3",
+      "mode": "exact_content_F",
+      "kl": 0.01684040203690529,
+      "prefix": 0.000518262735567987,
+      "tail": 0.02532028779387474,
+      "nll": 0.7983596324920654,
+      "teacher_nll": 0.7841728925704956,
+      "state_bytes": 65536
+    },
+    {
+      "index": 56,
+      "source": "math",
+      "row": 731,
+      "digest": "2c253aca9c229fb0e0fcca262fd0035d5c97ac664b73a480070a8e305b44dacf",
+      "mode": "keep-384",
+      "kl": 0.026843715459108353,
+      "prefix": 0.00033887397148646414,
+      "tail": 0.0461270846426487,
+      "nll": 0.592323362827301,
+      "teacher_nll": 0.5552710890769958,
+      "state_bytes": 0
+    },
+    {
+      "index": 56,
+      "source": "math",
+      "row": 731,
+      "digest": "2c253aca9c229fb0e0fcca262fd0035d5c97ac664b73a480070a8e305b44dacf",
+      "mode": "learned_gate",
+      "kl": 0.02084321528673172,
+      "prefix": 0.00033887397148646414,
+      "tail": 0.035119205713272095,
+      "nll": 0.5858604907989502,
+      "teacher_nll": 0.5552710890769958,
+      "state_bytes": 65536
+    },
+    {
+      "index": 56,
+      "source": "math",
+      "row": 731,
+      "digest": "2c253aca9c229fb0e0fcca262fd0035d5c97ac664b73a480070a8e305b44dacf",
+      "mode": "exact_mass_m",
+      "kl": 0.04770486801862717,
+      "prefix": 0.00033887397148646414,
+      "tail": 0.08293406665325165,
+      "nll": 0.6128968596458435,
+      "teacher_nll": 0.5552710890769958,
+      "state_bytes": 65536
+    },
+    {
+      "index": 56,
+      "source": "math",
+      "row": 731,
+      "digest": "2c253aca9c229fb0e0fcca262fd0035d5c97ac664b73a480070a8e305b44dacf",
+      "mode": "exact_content_F",
+      "kl": 0.014096004888415337,
+      "prefix": 0.00033887397148646414,
+      "tail": 0.02337058074772358,
+      "nll": 0.575124204158783,
+      "teacher_nll": 0.5552710890769958,
+      "state_bytes": 65536
+    },
+    {
+      "index": 57,
+      "source": "arxiv_cs",
+      "row": 1009,
+      "digest": "7b9aaf6b9fbe8e002223bae21a3275cc191dbd5bf19ec51ff31c2edcf40cc0c7",
+      "mode": "keep-384",
+      "kl": 0.06636865437030792,
+      "prefix": 0.0005848089349456131,
+      "tail": 0.10671539604663849,
+      "nll": 1.4785703420639038,
+      "teacher_nll": 1.4219683408737183,
+      "state_bytes": 0
+    },
+    {
+      "index": 57,
+      "source": "arxiv_cs",
+      "row": 1009,
+      "digest": "7b9aaf6b9fbe8e002223bae21a3275cc191dbd5bf19ec51ff31c2edcf40cc0c7",
+      "mode": "learned_gate",
+      "kl": 0.063663050532341,
+      "prefix": 0.0005848089349456131,
+      "tail": 0.10174457728862762,
+      "nll": 1.4775282144546509,
+      "teacher_nll": 1.4219683408737183,
+      "state_bytes": 65536
+    },
+    {
+      "index": 57,
+      "source": "arxiv_cs",
+      "row": 1009,
+      "digest": "7b9aaf6b9fbe8e002223bae21a3275cc191dbd5bf19ec51ff31c2edcf40cc0c7",
+      "mode": "exact_mass_m",
+      "kl": 0.09165288507938385,
+      "prefix": 0.0005848089349456131,
+      "tail": 0.14870460331439972,
+      "nll": 1.504919409751892,
+      "teacher_nll": 1.4219683408737183,
+      "state_bytes": 65536
+    },
+    {
+      "index": 57,
+      "source": "arxiv_cs",
+      "row": 1009,
+      "digest": "7b9aaf6b9fbe8e002223bae21a3275cc191dbd5bf19ec51ff31c2edcf40cc0c7",
+      "mode": "exact_content_F",
+      "kl": 0.03372520953416824,
+      "prefix": 0.0005848089349456131,
+      "tail": 0.048778366297483444,
+      "nll": 1.4471542835235596,
+      "teacher_nll": 1.4219683408737183,
+      "state_bytes": 65536
+    },
+    {
+      "index": 58,
+      "source": "math",
+      "row": 738,
+      "digest": "75c707b25d7a9ccb0ec8d4220bfb431fce45cd9cdc9c3597b03bdfbe53846b70",
+      "mode": "keep-384",
+      "kl": 0.030798550695180893,
+      "prefix": 0.00021507962082978338,
+      "tail": 0.05036512762308121,
+      "nll": 0.453470379114151,
+      "teacher_nll": 0.4144722521305084,
+      "state_bytes": 0
+    },
+    {
+      "index": 58,
+      "source": "math",
+      "row": 738,
+      "digest": "75c707b25d7a9ccb0ec8d4220bfb431fce45cd9cdc9c3597b03bdfbe53846b70",
+      "mode": "learned_gate",
+      "kl": 0.024561207741498947,
+      "prefix": 0.00021507962082978338,
+      "tail": 0.039222124963998795,
+      "nll": 0.44461289048194885,
+      "teacher_nll": 0.4144722521305084,
+      "state_bytes": 65536
+    },
+    {
+      "index": 58,
+      "source": "math",
+      "row": 738,
+      "digest": "75c707b25d7a9ccb0ec8d4220bfb431fce45cd9cdc9c3597b03bdfbe53846b70",
+      "mode": "exact_mass_m",
+      "kl": 0.05062111094594002,
+      "prefix": 0.00021507962082978338,
+      "tail": 0.08714646100997925,
+      "nll": 0.4757823646068573,
+      "teacher_nll": 0.4144722521305084,
+      "state_bytes": 65536
+    },
+    {
+      "index": 58,
+      "source": "math",
+      "row": 738,
+      "digest": "75c707b25d7a9ccb0ec8d4220bfb431fce45cd9cdc9c3597b03bdfbe53846b70",
+      "mode": "exact_content_F",
+      "kl": 0.015690477564930916,
+      "prefix": 0.00021507962082978338,
+      "tail": 0.0237982589751482,
+      "nll": 0.43458449840545654,
+      "teacher_nll": 0.4144722521305084,
+      "state_bytes": 65536
+    },
+    {
+      "index": 59,
+      "source": "arxiv_math",
+      "row": 1511,
+      "digest": "cf3c134d464f43999757d38cb555a77b700b40f57bb31d1fa25600bc81a042d6",
+      "mode": "keep-384",
+      "kl": 0.08969052135944366,
+      "prefix": 0.000597322010435164,
+      "tail": 0.12137560546398163,
+      "nll": 1.7449160814285278,
+      "teacher_nll": 1.6578277349472046,
+      "state_bytes": 0
+    },
+    {
+      "index": 59,
+      "source": "arxiv_math",
+      "row": 1511,
+      "digest": "cf3c134d464f43999757d38cb555a77b700b40f57bb31d1fa25600bc81a042d6",
+      "mode": "learned_gate",
+      "kl": 0.0864684209227562,
+      "prefix": 0.000597322010435164,
+      "tail": 0.11746153235435486,
+      "nll": 1.7440836429595947,
+      "teacher_nll": 1.6578277349472046,
+      "state_bytes": 65536
+    },
+    {
+      "index": 59,
+      "source": "arxiv_math",
+      "row": 1511,
+      "digest": "cf3c134d464f43999757d38cb555a77b700b40f57bb31d1fa25600bc81a042d6",
+      "mode": "exact_mass_m",
+      "kl": 0.12403790652751923,
+      "prefix": 0.000597322010435164,
+      "tail": 0.18112871050834656,
+      "nll": 1.7881653308868408,
+      "teacher_nll": 1.6578277349472046,
+      "state_bytes": 65536
+    },
+    {
+      "index": 59,
+      "source": "arxiv_math",
+      "row": 1511,
+      "digest": "cf3c134d464f43999757d38cb555a77b700b40f57bb31d1fa25600bc81a042d6",
+      "mode": "exact_content_F",
+      "kl": 0.04810086637735367,
+      "prefix": 0.000597322010435164,
+      "tail": 0.05705207213759422,
+      "nll": 1.7026854753494263,
+      "teacher_nll": 1.6578277349472046,
+      "state_bytes": 65536
+    },
+    {
+      "index": 60,
+      "source": "math",
+      "row": 745,
+      "digest": "66b340cd7c8c745e1768551824f3c11df81f9c3ff90a00417338df6ec02f4f0d",
+      "mode": "keep-384",
+      "kl": 0.027421679347753525,
+      "prefix": 0.0002936079981736839,
+      "tail": 0.044315680861473083,
+      "nll": 0.5056046843528748,
+      "teacher_nll": 0.4679376184940338,
+      "state_bytes": 0
+    },
+    {
+      "index": 60,
+      "source": "math",
+      "row": 745,
+      "digest": "66b340cd7c8c745e1768551824f3c11df81f9c3ff90a00417338df6ec02f4f0d",
+      "mode": "learned_gate",
+      "kl": 0.023584406822919846,
+      "prefix": 0.0002936079981736839,
+      "tail": 0.03766293823719025,
+      "nll": 0.4986310601234436,
+      "teacher_nll": 0.4679376184940338,
+      "state_bytes": 65536
+    },
+    {
+      "index": 60,
+      "source": "math",
+      "row": 745,
+      "digest": "66b340cd7c8c745e1768551824f3c11df81f9c3ff90a00417338df6ec02f4f0d",
+      "mode": "exact_mass_m",
+      "kl": 0.054978176951408386,
+      "prefix": 0.0002936079981736839,
+      "tail": 0.09155933558940887,
+      "nll": 0.5266879200935364,
+      "teacher_nll": 0.4679376184940338,
+      "state_bytes": 65536
+    },
+    {
+      "index": 60,
+      "source": "math",
+      "row": 745,
+      "digest": "66b340cd7c8c745e1768551824f3c11df81f9c3ff90a00417338df6ec02f4f0d",
+      "mode": "exact_content_F",
+      "kl": 0.013582200743258,
+      "prefix": 0.0002936079981736839,
+      "tail": 0.020131051540374756,
+      "nll": 0.487043172121048,
+      "teacher_nll": 0.4679376184940338,
+      "state_bytes": 65536
+    },
+    {
+      "index": 61,
+      "source": "arxiv_physics",
+      "row": 2510,
+      "digest": "00eddcf08a931971d7245c231ec2d717f7081192e090fb4b5ea897cabf7664e3",
+      "mode": "keep-384",
+      "kl": 0.06278136372566223,
+      "prefix": 0.0006200843490660191,
+      "tail": 0.10792948305606842,
+      "nll": 1.6388981342315674,
+      "teacher_nll": 1.589813470840454,
+      "state_bytes": 0
+    },
+    {
+      "index": 61,
+      "source": "arxiv_physics",
+      "row": 2510,
+      "digest": "00eddcf08a931971d7245c231ec2d717f7081192e090fb4b5ea897cabf7664e3",
+      "mode": "learned_gate",
+      "kl": 0.059946008026599884,
+      "prefix": 0.0006200843490660191,
+      "tail": 0.10276439785957336,
+      "nll": 1.6365443468093872,
+      "teacher_nll": 1.589813470840454,
+      "state_bytes": 65536
+    },
+    {
+      "index": 61,
+      "source": "arxiv_physics",
+      "row": 2510,
+      "digest": "00eddcf08a931971d7245c231ec2d717f7081192e090fb4b5ea897cabf7664e3",
+      "mode": "exact_mass_m",
+      "kl": 0.08556674420833588,
+      "prefix": 0.0006200843490660191,
+      "tail": 0.14895537495613098,
+      "nll": 1.6614450216293335,
+      "teacher_nll": 1.589813470840454,
+      "state_bytes": 65536
+    },
+    {
+      "index": 61,
+      "source": "arxiv_physics",
+      "row": 2510,
+      "digest": "00eddcf08a931971d7245c231ec2d717f7081192e090fb4b5ea897cabf7664e3",
+      "mode": "exact_content_F",
+      "kl": 0.032839760184288025,
+      "prefix": 0.0006200843490660191,
+      "tail": 0.05398483946919441,
+      "nll": 1.6147538423538208,
+      "teacher_nll": 1.589813470840454,
+      "state_bytes": 65536
+    },
+    {
+      "index": 62,
+      "source": "math",
+      "row": 747,
+      "digest": "704558d33628b33d5e17c5beabb4da53e6da012595014f927a44695dfc6a0c13",
+      "mode": "keep-384",
+      "kl": 0.0344783291220665,
+      "prefix": 0.00031545874662697315,
+      "tail": 0.0593702495098114,
+      "nll": 0.6455456614494324,
+      "teacher_nll": 0.6061996221542358,
+      "state_bytes": 0
+    },
+    {
+      "index": 62,
+      "source": "math",
+      "row": 747,
+      "digest": "704558d33628b33d5e17c5beabb4da53e6da012595014f927a44695dfc6a0c13",
+      "mode": "learned_gate",
+      "kl": 0.028869587928056717,
+      "prefix": 0.00031545874662697315,
+      "tail": 0.04916790872812271,
+      "nll": 0.6378039717674255,
+      "teacher_nll": 0.6061996221542358,
+      "state_bytes": 65536
+    },
+    {
+      "index": 62,
+      "source": "math",
+      "row": 747,
+      "digest": "704558d33628b33d5e17c5beabb4da53e6da012595014f927a44695dfc6a0c13",
+      "mode": "exact_mass_m",
+      "kl": 0.06505028903484344,
+      "prefix": 0.00031545874662697315,
+      "tail": 0.11453530192375183,
+      "nll": 0.6768738627433777,
+      "teacher_nll": 0.6061996221542358,
+      "state_bytes": 65536
+    },
+    {
+      "index": 62,
+      "source": "math",
+      "row": 747,
+      "digest": "704558d33628b33d5e17c5beabb4da53e6da012595014f927a44695dfc6a0c13",
+      "mode": "exact_content_F",
+      "kl": 0.018257565796375275,
+      "prefix": 0.00031545874662697315,
+      "tail": 0.030483318492770195,
+      "nll": 0.6265428066253662,
+      "teacher_nll": 0.6061996221542358,
+      "state_bytes": 65536
+    },
+    {
+      "index": 63,
+      "source": "github_python",
+      "row": 6092,
+      "digest": "78062b58f553c01de0e1f5c2e8a19b6a8b2d67479575a197a634f0e2781d160e",
+      "mode": "keep-384",
+      "kl": 0.06878595799207687,
+      "prefix": 0.0005513250944204628,
+      "tail": 0.12495830655097961,
+      "nll": 1.0608177185058594,
+      "teacher_nll": 0.9922032356262207,
+      "state_bytes": 0
+    },
+    {
+      "index": 63,
+      "source": "github_python",
+      "row": 6092,
+      "digest": "78062b58f553c01de0e1f5c2e8a19b6a8b2d67479575a197a634f0e2781d160e",
+      "mode": "learned_gate",
+      "kl": 0.06736462563276291,
+      "prefix": 0.0005513250944204628,
+      "tail": 0.12141230702400208,
+      "nll": 1.0602607727050781,
+      "teacher_nll": 0.9922032356262207,
+      "state_bytes": 65536
+    },
+    {
+      "index": 63,
+      "source": "github_python",
+      "row": 6092,
+      "digest": "78062b58f553c01de0e1f5c2e8a19b6a8b2d67479575a197a634f0e2781d160e",
+      "mode": "exact_mass_m",
+      "kl": 0.08547563850879669,
+      "prefix": 0.0005513250944204628,
+      "tail": 0.15634337067604065,
+      "nll": 1.0792089700698853,
+      "teacher_nll": 0.9922032356262207,
+      "state_bytes": 65536
+    },
+    {
+      "index": 63,
+      "source": "github_python",
+      "row": 6092,
+      "digest": "78062b58f553c01de0e1f5c2e8a19b6a8b2d67479575a197a634f0e2781d160e",
+      "mode": "exact_content_F",
+      "kl": 0.031376779079437256,
+      "prefix": 0.0005513250944204628,
+      "tail": 0.05447525158524513,
+      "nll": 1.022307276725769,
+      "teacher_nll": 0.9922032356262207,
+      "state_bytes": 65536
+    }
+  ],
+  "summary": {
+    "all": {
+      "full": {
+        "n": 32,
+        "means": {
+          "keep-384": {
+            "kl": {
+              "n": 32,
+              "mean": 0.04875746002653614,
+              "ci95": [
+                0.042627542572154196,
+                0.05523478483664803
+              ]
+            },
+            "nll": {
+              "n": 32,
+              "mean": 1.010040589608252,
+              "ci95": [
+                0.8664217207115144,
+                1.1709077789913862
+              ]
+            },
+            "teacher_nll": {
+              "n": 32,
+              "mean": 0.9587777759879827,
+              "ci95": [
+                0.8195034479023888,
+                1.1146396982483566
+              ]
+            },
+            "prefix": {
+              "n": 32,
+              "mean": 0.00047795494674574,
+              "ci95": [
+                0.00043341472506881474,
+                0.000522478276639049
+              ]
+            },
+            "tail": {
+              "n": 32,
+              "mean": 0.07770768413320184,
+              "ci95": [
+                0.06828063178400043,
+                0.08771401810226961
+              ]
+            }
+          },
+          "learned_gate": {
+            "kl": {
+              "n": 32,
+              "mean": 0.04503993090474978,
+              "ci95": [
+                0.03874373009020928,
+                0.05168693157902453
+              ]
+            },
+            "nll": {
+              "n": 32,
+              "mean": 1.0062662633135915,
+              "ci95": [
+                0.8627373553812504,
+                1.1674954968271778
+              ]
+            },
+            "teacher_nll": {
+              "n": 32,
+              "mean": 0.9587777759879827,
+              "ci95": [
+                0.8195034479023888,
+                1.1146396982483566
+              ]
+            },
+            "prefix": {
+              "n": 32,
+              "mean": 0.00047795494674574,
+              "ci95": [
+                0.00043341472506881474,
+                0.000522478276639049
+              ]
+            },
+            "tail": {
+              "n": 32,
+              "mean": 0.07138110615778714,
+              "ci95": [
+                0.06175109249015805,
+                0.08150810749211815
+              ]
+            }
+          },
+          "exact_mass_m": {
+            "kl": {
+              "n": 32,
+              "mean": 0.07727446127682924,
+              "ci95": [
+                0.0694590285391314,
+                0.08531089653843082
+              ]
+            },
+            "nll": {
+              "n": 32,
+              "mean": 1.0409184554591775,
+              "ci95": [
+                0.8971838407684117,
+                1.201995770749636
+              ]
+            },
+            "teacher_nll": {
+              "n": 32,
+              "mean": 0.9587777759879827,
+              "ci95": [
+                0.8195034479023888,
+                1.1146396982483566
+              ]
+            },
+            "prefix": {
+              "n": 32,
+              "mean": 0.00047795494674574,
+              "ci95": [
+                0.00043341472506881474,
+                0.000522478276639049
+              ]
+            },
+            "tail": {
+              "n": 32,
+              "mean": 0.1276697035646066,
+              "ci95": [
+                0.11450543270329945,
+                0.14126335420878602
+              ]
+            }
+          },
+          "exact_content_F": {
+            "kl": {
+              "n": 32,
+              "mean": 0.02529494318878278,
+              "ci95": [
+                0.02208081652133842,
+                0.028733267268398775
+              ]
+            },
+            "nll": {
+              "n": 32,
+              "mean": 0.9852513605728745,
+              "ci95": [
+                0.8436659233644604,
+                1.1434503138996661
+              ]
+            },
+            "teacher_nll": {
+              "n": 32,
+              "mean": 0.9587777759879827,
+              "ci95": [
+                0.8195034479023888,
+                1.1146396982483566
+              ]
+            },
+            "prefix": {
+              "n": 32,
+              "mean": 0.00047795494674574,
+              "ci95": [
+                0.00043341472506881474,
+                0.000522478276639049
+              ]
+            },
+            "tail": {
+              "n": 32,
+              "mean": 0.03738170728320256,
+              "ci95": [
+                0.03295041320670862,
+                0.04202766383968992
+              ]
+            }
+          }
+        },
+        "paired": {
+          "exact_mass_m": {
+            "learned_gate": {
+              "kl": {
+                "n": 32,
+                "mean": 0.03223453037207946,
+                "ci95": [
+                  0.027841394154529554,
+                  0.03668429761601146
+                ],
+                "wins": 0,
+                "losses": 32,
+                "ties": 0
+              },
+              "nll": {
+                "n": 32,
+                "mean": 0.034652192145586014,
+                "ci95": [
+                  0.029938203934580087,
+                  0.03931485153734684
+                ],
+                "wins": 0,
+                "losses": 32,
+                "ties": 0
+              }
+            }
+          },
+          "exact_content_F": {
+            "learned_gate": {
+              "kl": {
+                "n": 32,
+                "mean": -0.019744987715967,
+                "ci95": [
+                  -0.023302807110303546,
+                  -0.016445744910015492
+                ],
+                "wins": 32,
+                "losses": 0,
+                "ties": 0
+              },
+              "nll": {
+                "n": 32,
+                "mean": -0.021014902740716934,
+                "ci95": [
+                  -0.024384374544024468,
+                  -0.017777135851792993
+                ],
+                "wins": 32,
+                "losses": 0,
+                "ties": 0
+              }
+            }
+          },
+          "learned_gate": {
+            "keep-384": {
+              "kl": {
+                "n": 32,
+                "mean": -0.003717529121786356,
+                "ci95": [
+                  -0.0046778828400420025,
+                  -0.0027813083652290516
+                ],
+                "wins": 30,
+                "losses": 2,
+                "ties": 0
+              },
+              "nll": {
+                "n": 32,
+                "mean": -0.0037743262946605682,
+                "ci95": [
+                  -0.0051189265213906765,
+                  -0.0024126409087330105
+                ],
+                "wins": 27,
+                "losses": 5,
+                "ties": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "math": {
+      "full": {
+        "n": 16,
+        "means": {
+          "keep-384": {
+            "kl": {
+              "n": 16,
+              "mean": 0.037472398253157735,
+              "ci95": [
+                0.03240602695732377,
+                0.04271699452656321
+              ]
+            },
+            "nll": {
+              "n": 16,
+              "mean": 0.7019436527043581,
+              "ci95": [
+                0.6071081962902098,
+                0.8082042201422155
+              ]
+            },
+            "teacher_nll": {
+              "n": 16,
+              "mean": 0.6568452939391136,
+              "ci95": [
+                0.5653321109246463,
+                0.7587047651410103
+              ]
+            },
+            "prefix": {
+              "n": 16,
+              "mean": 0.0003958687475460465,
+              "ci95": [
+                0.0003380782044587249,
+                0.00045628757582107934
+              ]
+            },
+            "tail": {
+              "n": 16,
+              "mean": 0.06230251560918987,
+              "ci95": [
+                0.05337267122231424,
+                0.07150733881862834
+              ]
+            }
+          },
+          "learned_gate": {
+            "kl": {
+              "n": 16,
+              "mean": 0.0316538498736918,
+              "ci95": [
+                0.027384109562262893,
+                0.036079809587681665
+              ]
+            },
+            "nll": {
+              "n": 16,
+              "mean": 0.6951675098389387,
+              "ci95": [
+                0.6006188373081386,
+                0.800716959312558
+              ]
+            },
+            "teacher_nll": {
+              "n": 16,
+              "mean": 0.6568452939391136,
+              "ci95": [
+                0.5653321109246463,
+                0.7587047651410103
+              ]
+            },
+            "prefix": {
+              "n": 16,
+              "mean": 0.0003958687475460465,
+              "ci95": [
+                0.0003380782044587249,
+                0.00045628757582107934
+              ]
+            },
+            "tail": {
+              "n": 16,
+              "mean": 0.05219093454070389,
+              "ci95": [
+                0.04467422018060461,
+                0.05995332995080389
+              ]
+            }
+          },
+          "exact_mass_m": {
+            "kl": {
+              "n": 16,
+              "mean": 0.0702981585636735,
+              "ci95": [
+                0.06136920403223485,
+                0.07947124302736483
+              ]
+            },
+            "nll": {
+              "n": 16,
+              "mean": 0.7358536813408136,
+              "ci95": [
+                0.6382903839461506,
+                0.8437437127344309
+              ]
+            },
+            "teacher_nll": {
+              "n": 16,
+              "mean": 0.6568452939391136,
+              "ci95": [
+                0.5653321109246463,
+                0.7587047651410103
+              ]
+            },
+            "prefix": {
+              "n": 16,
+              "mean": 0.0003958687475460465,
+              "ci95": [
+                0.0003380782044587249,
+                0.00045628757582107934
+              ]
+            },
+            "tail": {
+              "n": 16,
+              "mean": 0.12074568262323737,
+              "ci95": [
+                0.10396955976029858,
+                0.1378489212365821
+              ]
+            }
+          },
+          "exact_content_F": {
+            "kl": {
+              "n": 16,
+              "mean": 0.01959952263860032,
+              "ci95": [
+                0.01678219063032884,
+                0.022469293019094037
+              ]
+            },
+            "nll": {
+              "n": 16,
+              "mean": 0.6811184715479612,
+              "ci95": [
+                0.587423283746466,
+                0.785871358262375
+              ]
+            },
+            "teacher_nll": {
+              "n": 16,
+              "mean": 0.6568452939391136,
+              "ci95": [
+                0.5653321109246463,
+                0.7587047651410103
+              ]
+            },
+            "prefix": {
+              "n": 16,
+              "mean": 0.0003958687475460465,
+              "ci95": [
+                0.0003380782044587249,
+                0.00045628757582107934
+              ]
+            },
+            "tail": {
+              "n": 16,
+              "mean": 0.030902136233635247,
+              "ci95": [
+                0.02590629280603025,
+                0.035919720667880024
+              ]
+            }
+          }
+        },
+        "paired": {
+          "exact_mass_m": {
+            "learned_gate": {
+              "kl": {
+                "n": 16,
+                "mean": 0.0386443086899817,
+                "ci95": [
+                  0.03315278259979095,
+                  0.04435197179263923
+                ],
+                "wins": 0,
+                "losses": 16,
+                "ties": 0
+              },
+              "nll": {
+                "n": 16,
+                "mean": 0.040686171501874924,
+                "ci95": [
+                  0.03474880941212177,
+                  0.046733511798083785
+                ],
+                "wins": 0,
+                "losses": 16,
+                "ties": 0
+              }
+            }
+          },
+          "exact_content_F": {
+            "learned_gate": {
+              "kl": {
+                "n": 16,
+                "mean": -0.012054327235091478,
+                "ci95": [
+                  -0.013836491252004635,
+                  -0.010366471100132913
+                ],
+                "wins": 16,
+                "losses": 0,
+                "ties": 0
+              },
+              "nll": {
+                "n": 16,
+                "mean": -0.014049038290977478,
+                "ci95": [
+                  -0.016311549674719573,
+                  -0.011917661176994443
+                ],
+                "wins": 16,
+                "losses": 0,
+                "ties": 0
+              }
+            }
+          },
+          "learned_gate": {
+            "keep-384": {
+              "kl": {
+                "n": 16,
+                "mean": -0.005818548379465938,
+                "ci95": [
+                  -0.0067633889557328075,
+                  -0.004839110409375281
+                ],
+                "wins": 16,
+                "losses": 0,
+                "ties": 0
+              },
+              "nll": {
+                "n": 16,
+                "mean": -0.006776142865419388,
+                "ci95": [
+                  -0.007859292440116405,
+                  -0.005614684149622918
+                ],
+                "wins": 16,
+                "losses": 0,
+                "ties": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "other": {
+      "full": {
+        "n": 16,
+        "means": {
+          "keep-384": {
+            "kl": {
+              "n": 16,
+              "mean": 0.06004252179991454,
+              "ci95": [
+                0.0515548124385532,
+                0.06847322473768144
+              ]
+            },
+            "nll": {
+              "n": 16,
+              "mean": 1.318137526512146,
+              "ci95": [
+                1.1393626019358636,
+                1.5143745938315987
+              ]
+            },
+            "teacher_nll": {
+              "n": 16,
+              "mean": 1.2607102580368519,
+              "ci95": [
+                1.0872442598454655,
+                1.451358992792666
+              ]
+            },
+            "prefix": {
+              "n": 16,
+              "mean": 0.0005600411459454335,
+              "ci95": [
+                0.0005265512665118876,
+                0.0005951038907824113
+              ]
+            },
+            "tail": {
+              "n": 16,
+              "mean": 0.09311285265721381,
+              "ci95": [
+                0.07943592607043684,
+                0.1072502221679315
+              ]
+            }
+          },
+          "learned_gate": {
+            "kl": {
+              "n": 16,
+              "mean": 0.058426011935807765,
+              "ci95": [
+                0.05044946185953449,
+                0.06634397562011145
+              ]
+            },
+            "nll": {
+              "n": 16,
+              "mean": 1.3173650167882442,
+              "ci95": [
+                1.1395664937794208,
+                1.5127275311388075
+              ]
+            },
+            "teacher_nll": {
+              "n": 16,
+              "mean": 1.2607102580368519,
+              "ci95": [
+                1.0872442598454655,
+                1.451358992792666
+              ]
+            },
+            "prefix": {
+              "n": 16,
+              "mean": 0.0005600411459454335,
+              "ci95": [
+                0.0005265512665118876,
+                0.0005951038907824113
+              ]
+            },
+            "tail": {
+              "n": 16,
+              "mean": 0.0905712777748704,
+              "ci95": [
+                0.07757862004218623,
+                0.10395411395002156
+              ]
+            }
+          },
+          "exact_mass_m": {
+            "kl": {
+              "n": 16,
+              "mean": 0.08425076398998499,
+              "ci95": [
+                0.07216309951618313,
+                0.09622768408153205
+              ]
+            },
+            "nll": {
+              "n": 16,
+              "mean": 1.3459832295775414,
+              "ci95": [
+                1.1648547371849418,
+                1.544582275301218
+              ]
+            },
+            "teacher_nll": {
+              "n": 16,
+              "mean": 1.2607102580368519,
+              "ci95": [
+                1.0872442598454655,
+                1.451358992792666
+              ]
+            },
+            "prefix": {
+              "n": 16,
+              "mean": 0.0005600411459454335,
+              "ci95": [
+                0.0005265512665118876,
+                0.0005951038907824113
+              ]
+            },
+            "tail": {
+              "n": 16,
+              "mean": 0.13459372450597584,
+              "ci95": [
+                0.1142723016848322,
+                0.15565772588015533
+              ]
+            }
+          },
+          "exact_content_F": {
+            "kl": {
+              "n": 16,
+              "mean": 0.030990363738965243,
+              "ci95": [
+                0.026468909172399434,
+                0.03559631582174916
+              ]
+            },
+            "nll": {
+              "n": 16,
+              "mean": 1.2893842495977879,
+              "ci95": [
+                1.1137323282659053,
+                1.482207190338522
+              ]
+            },
+            "teacher_nll": {
+              "n": 16,
+              "mean": 1.2607102580368519,
+              "ci95": [
+                1.0872442598454655,
+                1.451358992792666
+              ]
+            },
+            "prefix": {
+              "n": 16,
+              "mean": 0.0005600411459454335,
+              "ci95": [
+                0.0005265512665118876,
+                0.0005951038907824113
+              ]
+            },
+            "tail": {
+              "n": 16,
+              "mean": 0.04386127833276987,
+              "ci95": [
+                0.037738220335450025,
+                0.050146045855944975
+              ]
+            }
+          }
+        },
+        "paired": {
+          "exact_mass_m": {
+            "learned_gate": {
+              "kl": {
+                "n": 16,
+                "mean": 0.025824752054177225,
+                "ci95": [
+                  0.02072566742717754,
+                  0.03093097010569181
+                ],
+                "wins": 0,
+                "losses": 16,
+                "ties": 0
+              },
+              "nll": {
+                "n": 16,
+                "mean": 0.028618212789297104,
+                "ci95": [
+                  0.022655720822513103,
+                  0.034532790444791316
+                ],
+                "wins": 0,
+                "losses": 16,
+                "ties": 0
+              }
+            }
+          },
+          "exact_content_F": {
+            "learned_gate": {
+              "kl": {
+                "n": 16,
+                "mean": -0.02743564819684252,
+                "ci95": [
+                  -0.0315143928892212,
+                  -0.023460540204541757
+                ],
+                "wins": 16,
+                "losses": 0,
+                "ties": 0
+              },
+              "nll": {
+                "n": 16,
+                "mean": -0.02798076719045639,
+                "ci95": [
+                  -0.03198079401627183,
+                  -0.024095205031335356
+                ],
+                "wins": 16,
+                "losses": 0,
+                "ties": 0
+              }
+            }
+          },
+          "learned_gate": {
+            "keep-384": {
+              "kl": {
+                "n": 16,
+                "mean": -0.0016165098641067743,
+                "ci95": [
+                  -0.002373107348103076,
+                  -0.0008502974291332067
+                ],
+                "wins": 14,
+                "losses": 2,
+                "ties": 0
+              },
+              "nll": {
+                "n": 16,
+                "mean": -0.0007725097239017487,
+                "ci95": [
+                  -0.001974436640739441,
+                  0.0005325334146618835
+                ],
+                "wins": 11,
+                "losses": 5,
+                "ties": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "bootstrap": {
+    "draws": 10000,
+    "seed": 20270104,
+    "unit": "document",
+    "difference": "mode minus control",
+    "interval": "percentile 95%"
+  },
+  "model": "/home/caizus/Weights/Qwen/Qwen3.5-2B"
+}
