@@ -26,7 +26,7 @@ Options:
                               mc-code: MMLU,MMLU-Pro,HumanEval,MBPP
   --nproc <N>                 GPUs for distributed eval (default: 8)
   --batch-size <B>            Per-GPU loglikelihood batch size (default: 16 for 2b, 4 for 35b-a3b/27b)
-  --gen-batch-size <B>        Per-GPU generation batch size (default: 128 for 2b, 32 for 35b-a3b/27b)
+  --gen-batch-size <B>        Per-GPU generation batch size (default: 128 for 2b, 32 for 35b-a3b, 16 for 27b)
   --samples <N>               Questions per suite; 0 evaluates every question (default: 0)
   --thinking                  Use Thinking mode for generation (default)
   --chat, --no-thinking       Use non-thinking chat for generation
@@ -92,7 +92,8 @@ fi
 
 case "$MODEL" in
   2b) DEFAULT_BATCH_SIZE=16; DEFAULT_GEN_BATCH_SIZE=128 ;;
-  35b-a3b|27b) DEFAULT_BATCH_SIZE=4; DEFAULT_GEN_BATCH_SIZE=32 ;;
+  35b-a3b) DEFAULT_BATCH_SIZE=4; DEFAULT_GEN_BATCH_SIZE=32 ;;
+  27b) DEFAULT_BATCH_SIZE=4; DEFAULT_GEN_BATCH_SIZE=16 ;;
   *)
     echo "Error: --model must be one of: 2b, 35b-a3b, 27b (got '$MODEL')" >&2
     exit 2
