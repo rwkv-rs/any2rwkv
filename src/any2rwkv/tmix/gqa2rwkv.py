@@ -29,7 +29,7 @@ from ..utils.metrics import ErrorReport, nmse
 from ..utils.protocols import ArchitectureSpec, DistillConfig, SurgeryState
 from .base import (
     GaugeRwkvAttention,
-    HybridFrontendRwkvAttention,
+    HybridSwaRwkvAttention,
     TmixSurgeon,
     _readout_boundary,
     _shift_inputs,
@@ -214,7 +214,7 @@ class GQAScaffoldTimeMix(nn.Module):
         values = tuple(getattr(self, name) for name in self.lambda_names)
         if all(value == 1 for value in values):
             return rwkv_forward(target, hidden, v_first, position_ids=position_ids)
-        if isinstance(target, HybridFrontendRwkvAttention):
+        if isinstance(target, HybridSwaRwkvAttention):
             output, first = rwkv_forward(target, hidden, v_first, position_ids=position_ids)
             exact = exact_gqa_attention(
                 self.source, hidden, rotary=self.rotary, position_ids=position_ids,
@@ -422,7 +422,7 @@ def _frontend_targets(
     for batch in hidden.split(2):
         *_, query, key, value, _ = _parts(source, batch, rotary)
         trace = None
-        if target is not None and target.far_salience_slots:
+        if target is not None and target.heavy_hitter_slots:
             trace = target._frontend_inputs(
                 batch, positions[None], None, return_salience=True,
             )[-1].trace
@@ -485,7 +485,7 @@ class _PositiveBatch(NamedTuple):
 
 
 def _positive_batch(target, hidden, first, queries, teacher, frontend=None):
-    """Cache the fixed Bank 0 read and sampled exact local attention once per document."""
+    """Cache the fixed RWKV-7 read and sampled exact local attention once per document."""
     pos = torch.arange(hidden.size(1), device=hidden.device)[None]
     if frontend is None:
         frontend = target._frontend_inputs(hidden, pos, first, return_salience=True)
@@ -496,15 +496,15 @@ def _positive_batch(target, hidden, first, queries, teacher, frontend=None):
         -1, (target.num_heads, target.head_size),
     )[rows, queries]
     q = q[rows, queries].float()
-    window, sink = target.local_window, target.sink_tokens
+    window, sink = target.sliding_window_size, target.attention_sink_size
     if salience is not None:
         local, log_z_l = salience.local[rows, queries], salience.log_z[rows, queries]
-        start = target.far_start
+        start = target.recurrent_start
         keys, values = salience.key[:, start:].clone(), salience.value[:, start:].clone()
         valid = queries[:, None, :, None] >= pos[:, start:]
-        # Teacher probabilities are indexed by source position. Bank 1 sees those
+        # Teacher probabilities are indexed by source position. The kernel state sees those
         # sources in handoff order, which can differ for every KV head.
-        source = salience.trace.writes[..., start:] - window - target.far_salience_slots
+        source = salience.trace.writes[..., start:] - window - target.heavy_hitter_slots
         source = source.repeat_interleave(target.kv_groups, 1)
         indices = source.unsqueeze(2).expand(-1, -1, queries.size(1), -1)
         teacher = teacher._replace(far_probs=teacher.far_probs.gather(-1, indices))
@@ -523,8 +523,10 @@ def _positive_batch(target, hidden, first, queries, teacher, frontend=None):
         teacher = teacher._replace(far_probs=teacher.far_probs[..., sink:-window])
     read = raw.reshape_as(inputs[0])[rows, queries]
     log_n, log_rms = target._router_stats(log_z_l, queries, read)
-    router = target.far_router(hidden[rows, queries].to(target.far_router.weight)).float()
-    if target.far_router_stats is not None:
+    router = target.recurrent_router(
+        hidden[rows, queries].to(target.recurrent_router.weight),
+    ).float()
+    if target.recurrent_router_stats is not None:
         router += target._router_stat_logits(log_z_l, log_n, log_rms)
     return _PositiveBatch(
         q, keys, values, valid, log_z_l, log_n, log_rms, local, far,
@@ -541,7 +543,7 @@ def _positive_prototypes(target, batches):
     for batch in batches:
         centered = (batch.key.float() - mean).flatten(0, 1).transpose(0, 1)
         covariance.baddbmm_(centered.mT, centered, alpha=1 / count)
-    target.far_pos_mu_k.copy_(mean.repeat_interleave(target.kv_groups, 0))
+    target.kernel_state_mu_k.copy_(mean.repeat_interleave(target.kv_groups, 0))
     covariance = covariance.repeat_interleave(target.kv_groups, 0)
     q = torch.cat([batch.query.flatten(0, 1) for batch in batches]).transpose(0, 1)
     indices = torch.arange(width, device=q.device) * q.size(1) // width
@@ -554,8 +556,8 @@ def _positive_prototypes(target, batches):
         counts = membership.sum(1).unsqueeze(-1)
         centers = membership.mT @ q / counts.clamp_min(1)
         prototypes = torch.where(counts > 0, centers, prototypes)
-    target.far_pos_p.copy_(prototypes)
-    target.far_pos_wq.copy_(prototypes.mT * width ** -0.5)
+    target.kernel_state_p.copy_(prototypes)
+    target.kernel_state_wq.copy_(prototypes.mT * width ** -0.5)
 
 
 def _positive_prediction(target, batch):
@@ -568,10 +570,10 @@ def _positive_prediction(target, batch):
     log_plus = scale + (denom + 1e-8).log().transpose(1, 2)
     values = batch.value.transpose(1, 2).float().repeat_interleave(target.kv_groups, 1)
     positive = (probs @ values).transpose(1, 2)
-    log_z_f = target.far_pos_mass(
+    log_z_f = target.kernel_state_mass(
         log_plus, batch.log_z_l, batch.query, batch.log_n, batch.log_rms,
     )
-    # Fit the content gate without letting it suppress mass to compensate for Bank 0.
+    # Fit the content gate without letting it suppress mass to compensate for the RWKV-7 read.
     candidate, _ = target._positive_route(
         log_z_f.detach(), log_plus.detach(), batch.log_z_l, batch.router,
         batch.local, batch.far, positive.detach(),
@@ -580,15 +582,16 @@ def _positive_prediction(target, batch):
 
 
 @torch.no_grad()
-def calibrate_positive_bank(target, samples, *, steps=192, lr=0.003):
+def calibrate_kernel_state(target, samples, *, steps=192, lr=0.003):
     """Fit the conditional kernel and mass, then solve the projected residual mixture."""
     batches = [_positive_batch(target, *sample) for sample in samples]
-    target._initialize_positive_bank()
+    target._initialize_kernel_state()
     _positive_prototypes(target, batches)
     projection = target.o_proj.weight.detach().float()
     params = [
         p for name, p in target.named_parameters()
-        if name.startswith("far_pos_") and not name.startswith(("far_pos_res", "far_pos_mu_k"))
+        if name.startswith("kernel_state_")
+        and not name.startswith(("kernel_state_res", "kernel_state_mu_k"))
     ]
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=0, fused=projection.is_cuda)
 
@@ -634,16 +637,16 @@ def calibrate_positive_bank(target, samples, *, steps=192, lr=0.003):
     rate = gram.abs().sum(1).amax().clamp_min(1e-12).reciprocal()
     for _ in range(100):
         strength = (strength + rate * (rhs - gram @ strength)).clamp(0, 1)
-    target.far_pos_res_logit.copy_(strength.logit(eps=1e-4))
+    target.kernel_state_res_logit.copy_(strength.logit(eps=1e-4))
     after = torch.stack(errors).mean()
     return {"logz_mae_before": before.item(), "logz_mae_after": after.item(), "steps": steps}
 
 
 def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
     """Alternate the far readout and router, selecting by projected correction NMSE."""
-    router = target.far_router
+    router = target.recurrent_router
     positions = torch.arange(hidden.shape[1], device=hidden.device)[None]
-    use = slice(target.far_start if router is not None else 0, None)
+    use = slice(target.recurrent_start if router is not None else 0, None)
     projection = target.o_proj.weight.float()
 
     def batches(begin, end):
@@ -665,7 +668,7 @@ def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
                 else:
                     local, log_z_l = target._local_attention(q, k, v, positions, None, None)
                 local = local.flatten(-2)
-                if target.far_router_stats is not None:
+                if target.recurrent_router_stats is not None:
                     stats = target._router_stats(log_z_l, positions, raw)
                     offset = target._router_stat_logits(log_z_l, *stats)[:, use]
             yield (batch[:, use], offset, group[:, use], None if rk is None else rk[:, use],
@@ -698,7 +701,7 @@ def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
         # Channel regression proposes a direction. Solve for its step length after
         # W_O so that correlated heads and the actual deployed gate enter the fit.
         parameters = [target.g_norm.weight, target.g_norm.bias]
-        if target.far_shortcut:
+        if target.recurrent_shortcut:
             parameters.append(target.r_k)
         original = [p.clone() for p in parameters]
         weight, bias = streaming_channel_affine(
@@ -707,13 +710,13 @@ def _fit_frontend_readout(target, hidden, teacher, split, v_first, recall_ok):
         )
         target.g_norm.weight.copy_(weight)
         target.g_norm.bias.copy_(bias)
-        if target.far_shortcut:
+        if target.recurrent_shortcut:
             target.r_k.copy_(_fit_shortcut(target, equations(train)))
         fitted = [p.clone() for p in parameters]
         dot = norm = 0
         for group, rk, value, scale, expected in equations(train):
             base = group * original[0] + original[1]
-            if target.far_shortcut:
+            if target.recurrent_shortcut:
                 base = base + ((rk * original[2]).sum(-1, keepdim=True)
                                * value.reshape_as(rk)).flatten(-2)
             delta = F.linear((_boundary(target, group, rk, value) - base) * scale, projection)
@@ -822,33 +825,34 @@ def _fit_frontend(source, target, hidden, scaffold, *, dynamic_init, min_recall)
     if target.q_norm is not None and getattr(source, "q_norm", None) is not None:
         target.q_norm.weight.copy_(source.q_norm.weight)
         target.k_norm.weight.copy_(source.k_norm.weight)
-    if target.far_router is not None:
-        target.far_router.bias.fill_(math.log(1e-4 / (1 - 1e-4)))
-    window, sink = target.local_window, target.sink_tokens
-    if window and hidden.shape[1] <= target.far_start:
+    if target.recurrent_router is not None:
+        target.recurrent_router.bias.fill_(math.log(1e-4 / (1 - 1e-4)))
+    window, sink = target.sliding_window_size, target.attention_sink_size
+    if window and hidden.shape[1] <= target.recurrent_start:
         return {"frontend_far_fit_tokens": 0}
 
     teacher = tuple(_frontend_targets(
-        source, hidden, scaffold.rotary, window, sink, eviction_only=target.far_eviction_only,
+        source, hidden, scaffold.rotary, window, sink, eviction_only=target.recurrent_on_eviction,
         target=target,
     ))
     split = calibration_fit_split(hidden, target.hidden_size)
     if split:
         split -= split % 2
     train = slice(None, split)
-    start = target.far_start if window else 0
+    start = target.recurrent_start if window else 0
     controls = hidden[train, start:].float().flatten(0, 1)
     metrics = {"frontend_far_fit_tokens": len(controls)}
-    if target.far_router is not None:
+    if target.recurrent_router is not None:
         logits = torch.cat([mass for mass, _, _ in teacher])[train, start:].flatten(0, 1)
         design = F.pad(controls, (1, 0), value=1)
         coefficients = streaming_least_squares(
             [(design, logits.clamp(1e-4, 1 - 1e-4).logit())], ridge_factor=1e-3,
         )
-        target.far_router.weight.copy_(coefficients[:, 1:])
-        target.far_router.bias.copy_(coefficients[:, 0])
+        target.recurrent_router.weight.copy_(coefficients[:, 1:])
+        target.recurrent_router.bias.copy_(coefficients[:, 0])
         metrics["frontend_router_mass_nmse"] = nmse(
-            target.far_router(controls.to(target.far_router.weight)).float().sigmoid(), logits,
+            target.recurrent_router(controls.to(target.recurrent_router.weight)).float().sigmoid(),
+            logits,
         )
 
     recall_ok = _frontend_recall_guard(target, min_recall)
@@ -861,10 +865,10 @@ def _fit_frontend(source, target, hidden, scaffold, *, dynamic_init, min_recall)
             target.w0, target.w1, target.w2, target.a0, target.a1, target.a2,
             target.g_norm.weight, target.g_norm.bias, target.r_k,
         ]
-        if target.far_router is not None:
-            parameters.extend(target.far_router.parameters())
+        if target.recurrent_router is not None:
+            parameters.extend(target.recurrent_router.parameters())
         static = tuple(parameter.clone() for parameter in parameters)
-        sources = slice(sink, -window) if target.far_eviction_only else slice(start, None)
+        sources = slice(sink, -window) if target.recurrent_on_eviction else slice(start, None)
         write = torch.cat([write for _, _, write in teacher])[train, sources].flatten(0, 1)
         _fit_frontend_controls(target, hidden[train, sources].float().flatten(0, 1), write)
         if recall_ok():
@@ -1073,7 +1077,7 @@ def _fit_gqa(source, target, hidden, scaffold, *, dynamic_init, accept):
         target.r_k.zero_()
         fit_affine(0)
         if accept is not None and not accept(target):
-            # A large static mean can overwhelm the retrieval probe in Bank 0.
+            # A large static mean can overwhelm the retrieval probe in the first group of heads.
             bias = target.g_norm.bias[:channels]
             original = bias.clone()
             for scale in (0.5, 0.25, 0.125, 0.0):
@@ -1377,7 +1381,7 @@ def evaluate_gqa_recall(
 ):
     """Probe deterministic feature-space retrieval with live decay, erase and readout."""
     attn = getattr(target, "canonical", target)
-    hybrid = isinstance(attn, HybridFrontendRwkvAttention)
+    hybrid = isinstance(attn, HybridSwaRwkvAttention)
     device, width, heads = attn.w0.device, attn.head_size, attn.num_heads
     metrics = {}
     read_weights = attn.r_proj.weight.float().reshape(heads, width, -1)
@@ -1459,7 +1463,7 @@ def evaluate_gqa_recall(
             raw[:, -1].flatten(-2).to(attn.g_norm.weight)
         ).reshape(1, heads, width).float()
         shortcut = 0
-        if not hybrid or attn.far_shortcut:
+        if not hybrid or attn.recurrent_shortcut:
             shortcut = (q[:, -1] * k[:, -1] * r_k).sum(-1, keepdim=True) * v[:, -1]
         recalled = (norm + shortcut) * gate[:, -1].reshape_as(norm)
         hit = recalled[..., 0] > recalled[..., 1:].amax(-1)
@@ -1546,7 +1550,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
             frontend = {"num_kv_heads": kv_heads} | self.frontend_kwargs | {
                 "attn_scaling": source.scaling,
             }
-            target = HybridFrontendRwkvAttention(cfg, idx, **frontend).to(source.q_proj.weight)
+            target = HybridSwaRwkvAttention(cfg, idx, **frontend).to(source.q_proj.weight)
             for name, parameter in target.named_parameters():
                 if name not in {"g1", "g2"} and not name.endswith("_proj.weight"):
                     parameter.data = parameter.data.float()
@@ -1561,7 +1565,7 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         scaffold = self.scaffold_type(source, target)
         assigned = initialize_controls(target)
         hidden = default_calibration(source, calibration, target.hidden_size)
-        if isinstance(target, HybridFrontendRwkvAttention):
+        if isinstance(target, HybridSwaRwkvAttention):
             metrics = _fit_frontend(
                 source, target, hidden, scaffold, dynamic_init=self.dynamic_init,
                 min_recall=self.min_recall,
@@ -1607,16 +1611,16 @@ class GQA2RWKVSurgeon(TmixSurgeon[nn.Module, GQAScaffoldTimeMix]):
         reference_calibration=None,
     ):
         target = state.module.canonical
-        if isinstance(target, HybridFrontendRwkvAttention):
+        if isinstance(target, HybridSwaRwkvAttention):
             if calibration is not None and (
-                not target.local_window or calibration.shape[1] > target.far_start
+                not target.sliding_window_size or calibration.shape[1] > target.recurrent_start
             ):
                 split = calibration_fit_split(calibration, target.hidden_size)
                 if split is not None:
                     teacher = tuple(_frontend_targets(
                         source, calibration, state.module.rotary,
-                        target.local_window, target.sink_tokens,
-                        eviction_only=target.far_eviction_only, target=target,
+                        target.sliding_window_size, target.attention_sink_size,
+                        eviction_only=target.recurrent_on_eviction, target=target,
                     ))
                     before, _, after = _fit_frontend_readout(
                         target, calibration, teacher, split - split % 2, v_first,

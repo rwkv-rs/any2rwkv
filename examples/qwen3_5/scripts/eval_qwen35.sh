@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Evaluate Qwen3.5 and Qwen3.5 PISA-RWKV7 with native lm-eval settings.
+# Evaluate Qwen3.5 and Qwen3.5 O(1)-Memory Hybrid RWKV-7 with native lm-eval settings.
 # Multiple-choice suites (MMLU, MMLU-Pro) always use non-thinking
 # loglikelihood with the original task prompts. Code suites (HumanEval, MBPP)
 # use non-thinking chat because lm-eval's instruct templates inject gen_prefix.
