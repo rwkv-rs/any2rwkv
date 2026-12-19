@@ -33,8 +33,8 @@ from transformers.utils.deprecation import deprecate_kwarg
 
 from any2rwkv.tmix.base import (
     GaugeRwkvAttention,
-    HybridFrontendRwkvAttention,
-    HybridFrontendState,
+    HybridSwaRwkvAttention,
+    HybridSwaState,
     initialize_controls,
     rwkv_forward,
     rwkv_reference,
@@ -64,14 +64,15 @@ def _mixed_precision_dtype(name, compute_dtype, *, preserve_native_gdn_precision
         return torch.float32
     *_, parent, leaf = name.split(".") if "." in name else ("", name)
     if parent in (
-        "input_layernorm", "post_attention_layernorm", "g_norm", "q_norm", "k_norm", "far_router",
-        "far_k_down", "far_k_up", "far_v_down", "far_v_up", "far_write_gate",
+        "input_layernorm", "post_attention_layernorm", "g_norm", "q_norm", "k_norm",
+        "recurrent_router", "recurrent_k_down", "recurrent_k_up", "recurrent_v_down",
+        "recurrent_v_up", "recurrent_write_gate",
     ) or name in ("model.norm.weight", "norm.weight"):
         return torch.float32
-    if ".far_pos_" in f".{name}" or leaf.startswith("x_") or leaf in {
+    if ".kernel_state_" in f".{name}" or leaf.startswith("x_") or leaf in {
         "w0", "w1", "w2", "a0", "a1", "a2", "v0", "v1", "v2", "k_k", "k_a", "r_k", "r_scale",
-        "far_q_down", "far_q_up", "far_router_stats", "far_readout_a", "far_readout_c",
-        "far_readout_b",
+        "recurrent_q_down", "recurrent_q_up", "recurrent_router_stats",
+        "recurrent_readout_a", "recurrent_readout_c", "recurrent_readout_b",
     }:
         return torch.float32
     return compute_dtype
@@ -114,19 +115,19 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         gqa_a_low_rank_dim: int | None = None,
         gqa_qk_norm: bool = False,
         gqa_rope: bool = False,
-        gqa_local_window: int = 0,
-        gqa_sink_tokens: int = 0,
+        sliding_window_size: int = 0,
+        attention_sink_size: int = 0,
         gqa_num_kv_heads: int | None = None,
-        gqa_far_agqa_rank: int = 0,
-        gqa_far_eviction_only: bool = False,
-        gqa_far_rope: bool = True,
-        gqa_far_shortcut: bool = True,
-        gqa_far_q_rank: int = 0,
-        gqa_far_write_gate: bool = False,
-        gqa_far_router_stats: bool = False,
-        gqa_far_readout_rank: int = 0,
-        gqa_far_positive_bank: bool = False,
-        gqa_far_salience_slots: int = 0,
+        recurrent_agqa_rank: int = 0,
+        recurrent_on_eviction: bool = False,
+        recurrent_rope: bool = True,
+        recurrent_shortcut: bool = True,
+        recurrent_q_rank: int = 0,
+        recurrent_write_gate: bool = False,
+        recurrent_router_stats: bool = False,
+        recurrent_readout_rank: int = 0,
+        dual_recurrent_state: bool = False,
+        heavy_hitter_slots: int = 0,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -138,27 +139,27 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         self.source_config = source_config
         self.gqa_qk_norm = gqa_qk_norm
         self.gqa_rope = gqa_rope
-        self.gqa_local_window = gqa_local_window
-        self.gqa_sink_tokens = gqa_sink_tokens
+        self.sliding_window_size = sliding_window_size
+        self.attention_sink_size = attention_sink_size
         self.gqa_num_kv_heads = gqa_num_kv_heads
-        self.gqa_far_agqa_rank = gqa_far_agqa_rank
-        self.gqa_far_eviction_only = gqa_far_eviction_only
-        self.gqa_far_rope = gqa_far_rope
-        self.gqa_far_shortcut = gqa_far_shortcut
-        self.gqa_far_q_rank = gqa_far_q_rank
-        self.gqa_far_write_gate = gqa_far_write_gate
-        self.gqa_far_router_stats = gqa_far_router_stats
-        self.gqa_far_readout_rank = gqa_far_readout_rank
-        self.gqa_far_positive_bank = gqa_far_positive_bank
-        self.gqa_far_salience_slots = gqa_far_salience_slots
-        if min(gqa_local_window, gqa_sink_tokens) < 0:
+        self.recurrent_agqa_rank = recurrent_agqa_rank
+        self.recurrent_on_eviction = recurrent_on_eviction
+        self.recurrent_rope = recurrent_rope
+        self.recurrent_shortcut = recurrent_shortcut
+        self.recurrent_q_rank = recurrent_q_rank
+        self.recurrent_write_gate = recurrent_write_gate
+        self.recurrent_router_stats = recurrent_router_stats
+        self.recurrent_readout_rank = recurrent_readout_rank
+        self.dual_recurrent_state = dual_recurrent_state
+        self.heavy_hitter_slots = heavy_hitter_slots
+        if min(sliding_window_size, attention_sink_size) < 0:
             raise ValueError("GQA window and sink sizes must be nonnegative")
-        if gqa_far_agqa_rank < 0:
-            raise ValueError("gqa_far_agqa_rank must be nonnegative")
-        if gqa_far_q_rank < 0:
-            raise ValueError("gqa_far_q_rank must be nonnegative")
-        if gqa_far_readout_rank < 0:
-            raise ValueError("gqa_far_readout_rank must be nonnegative")
+        if recurrent_agqa_rank < 0:
+            raise ValueError("recurrent_agqa_rank must be nonnegative")
+        if recurrent_q_rank < 0:
+            raise ValueError("recurrent_q_rank must be nonnegative")
+        if recurrent_readout_rank < 0:
+            raise ValueError("recurrent_readout_rank must be nonnegative")
         geometry = detect_variant(source_config)
         self.variant = geometry.kind if variant is None else variant
         self.vocab_size = source_config["vocab_size"]
@@ -270,31 +271,32 @@ class Qwen35RWKVConfig(PreTrainedConfig):
             raise ValueError("The GQA frontend requires one bank with the source head geometry")
 
     def gqa_frontend_kwargs(self):
-        if self.gqa_far_salience_slots < 0:
-            raise ValueError("gqa_far_salience_slots must be nonnegative")
-        if self.gqa_far_salience_slots and (
-            self.gqa_local_window <= 0 or not self.gqa_far_eviction_only
+        if self.heavy_hitter_slots < 0:
+            raise ValueError("heavy_hitter_slots must be nonnegative")
+        if self.heavy_hitter_slots and (
+            self.sliding_window_size <= 0 or not self.recurrent_on_eviction
         ):
             raise ValueError(
-                "gqa_far_salience_slots requires gqa_local_window > 0 and gqa_far_eviction_only"
+                "heavy_hitter_slots requires sliding_window_size > 0 and recurrent_on_eviction"
             )
-        if self.gqa_far_positive_bank and self.gqa_local_window <= 0:
-            raise ValueError("gqa_far_positive_bank requires a positive gqa_local_window")
+        if self.dual_recurrent_state and self.sliding_window_size <= 0:
+            raise ValueError("dual_recurrent_state requires a positive sliding_window_size")
         if not (
-            self.gqa_qk_norm or self.gqa_rope or self.gqa_local_window or self.gqa_sink_tokens
-            or self.gqa_far_agqa_rank or self.gqa_far_eviction_only
-            or not self.gqa_far_rope or not self.gqa_far_shortcut
-            or self.gqa_far_q_rank or self.gqa_far_write_gate or self.gqa_far_router_stats
-            or self.gqa_far_readout_rank
+            self.gqa_qk_norm or self.gqa_rope
+            or self.sliding_window_size or self.attention_sink_size
+            or self.recurrent_agqa_rank or self.recurrent_on_eviction
+            or not self.recurrent_rope or not self.recurrent_shortcut
+            or self.recurrent_q_rank or self.recurrent_write_gate or self.recurrent_router_stats
+            or self.recurrent_readout_rank
         ):
             return {}
         # Default conversions retain the frontend fingerprint used by resumable checkpoints.
         frontend = {
             "qk_norm": self.gqa_qk_norm,
             "rope_config": self.source_config if self.gqa_rope else None,
-            "local_window": self.gqa_local_window,
-            "sink_tokens": self.gqa_sink_tokens,
-            "far_agqa_rank": self.gqa_far_agqa_rank,
+            "sliding_window_size": self.sliding_window_size,
+            "attention_sink_size": self.attention_sink_size,
+            "recurrent_agqa_rank": self.recurrent_agqa_rank,
             "norm_eps": self.source_config.get("rms_norm_eps", 1e-6),
             "num_kv_heads": (
                 self.gqa_num_kv_heads if self.gqa_num_kv_heads is not None
@@ -303,24 +305,24 @@ class Qwen35RWKVConfig(PreTrainedConfig):
                 )
             ),
         }
-        if self.gqa_far_eviction_only or not self.gqa_far_rope or not self.gqa_far_shortcut:
+        if self.recurrent_on_eviction or not self.recurrent_rope or not self.recurrent_shortcut:
             frontend.update(
-                far_eviction_only=self.gqa_far_eviction_only,
-                far_rope=self.gqa_far_rope,
-                far_shortcut=self.gqa_far_shortcut,
+                recurrent_on_eviction=self.recurrent_on_eviction,
+                recurrent_rope=self.recurrent_rope,
+                recurrent_shortcut=self.recurrent_shortcut,
             )
-        if self.gqa_far_q_rank:
-            frontend["far_q_rank"] = self.gqa_far_q_rank
-        if self.gqa_far_write_gate:
-            frontend["far_write_gate"] = True
-        if self.gqa_far_router_stats:
-            frontend["far_router_stats"] = True
-        if self.gqa_far_readout_rank:
-            frontend["far_readout_rank"] = self.gqa_far_readout_rank
-        if self.gqa_far_positive_bank:
-            frontend["far_positive_bank"] = True
-        if self.gqa_far_salience_slots:
-            frontend["far_salience_slots"] = self.gqa_far_salience_slots
+        if self.recurrent_q_rank:
+            frontend["recurrent_q_rank"] = self.recurrent_q_rank
+        if self.recurrent_write_gate:
+            frontend["recurrent_write_gate"] = True
+        if self.recurrent_router_stats:
+            frontend["recurrent_router_stats"] = True
+        if self.recurrent_readout_rank:
+            frontend["recurrent_readout_rank"] = self.recurrent_readout_rank
+        if self.dual_recurrent_state:
+            frontend["dual_recurrent_state"] = True
+        if self.heavy_hitter_slots:
+            frontend["heavy_hitter_slots"] = self.heavy_hitter_slots
         return frontend
 
     @classmethod
@@ -329,8 +331,10 @@ class Qwen35RWKVConfig(PreTrainedConfig):
         if (
             config.get("gqa_num_kv_heads") is not None or kwargs.get("gqa_num_kv_heads") is not None
             or not any(
-                config.get(f"gqa_{name}")
-                for name in ("qk_norm", "rope", "local_window", "sink_tokens")
+                config.get(name)
+                for name in (
+                    "gqa_qk_norm", "gqa_rope", "sliding_window_size", "attention_sink_size",
+                )
             )
         ):
             return config, unused
@@ -388,7 +392,7 @@ class Qwen35RWKVCache(RwkvCache):
         shared = config.get_rwkv_config()
         shared.num_hidden_layers = config.num_hidden_layers
         super().__init__(shared)
-        self.frontend_states = {}
+        self.swa_states = {}
         # Eager forwards, resets and beam reordering can replace captured buffers.
         self._state_version = 0
         views = []
@@ -399,7 +403,7 @@ class Qwen35RWKVCache(RwkvCache):
             # All views share the layer tensors, recurrent handles and kernel metadata.
             view = copy(self)
             view.config = config.get_rwkv_config(index)
-            if config.gqa_far_positive_bank and (
+            if config.dual_recurrent_state and (
                 config.source_config["layer_types"][index] == "full_attention"
             ):
                 # Only the recurrent pool doubles. Projections and v_first retain H heads.
@@ -447,21 +451,21 @@ class Qwen35RWKVCache(RwkvCache):
             self._stream_lengths.add_(num_tokens)
 
     def copy_frontend_rows(self, prefix, indices, batch):
-        for layer, state in prefix.frontend_states.items():
-            if layer not in self.frontend_states:
-                self.frontend_states[layer] = HybridFrontendState(*(
+        for layer, state in prefix.swa_states.items():
+            if layer not in self.swa_states:
+                self.swa_states[layer] = HybridSwaState(*(
                     tensor.new_full(
                         (batch, *tensor.shape[1:]), _EMPTY_FRONTEND.get(name, 0),
                     )
                     for name, tensor in zip(state._fields, state, strict=True)
                 ))
-            for target, source in zip(self.frontend_states[layer], state, strict=True):
+            for target, source in zip(self.swa_states[layer], state, strict=True):
                 target.index_copy_(0, indices, source)
 
     def _copy(self, *, detach):
         copied = super()._copy(detach=detach)
-        for layer, state in self.frontend_states.items():
-            copied.frontend_states[layer] = HybridFrontendState(*(
+        for layer, state in self.swa_states.items():
+            copied.swa_states[layer] = HybridSwaState(*(
                 (tensor.detach() if detach else tensor).clone() for tensor in state
             ))
         return copied
@@ -470,10 +474,10 @@ class Qwen35RWKVCache(RwkvCache):
         self._state_version += 1
         super().reset(batch_indices)
         if batch_indices is None:
-            self.frontend_states.clear()
+            self.swa_states.clear()
         else:
-            for layer, state in self.frontend_states.items():
-                self.frontend_states[layer] = HybridFrontendState(*(
+            for layer, state in self.swa_states.items():
+                self.swa_states[layer] = HybridSwaState(*(
                     tensor.index_fill(0, batch_indices.to(tensor.device),
                                       _EMPTY_FRONTEND.get(name, 0))
                     for name, tensor in zip(state._fields, state, strict=True)
@@ -482,16 +486,16 @@ class Qwen35RWKVCache(RwkvCache):
     def batch_repeat_interleave(self, repeats):
         self._state_version += 1
         super().batch_repeat_interleave(repeats)
-        for layer, state in self.frontend_states.items():
-            self.frontend_states[layer] = HybridFrontendState(*(
+        for layer, state in self.swa_states.items():
+            self.swa_states[layer] = HybridSwaState(*(
                 tensor.repeat_interleave(repeats, dim=0) for tensor in state
             ))
 
     def batch_select_indices(self, indices):
         self._state_version += 1
         super().batch_select_indices(indices)
-        for layer, state in self.frontend_states.items():
-            self.frontend_states[layer] = HybridFrontendState(*(
+        for layer, state in self.swa_states.items():
+            self.swa_states[layer] = HybridSwaState(*(
                 tensor.index_select(0, indices.to(tensor.device)) for tensor in state
             ))
 
@@ -530,8 +534,8 @@ class _DecodeGraph:
                 # Bucketed prefill can supply raw states before FlashRWKV2 creates its handles.
                 if layer._recurrent_states[0].data_ptr() not in handles:
                     return None
-            if isinstance(block.tmix, HybridFrontendRwkvAttention):
-                if index not in cache.frontend_states:
+            if isinstance(block.tmix, HybridSwaRwkvAttention):
+                if index not in cache.swa_states:
                     return None
                 rotary = block.tmix.rotary
                 if rotary is not None and (
@@ -576,8 +580,8 @@ class _DecodeGraph:
                 for index, value in getattr(target, name).items():
                     if value is not None:
                         value.copy_(getattr(source, name)[index])
-        for index, state in self.cache.frontend_states.items():
-            for target, source in zip(state, cache.frontend_states[index], strict=True):
+        for index, state in self.cache.swa_states.items():
+            for target, source in zip(state, cache.swa_states[index], strict=True):
                 target.copy_(source)
 
     def __call__(self, inputs):
@@ -602,7 +606,7 @@ class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
         if rwkv_config is None:
             self.tmix = gdn(config, layer_idx)
         elif gqa_frontend and config.layer_types[layer_idx] == "full_attention":
-            self.tmix = HybridFrontendRwkvAttention(rwkv_config, layer_idx, **gqa_frontend)
+            self.tmix = HybridSwaRwkvAttention(rwkv_config, layer_idx, **gqa_frontend)
         else:
             self.tmix = GaugeRwkvAttention(rwkv_config, layer_idx)
         self.input_layernorm = norm(config.hidden_size, eps=config.rms_norm_eps)
@@ -637,7 +641,7 @@ class Qwen35RWKVDecoderLayer(GradientCheckpointingLayer):
 
     def forward(self, hidden, v_first=None, cache=None, mask=None, position_ids=None):
         inputs = self.input_layernorm(hidden)
-        hybrid = isinstance(self.tmix, HybridFrontendRwkvAttention)
+        hybrid = isinstance(self.tmix, HybridSwaRwkvAttention)
         if not hybrid:
             position_ids = None
         if not isinstance(self.tmix, RwkvAttention):
@@ -690,7 +694,7 @@ class _Qwen35RWKVPreTrainedModel(PreTrainedModel):
     _keys_to_ignore_on_load_missing = [r"\.tmix\.r_scale$"]
 
     def _check_and_adjust_attn_implementation(self, attn_implementation, **kwargs):
-        # SkyRL's unpacked HF wrapper requests SDPA. TimeMix selects its own kernels.
+        # The attention layers select their own kernels when SDPA is requested.
         if attn_implementation == "sdpa":
             attn_implementation = "eager"
         return super()._check_and_adjust_attn_implementation(attn_implementation, **kwargs)

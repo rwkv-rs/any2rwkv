@@ -28,12 +28,12 @@ from transformers.utils import logging as transformers_logging
 
 from any2rwkv.cmix import IdentityCmixSurgeon
 from any2rwkv.tmix import GDN2RWKVSurgeon, GQA2RWKVSurgeon, evaluate_gqa_recall
-from any2rwkv.tmix.base import GaugeRwkvAttention, HybridFrontendRwkvAttention, rebalance_rwkv_gauge
+from any2rwkv.tmix.base import GaugeRwkvAttention, HybridSwaRwkvAttention, rebalance_rwkv_gauge
 from any2rwkv.tmix.gqa2rwkv import (
     SampledFarTargets,
     _parts,
     _project_output,
-    calibrate_positive_bank,
+    calibrate_kernel_state,
     positive_mass_loss,
     require_gqa_acceptance,
 )
@@ -120,23 +120,23 @@ def _matches_checkpoint(weight, reference, dtype):
 
 @torch.no_grad()
 def _load_global_kl_target(
-    checkpoint, source, device, dtype, *, restore_gdn=False, gqa_far_readout_rank=0,
-    gqa_far_positive_bank=False, gqa_far_salience_slots=0,
+    checkpoint, source, device, dtype, *, restore_gdn=False, recurrent_readout_rank=0,
+    dual_recurrent_state=False, heavy_hitter_slots=0,
 ):
     """Load a student while reusing matching weights from its resident teacher."""
     config = Qwen35RWKVConfig.from_pretrained(checkpoint)
-    if gqa_far_salience_slots:
-        config.gqa_far_salience_slots = gqa_far_salience_slots
-    add_positive = gqa_far_positive_bank and not config.gqa_far_positive_bank
+    if heavy_hitter_slots:
+        config.heavy_hitter_slots = heavy_hitter_slots
+    add_positive = dual_recurrent_state and not config.dual_recurrent_state
     if add_positive:
-        config.gqa_far_positive_bank = True
-    add_readout = gqa_far_readout_rank > 0 and not config.gqa_far_readout_rank
+        config.dual_recurrent_state = True
+    add_readout = recurrent_readout_rank > 0 and not config.recurrent_readout_rank
     if add_readout:
         if not config.gqa_frontend_kwargs():
-            raise ValueError("Adding a far readout requires a GQA frontend checkpoint")
-        config.gqa_far_readout_rank = gqa_far_readout_rank
-    elif gqa_far_readout_rank and gqa_far_readout_rank != config.gqa_far_readout_rank:
-        raise ValueError("Far readout rank differs from the checkpoint")
+            raise ValueError("Adding a recurrent readout requires a GQA frontend checkpoint")
+        config.recurrent_readout_rank = recurrent_readout_rank
+    elif recurrent_readout_rank and recurrent_readout_rank != config.recurrent_readout_rank:
+        raise ValueError("Recurrent readout rank differs from the checkpoint")
     config.preserve_native_gdn_precision = (
         restore_gdn or getattr(config, "preserve_native_gdn_precision", False)
     )
@@ -201,21 +201,21 @@ def _load_global_kl_target(
             if name in missing_keys:
                 mixer.r_scale = torch.ones_like(mixer.r_scale, device=device)
                 missing_keys.remove(name)
-            if add_readout and isinstance(mixer, HybridFrontendRwkvAttention):
-                for key in ("far_readout_a", "far_readout_c", "far_readout_b"):
+            if add_readout and isinstance(mixer, HybridSwaRwkvAttention):
+                for key in ("recurrent_readout_a", "recurrent_readout_c", "recurrent_readout_b"):
                     weight = torch.empty_like(getattr(mixer, key), device=device)
                     setattr(mixer, key, nn.Parameter(weight))
                     missing_keys.remove(f"model.layers.{index}.tmix.{key}")
                 mixer._initialize_far_readout()
-            if add_positive and isinstance(mixer, HybridFrontendRwkvAttention):
+            if add_positive and isinstance(mixer, HybridSwaRwkvAttention):
                 for key, param in list(mixer.named_parameters()):
-                    if key.startswith("far_pos_"):
+                    if key.startswith("kernel_state_"):
                         parent, _, leaf = key.rpartition(".")
                         weight = torch.empty_like(param, device=device, dtype=torch.float32)
                         setattr(mixer.get_submodule(parent), leaf, nn.Parameter(weight))
                         missing_keys.remove(f"model.layers.{index}.tmix.{key}")
-                mixer._initialize_positive_bank()
-            if isinstance(mixer, HybridFrontendRwkvAttention) and mixer.rotary is not None:
+                mixer._initialize_kernel_state()
+            if isinstance(mixer, HybridSwaRwkvAttention) and mixer.rotary is not None:
                 # RoPE buffers are non-persistent and were constructed on meta.
                 with torch.device(device):
                     mixer.rotary = type(mixer.rotary)(mixer.rotary.config)
@@ -497,10 +497,9 @@ def global_kl_polish(
     logit_weight=1.0,
     logit_chunk_size: int = 1024,
     final_hidden_weight=0.0,
-    far_weight: float = 0.0,
-    far_queries: int = 256,
-    pos_aux_weight: float = 0.0,
-    freeze_bank0: bool = False,
+    recurrent_weight: float = 0.0,
+    recurrent_queries: int = 256,
+    kernel_aux_weight: float = 0.0,
     batch_size=2,
     grad_accum_steps: int = 1,
     gradient_checkpointing: bool = False,
@@ -518,11 +517,11 @@ def global_kl_polish(
     """Fit TimeMix and optional decoder norms and Cmix LoRA to the teacher."""
     if logit_chunk_size < 1 or grad_accum_steps < 1:
         raise ValueError("Global KL chunk size and gradient accumulation steps must be positive")
-    positive = target.config.gqa_far_positive_bank
-    if (pos_aux_weight or freeze_bank0) and not positive:
-        raise ValueError("Positive mass supervision and freezing Bank 0 require a positive bank")
-    if (far_weight > 0 or positive) and far_queries < 1:
-        raise ValueError("Global KL far supervision requires at least one query")
+    positive = target.config.dual_recurrent_state
+    if kernel_aux_weight and not positive:
+        raise ValueError("Kernel mass supervision requires dual recurrent state")
+    if (recurrent_weight > 0 or positive) and recurrent_queries < 1:
+        raise ValueError("Global KL recurrent supervision requires at least one query")
     if not math.isfinite(gdn_lr_scale) or gdn_lr_scale < 0:
         raise ValueError("Global KL GDN LR scale must be finite and nonnegative")
     if steps <= 0:
@@ -540,10 +539,12 @@ def global_kl_polish(
     training_count = sum(map(len, packs))
     if batch_size < 1 or not 0 <= warmup_ratio <= 1:
         raise ValueError("Global KL requires a positive batch size and warmup ratio in [0, 1]")
-    weights = (logit_weight, final_hidden_weight, hidden_weight, far_weight, pos_aux_weight)
+    weights = (
+        logit_weight, final_hidden_weight, hidden_weight, recurrent_weight, kernel_aux_weight,
+    )
     if any(not math.isfinite(weight) or weight < 0 for weight in weights) or not any(weights):
         raise ValueError("Global KL loss weights must be finite, nonnegative, and not all zero")
-    if init_gqa_decay and (freeze_gqa_recall or freeze_bank0):
+    if init_gqa_decay and freeze_gqa_recall:
         raise ValueError("Global KL GQA decay initialization requires unfrozen recall parameters")
     if cmix_lora_rank < 0 or cmix_lora_layers not in ("all", "rwkv"):
         raise ValueError("Cmix LoRA requires a nonnegative rank and an all or rwkv layer selection")
@@ -612,16 +613,19 @@ def global_kl_polish(
         index: source.model.layers[index].self_attn.o_proj.in_features for index in gqa
     }
     frontend_gqa = {
-        index for index, mixer in gqa.items() if isinstance(mixer, HybridFrontendRwkvAttention)
+        index for index, mixer in gqa.items() if isinstance(mixer, HybridSwaRwkvAttention)
     }
-    far_starts = {
-        i: mixer.far_start
+    recurrent_starts = {
+        i: mixer.recurrent_start
         for i, mixer in gqa.items()
-        if i in frontend_gqa and mixer.local_window > 0 and (far_weight or mixer.far_positive_bank)
+        if i in frontend_gqa and mixer.sliding_window_size > 0
+        and (recurrent_weight or mixer.dual_recurrent_state)
     }
-    far_generator = torch.Generator(device=device).manual_seed(seed + rank) if far_starts else None
+    far_generator = (
+        torch.Generator(device=device).manual_seed(seed + rank) if recurrent_starts else None
+    )
     far_only = not (logit_weight or hidden_weight or final_hidden_weight)
-    if far_only and not any(start < input_ids.size(1) for start in far_starts.values()):
+    if far_only and not any(start < input_ids.size(1) for start in recurrent_starts.values()):
         raise ValueError("Far-only Global KL requires far-active training queries")
     recall_at_1024 = "recall_1024_hit_at_1"
     for index, mixer in mixers.items():
@@ -658,12 +662,6 @@ def global_kl_polish(
     recall_parameters = recall_inputs | recall_rows | recall_channels | {"r_k"}
     named, bank_0_masks = [], {}
     for index, mixer in mixers.items():
-        if freeze_bank0 and index in frontend_gqa:
-            named.extend(
-                (f"{index}.{name}", param)
-                for name, param in mixer.named_parameters() if name.startswith("far_pos_")
-            )
-            continue
         frozen = {"g2"} if index in frontend_gqa else set()
         if freeze_gqa_recall and index in gqa:
             bank_width = gqa_bank_widths[index]
@@ -801,26 +799,28 @@ def global_kl_polish(
             index = mixer.layer_idx
             hidden, prediction = captured.pop(index)
             queries = _far_query_positions(
-                ids, far_starts[index], far_queries, far_generator if training else None,
+                ids, recurrent_starts[index], recurrent_queries,
+                far_generator if training else None,
             )
             rows = torch.arange(len(ids), device=device)[:, None]
             sampled = prediction[rows, queries]
             salient = None
-            if mixer.far_salience_slots:
-                salient = traces.pop(mixer.salience_router).mask(queries)
+            if mixer.heavy_hitter_slots:
+                salient = traces.pop(mixer.heavy_hitter_evictor).mask(queries)
             targets = _sampled_far_targets(
                 source.model.layers[index].self_attn, source.model.rotary_emb, hidden,
-                queries, mixer.local_window, mixer.sink_tokens, positive=mixer.far_positive_bank,
+                queries, mixer.sliding_window_size, mixer.attention_sink_size,
+                positive=mixer.dual_recurrent_state,
                 salient_mask=salient,
             )
             full, local = targets[:2]
             errors.append((sampled.float() - full.float()).square().sum())
             energies.append((full.float() - local.float()).square().sum())
-            if mixer.far_positive_bank:
-                log_z_f, log_z_l = masses.pop(mixer.far_pos_mass)
+            if mixer.dual_recurrent_state:
+                log_z_f, log_z_l = masses.pop(mixer.kernel_state_mass)
                 log_z_f = log_z_f[rows, queries]
                 if training:
-                    if pos_aux_weight:
+                    if kernel_aux_weight:
                         aux_losses.append(positive_mass_loss(
                             log_z_f, log_z_l[rows, queries], targets,
                         ))
@@ -829,15 +829,15 @@ def global_kl_polish(
 
         # Remove hooks before autograd triggers non-reentrant checkpoint recomputation.
         with ExitStack() as hooks:
-            for index, start in far_starts.items():
-                if start < ids.size(1) and (not training or far_weight or pos_aux_weight):
+            for index, start in recurrent_starts.items():
+                if start < ids.size(1) and (not training or recurrent_weight or kernel_aux_weight):
                     layer = target.model.layers[index]
-                    if layer.tmix.far_salience_slots:
-                        hooks.enter_context(layer.tmix.salience_router.register_forward_hook(
+                    if layer.tmix.heavy_hitter_slots:
+                        hooks.enter_context(layer.tmix.heavy_hitter_evictor.register_forward_hook(
                             capture_trace,
                         ))
-                    if layer.tmix.far_positive_bank:
-                        hooks.enter_context(layer.tmix.far_pos_mass.register_forward_hook(
+                    if layer.tmix.dual_recurrent_state:
+                        hooks.enter_context(layer.tmix.kernel_state_mass.register_forward_hook(
                             capture_mass,
                         ))
                     hooks.enter_context(layer.tmix.register_forward_hook(capture_far))
@@ -850,13 +850,13 @@ def global_kl_polish(
             far_totals = torch.stack((far_errors.detach(), torch.stack(energies)), dim=1)
             if logz_errors:
                 far_totals = torch.cat((far_totals, torch.stack(logz_errors)[:, None]), dim=1)
-            if training and far_weight:
+            if training and recurrent_weight:
                 if world_size > 1:
                     dist.all_reduce(far_totals)
                 energy = far_totals[:, 1].clamp_min(1e-8)
                 far_nmse = (far_totals[:, 0] / energy).mean()
                 # Gradients are averaged over ranks after the global energy reduction.
-                far_loss = far_weight * world_size * (far_errors / energy).mean()
+                far_loss = recurrent_weight * world_size * (far_errors / energy).mean()
             if aux_losses:
                 aux_loss = torch.stack(aux_losses).mean()
                 aux = aux_loss.detach().clone()
@@ -936,7 +936,7 @@ def global_kl_polish(
             outputs = (*outputs, far_loss)
             output_gradients = (*output_gradients, None)
         if aux is not None:
-            outputs = (*outputs, pos_aux_weight * aux_loss)
+            outputs = (*outputs, kernel_aux_weight * aux_loss)
             output_gradients = (*output_gradients, None)
         # The frozen native GDN prefix can produce states before any trainable module runs.
         outputs, output_gradients = zip(*(
@@ -1002,7 +1002,7 @@ def global_kl_polish(
         prefix_length = min(512, validation_length)
         total = torch.zeros(len(band_slices) + 1, device=device, dtype=torch.float64)
         hidden = torch.zeros((len(target.model.layers), 2), device=device, dtype=torch.float64)
-        far_layers = [i for i, start in far_starts.items() if start < validation_length]
+        far_layers = [i for i, start in recurrent_starts.items() if start < validation_length]
         far = total.new_zeros(len(far_layers), 3 if positive else 2)
         for ids in validation_ids[rank::world_size].split(batch_size):
             if ids.numel():
@@ -1346,10 +1346,9 @@ def global_kl_polish(
         "logit_chunk_size": logit_chunk_size,
         "final_hidden_weight": final_hidden_weight,
         "hidden_weight": hidden_weight,
-        "far_weight": far_weight,
-        "far_queries": far_queries,
-        "pos_aux_weight": pos_aux_weight,
-        "freeze_bank0": freeze_bank0,
+        "recurrent_weight": recurrent_weight,
+        "recurrent_queries": recurrent_queries,
+        "kernel_aux_weight": kernel_aux_weight,
         "warmup_ratio": warmup_ratio,
         "seed": seed,
         "freeze_gqa_recall": freeze_gqa_recall,
@@ -1447,12 +1446,12 @@ def _on_primary(run, *, rank, distributed, device):
 
 
 @torch.no_grad()
-def _calibrate_positive_banks(source, target, ids, *, sequences=32, steps=192):
+def _calibrate_kernel_states(source, target, ids, *, sequences=32, steps=192):
     """Propagate detached student inputs one layer at a time on rank zero."""
     config = target.config
-    if not config.gqa_far_positive_bank:
-        raise ValueError("Positive calibration requires a positive bank")
-    start = config.gqa_local_window + config.gqa_sink_tokens + config.gqa_far_salience_slots
+    if not config.dual_recurrent_state:
+        raise ValueError("Kernel state calibration requires dual recurrent state")
+    start = config.sliding_window_size + config.attention_sink_size + config.heavy_hitter_slots
     if ids.size(1) <= start or not len(ids) or sequences < 1:
         raise ValueError("Positive calibration requires long sequences with far-active queries")
     device = target.device
@@ -1460,7 +1459,7 @@ def _calibrate_positive_banks(source, target, ids, *, sequences=32, steps=192):
     rank = dist.get_rank() if distributed else 0
     banks = {
         i: layer.tmix for i, layer in enumerate(target.model.layers)
-        if isinstance(layer.tmix, HybridFrontendRwkvAttention) and layer.tmix.far_positive_bank
+        if isinstance(layer.tmix, HybridSwaRwkvAttention) and layer.tmix.dual_recurrent_state
     }
 
     def fit():
@@ -1479,7 +1478,7 @@ def _calibrate_positive_banks(source, target, ids, *, sequences=32, steps=192):
                         inputs = layer.input_layernorm(hidden)
                         queries = _far_query_positions(inputs, start, 64, generator)
                         frontend = salient = None
-                        if mixer.far_salience_slots:
+                        if mixer.heavy_hitter_slots:
                             pos = torch.arange(inputs.size(1), device=device)[None]
                             frontend = mixer._frontend_inputs(
                                 inputs, pos, first, return_salience=True,
@@ -1487,12 +1486,13 @@ def _calibrate_positive_banks(source, target, ids, *, sequences=32, steps=192):
                             salient = frontend[-1].trace.mask(queries)
                         teacher = _sampled_far_targets(
                             source.model.layers[i].self_attn, source.model.rotary_emb, inputs,
-                            queries, mixer.local_window, mixer.sink_tokens, positive=True,
+                            queries, mixer.sliding_window_size, mixer.attention_sink_size,
+                            positive=True,
                             salient_mask=salient,
                         )
                         yield inputs, first, queries, teacher, frontend
 
-                metrics[i] = calibrate_positive_bank(mixer, samples(), steps=steps)
+                metrics[i] = calibrate_kernel_state(mixer, samples(), steps=steps)
                 print(f"Positive bank layer {i} {json.dumps(metrics[i])}", flush=True)
                 if i == max(banks):
                     break
@@ -1507,7 +1507,7 @@ def _calibrate_positive_banks(source, target, ids, *, sequences=32, steps=192):
     if distributed:
         for mixer in banks.values():
             for name, parameter in mixer.named_parameters():
-                if name.startswith("far_pos_"):
+                if name.startswith("kernel_state_"):
                     dist.broadcast(parameter, src=0)
     return metrics
 
@@ -1543,20 +1543,20 @@ def convert_qwen35(
     gqa_a_low_rank_dim: int | None = None,
     gqa_qk_norm: bool = False,
     gqa_rope: bool = False,
-    gqa_local_window: int = 0,
-    gqa_sink_tokens: int = 0,
-    gqa_far_agqa_rank: int = 0,
-    gqa_far_eviction_only: bool = False,
-    gqa_far_rope: bool = True,
-    gqa_far_shortcut: bool = True,
-    gqa_far_q_rank: int = 0,
-    gqa_far_write_gate: bool = False,
-    gqa_far_router_stats: bool = False,
-    gqa_far_readout_rank: int = 0,
-    gqa_far_positive_bank: bool = False,
-    gqa_far_salience_slots: int = 0,
-    calibrate_positive_bank: bool = False,
-    positive_bank_calibration_seqs: int = 32,
+    sliding_window_size: int = 0,
+    attention_sink_size: int = 0,
+    recurrent_agqa_rank: int = 0,
+    recurrent_on_eviction: bool = False,
+    recurrent_rope: bool = True,
+    recurrent_shortcut: bool = True,
+    recurrent_q_rank: int = 0,
+    recurrent_write_gate: bool = False,
+    recurrent_router_stats: bool = False,
+    recurrent_readout_rank: int = 0,
+    dual_recurrent_state: bool = False,
+    heavy_hitter_slots: int = 0,
+    calibrate_kernel_state: bool = False,
+    kernel_state_calibration_seqs: int = 32,
     gqa_static_init=False,
     global_kl_steps=0,
     global_kl_lr=DEFAULT_GLOBAL_KL_LR,
@@ -1592,18 +1592,18 @@ def convert_qwen35(
         gqa_a_low_rank_dim=gqa_a_low_rank_dim,
         gqa_qk_norm=gqa_qk_norm,
         gqa_rope=gqa_rope,
-        gqa_local_window=gqa_local_window,
-        gqa_sink_tokens=gqa_sink_tokens,
-        gqa_far_agqa_rank=gqa_far_agqa_rank,
-        gqa_far_eviction_only=gqa_far_eviction_only,
-        gqa_far_rope=gqa_far_rope,
-        gqa_far_shortcut=gqa_far_shortcut,
-        gqa_far_q_rank=gqa_far_q_rank,
-        gqa_far_write_gate=gqa_far_write_gate,
-        gqa_far_router_stats=gqa_far_router_stats,
-        gqa_far_readout_rank=gqa_far_readout_rank,
-        gqa_far_positive_bank=gqa_far_positive_bank,
-        gqa_far_salience_slots=gqa_far_salience_slots,
+        sliding_window_size=sliding_window_size,
+        attention_sink_size=attention_sink_size,
+        recurrent_agqa_rank=recurrent_agqa_rank,
+        recurrent_on_eviction=recurrent_on_eviction,
+        recurrent_rope=recurrent_rope,
+        recurrent_shortcut=recurrent_shortcut,
+        recurrent_q_rank=recurrent_q_rank,
+        recurrent_write_gate=recurrent_write_gate,
+        recurrent_router_stats=recurrent_router_stats,
+        recurrent_readout_rank=recurrent_readout_rank,
+        dual_recurrent_state=dual_recurrent_state,
+        heavy_hitter_slots=heavy_hitter_slots,
     )
     frontend = config.gqa_frontend_kwargs()
     config.rwkv_config.update(decay_scale=decay_scale, wkv_mode=wkv_mode)
@@ -1999,10 +1999,10 @@ def convert_qwen35(
         if mode == "full" and polish is not None:
             with torch.enable_grad():
                 polish(source, target)
-        if calibrate_positive_bank:
-            report["positive_bank_calibration"] = _calibrate_positive_banks(
+        if calibrate_kernel_state:
+            report["kernel_state_calibration"] = _calibrate_kernel_states(
                 source.to(device), target.to(device), calibration_ids[:train_count],
-                sequences=positive_bank_calibration_seqs,
+                sequences=kernel_state_calibration_seqs,
             )
         if global_kl_steps:
             if not count:
@@ -2075,20 +2075,20 @@ def main():
     parser.add_argument("--gqa-a-low-rank-dim", type=int)
     parser.add_argument("--gqa-qk-norm", action="store_true")
     parser.add_argument("--gqa-rope", action="store_true")
-    parser.add_argument("--gqa-local-window", type=int, default=0)
-    parser.add_argument("--gqa-sink-tokens", type=int, default=0)
-    parser.add_argument("--gqa-far-agqa-rank", type=int, default=0)
-    parser.add_argument("--gqa-far-eviction-only", action="store_true")
-    parser.add_argument("--gqa-far-rope", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--gqa-far-shortcut", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--gqa-far-q-rank", type=int, default=0)
-    parser.add_argument("--gqa-far-write-gate", action="store_true")
-    parser.add_argument("--gqa-far-router-stats", action="store_true")
-    parser.add_argument("--gqa-far-readout-rank", type=int, default=0)
-    parser.add_argument("--gqa-far-positive-bank", action="store_true")
-    parser.add_argument("--gqa-far-salience-slots", type=int, default=0)
-    parser.add_argument("--calibrate-positive-bank", action="store_true")
-    parser.add_argument("--positive-bank-calibration-seqs", type=int, default=32)
+    parser.add_argument("--sliding-window-size", type=int, default=0)
+    parser.add_argument("--attention-sink-size", type=int, default=0)
+    parser.add_argument("--recurrent-agqa-rank", type=int, default=0)
+    parser.add_argument("--recurrent-on-eviction", action="store_true")
+    parser.add_argument("--recurrent-rope", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--recurrent-shortcut", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--recurrent-q-rank", type=int, default=0)
+    parser.add_argument("--recurrent-write-gate", action="store_true")
+    parser.add_argument("--recurrent-router-stats", action="store_true")
+    parser.add_argument("--recurrent-readout-rank", type=int, default=0)
+    parser.add_argument("--dual-recurrent-state", action="store_true")
+    parser.add_argument("--heavy-hitter-slots", type=int, default=0)
+    parser.add_argument("--calibrate-kernel-state", action="store_true")
+    parser.add_argument("--kernel-state-calibration-seqs", type=int, default=32)
     parser.add_argument("--gqa-static-init", action="store_true",
                         help="Use static GQA decay and erase for the Stage 1 baseline")
     parser.add_argument("--decay-scale", type=float, default=8.0)
@@ -2118,12 +2118,11 @@ def main():
     parser.add_argument("--global-kl-lr", type=float, default=DEFAULT_GLOBAL_KL_LR)
     parser.add_argument("--global-kl-decay-lr-scale", type=float, default=0.075)
     parser.add_argument("--global-kl-projection-lr-scale", type=float, default=1.0)
-    parser.add_argument("--global-kl-pos-aux-weight", type=float, default=0.0)
-    parser.add_argument("--global-kl-freeze-bank0", action="store_true")
-    parser.add_argument("--global-kl-far-weight", type=float, default=0.0,
-                        help="Weight on projected far-attention correction NMSE")
-    parser.add_argument("--global-kl-far-queries", type=int, default=256,
-                        help="Far-active query positions sampled per document")
+    parser.add_argument("--global-kl-kernel-aux-weight", type=float, default=0.0)
+    parser.add_argument("--global-kl-recurrent-weight", type=float, default=0.0,
+                        help="Weight on projected recurrent correction NMSE")
+    parser.add_argument("--global-kl-recurrent-queries", type=int, default=256,
+                        help="Query positions with active recurrent memory sampled per document")
     parser.add_argument("--global-kl-gdn-lr-scale", type=float, default=0.0,
                         help="LR multiplier for retained native GDN TimeMix (zero freezes it)")
     parser.add_argument(
@@ -2196,20 +2195,20 @@ def main():
         parser.error("Restoring source GDN precision requires --global-kl-from with frozen GDN")
     if args.global_kl_logit_chunk_size < 1:
         parser.error("--global-kl-logit-chunk-size must be positive")
-    if args.gqa_far_salience_slots < 0:
-        parser.error("--gqa-far-salience-slots must be nonnegative")
-    if args.gqa_far_readout_rank < 0:
-        parser.error("--gqa-far-readout-rank must be nonnegative")
-    if not 0 <= args.global_kl_far_weight < math.inf:
-        parser.error("--global-kl-far-weight must be finite and nonnegative")
-    if not 0 <= args.global_kl_pos_aux_weight < math.inf:
-        parser.error("--global-kl-pos-aux-weight must be finite and nonnegative")
-    if args.positive_bank_calibration_seqs < 1:
-        parser.error("--positive-bank-calibration-seqs must be positive")
-    if args.global_kl_far_queries < 1 and (
-        args.global_kl_far_weight or args.global_kl_pos_aux_weight
+    if args.heavy_hitter_slots < 0:
+        parser.error("--heavy-hitter-slots must be nonnegative")
+    if args.recurrent_readout_rank < 0:
+        parser.error("--recurrent-readout-rank must be nonnegative")
+    if not 0 <= args.global_kl_recurrent_weight < math.inf:
+        parser.error("--global-kl-recurrent-weight must be finite and nonnegative")
+    if not 0 <= args.global_kl_kernel_aux_weight < math.inf:
+        parser.error("--global-kl-kernel-aux-weight must be finite and nonnegative")
+    if args.kernel_state_calibration_seqs < 1:
+        parser.error("--kernel-state-calibration-seqs must be positive")
+    if args.global_kl_recurrent_queries < 1 and (
+        args.global_kl_recurrent_weight or args.global_kl_kernel_aux_weight
     ):
-        parser.error("--global-kl-far-queries must be positive with far supervision")
+        parser.error("--global-kl-recurrent-queries must be positive with recurrent supervision")
     if args.global_kl_grad_accum_steps < 1:
         parser.error("--global-kl-grad-accum-steps must be positive")
     if not math.isfinite(args.global_kl_gdn_lr_scale) or args.global_kl_gdn_lr_scale < 0:
@@ -2221,12 +2220,16 @@ def main():
         parser.error("torchrun requires CUDA and a conversion or Global KL run")
     if args.global_kl_from:
         needs_tokens = (
-            args.global_kl_steps or args.calibrate_positive_bank or args.gqa_far_positive_bank
+            args.global_kl_steps or args.calibrate_kernel_state or args.dual_recurrent_state
         )
         if needs_tokens and not args.calibration_tokens:
-            parser.error("--global-kl-from requires tokens for KL steps or bank calibration")
-        if not needs_tokens and not args.gqa_far_salience_slots:
-            parser.error("--global-kl-from requires KL steps, bank calibration or salience slots")
+            parser.error(
+                "--global-kl-from requires tokens for KL steps or kernel state calibration"
+            )
+        if not needs_tokens and not args.heavy_hitter_slots:
+            parser.error(
+                "--global-kl-from requires KL steps, kernel state calibration or heavy-hitter slots"
+            )
     separate_packs = (
         args.global_kl_training_tokens or args.global_kl_validation_tokens
         or args.global_kl_validation_context_length is not None
@@ -2271,10 +2274,9 @@ def _run_conversion(args, parser, rank):
         logit_chunk_size=args.global_kl_logit_chunk_size,
         final_hidden_weight=args.global_kl_final_hidden_weight,
         hidden_weight=args.global_kl_hidden_weight,
-        far_weight=args.global_kl_far_weight,
-        pos_aux_weight=args.global_kl_pos_aux_weight,
-        freeze_bank0=args.global_kl_freeze_bank0,
-        far_queries=args.global_kl_far_queries,
+        recurrent_weight=args.global_kl_recurrent_weight,
+        kernel_aux_weight=args.global_kl_kernel_aux_weight,
+        recurrent_queries=args.global_kl_recurrent_queries,
         warmup_ratio=args.global_kl_warmup_ratio,
         validation_interval=args.global_kl_validation_interval,
         first_validation_step=args.global_kl_first_validation_step,
@@ -2322,17 +2324,17 @@ def _run_conversion(args, parser, rank):
         target = _load_global_kl_target(
             args.global_kl_from, source.to(args.device), args.device, dtype,
             restore_gdn=restore_gdn,
-            gqa_far_readout_rank=args.gqa_far_readout_rank,
-            gqa_far_positive_bank=args.gqa_far_positive_bank,
-            gqa_far_salience_slots=args.gqa_far_salience_slots,
+            recurrent_readout_rank=args.recurrent_readout_rank,
+            dual_recurrent_state=args.dual_recurrent_state,
+            heavy_hitter_slots=args.heavy_hitter_slots,
         )
         calibration = None
-        if args.calibrate_positive_bank or (
-            args.gqa_far_positive_bank
-            and not Qwen35RWKVConfig.from_pretrained(args.global_kl_from).gqa_far_positive_bank
+        if args.calibrate_kernel_state or (
+            args.dual_recurrent_state
+            and not Qwen35RWKVConfig.from_pretrained(args.global_kl_from).dual_recurrent_state
         ):
-            calibration = _calibrate_positive_banks(
-                source, target, ids, sequences=args.positive_bank_calibration_seqs,
+            calibration = _calibrate_kernel_states(
+                source, target, ids, sequences=args.kernel_state_calibration_seqs,
             )
         result = global_kl_polish(
             source,
@@ -2349,7 +2351,7 @@ def _run_conversion(args, parser, rank):
             report_path = args.global_kl_from / "surgery_report.json"
             report = json.loads(report_path.read_text()) if report_path.is_file() else {}
             if calibration is not None:
-                report["positive_bank_calibration"] = calibration
+                report["kernel_state_calibration"] = calibration
             if result:
                 report["global_kl"] = result
             _save_conversion(target, report, args.output)
@@ -2396,20 +2398,20 @@ def _run_conversion(args, parser, rank):
         gqa_a_low_rank_dim=args.gqa_a_low_rank_dim,
         gqa_qk_norm=args.gqa_qk_norm,
         gqa_rope=args.gqa_rope,
-        gqa_local_window=args.gqa_local_window,
-        gqa_sink_tokens=args.gqa_sink_tokens,
-        gqa_far_agqa_rank=args.gqa_far_agqa_rank,
-        gqa_far_eviction_only=args.gqa_far_eviction_only,
-        gqa_far_rope=args.gqa_far_rope,
-        gqa_far_shortcut=args.gqa_far_shortcut,
-        gqa_far_q_rank=args.gqa_far_q_rank,
-        gqa_far_write_gate=args.gqa_far_write_gate,
-        gqa_far_router_stats=args.gqa_far_router_stats,
-        gqa_far_readout_rank=args.gqa_far_readout_rank,
-        gqa_far_positive_bank=args.gqa_far_positive_bank,
-        gqa_far_salience_slots=args.gqa_far_salience_slots,
-        calibrate_positive_bank=args.calibrate_positive_bank,
-        positive_bank_calibration_seqs=args.positive_bank_calibration_seqs,
+        sliding_window_size=args.sliding_window_size,
+        attention_sink_size=args.attention_sink_size,
+        recurrent_agqa_rank=args.recurrent_agqa_rank,
+        recurrent_on_eviction=args.recurrent_on_eviction,
+        recurrent_rope=args.recurrent_rope,
+        recurrent_shortcut=args.recurrent_shortcut,
+        recurrent_q_rank=args.recurrent_q_rank,
+        recurrent_write_gate=args.recurrent_write_gate,
+        recurrent_router_stats=args.recurrent_router_stats,
+        recurrent_readout_rank=args.recurrent_readout_rank,
+        dual_recurrent_state=args.dual_recurrent_state,
+        heavy_hitter_slots=args.heavy_hitter_slots,
+        calibrate_kernel_state=args.calibrate_kernel_state,
+        kernel_state_calibration_seqs=args.kernel_state_calibration_seqs,
         gqa_static_init=args.gqa_static_init,
         global_kl_steps=args.global_kl_steps,
         global_kl_lr=args.global_kl_lr,

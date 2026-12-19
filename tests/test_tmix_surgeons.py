@@ -23,7 +23,7 @@ from any2rwkv.tmix import (
 )
 from any2rwkv.tmix.base import (
     GaugeRwkvAttention,
-    HybridFrontendRwkvAttention,
+    HybridSwaRwkvAttention,
     absorb_output_residual,
     initialize_controls,
     prepare_wkv,
@@ -379,10 +379,10 @@ def _gqa():
 def test_salience_partition_and_displaced_sources(window):
     torch.manual_seed(412)
     sink, capacity, length = 4, 8, 85
-    mixer = HybridFrontendRwkvAttention(
+    mixer = HybridSwaRwkvAttention(
         RwkvConfig(hidden_size=256, head_size=64), 0, num_kv_heads=2,
-        local_window=window, sink_tokens=sink, far_eviction_only=True,
-        far_positive_bank=True, far_salience_slots=capacity, far_shortcut=False,
+        sliding_window_size=window, attention_sink_size=sink, recurrent_on_eviction=True,
+        dual_recurrent_state=True, heavy_hitter_slots=capacity, recurrent_shortcut=False,
     )
     initialize_controls(mixer)
     hidden = torch.randn(2, length, 256)
@@ -410,7 +410,7 @@ def test_salience_partition_and_displaced_sources(window):
             source = torch.where(accept, old, t - window)
             slots.scatter_(2, index, torch.where(accept, t - window, old))
             priorities.scatter_(2, index, torch.where(accept, score, minimum))
-        if t < mixer.far_start:
+        if t < mixer.recurrent_start:
             assert (writes[:, :, t] == -1).all()
         else:
             assert torch.equal(writes[:, :, t:t + 1], source + capacity + window)
@@ -426,27 +426,29 @@ def test_salience_partition_and_displaced_sources(window):
     if window == 1:
         # All scores tie at zero. Fill slots in order and never replace on equality.
         assert (slots == torch.arange(sink, sink + capacity)).all()
-    assert inputs[1][:, :mixer.far_start].isneginf().all()
-    assert all(not t[:, :mixer.far_start].count_nonzero() for t in inputs[2:])
+    assert inputs[1][:, :mixer.recurrent_start].isneginf().all()
+    assert all(not t[:, :mixer.recurrent_start].count_nonzero() for t in inputs[2:])
     exact = local | salient.repeat_interleave(2, 1)
     logits = scores.masked_fill(~exact, -torch.inf)
     expected = (logits.softmax(-1) @ v.transpose(1, 2).repeat_interleave(2, 1)).transpose(1, 2)
     torch.testing.assert_close(data.local, expected)
     torch.testing.assert_close(data.log_z, logits.logsumexp(-1).transpose(1, 2))
     full = mixer.o_proj(expected.flatten(2) * gate)
-    torch.testing.assert_close(mixer(hidden)[0][:, :mixer.far_start], full[:, :mixer.far_start])
+    torch.testing.assert_close(
+        mixer(hidden)[0][:, :mixer.recurrent_start], full[:, :mixer.recurrent_start],
+    )
 
 
 @torch.no_grad()
 def test_positive_prototypes_cluster_in_key_covariance_metric():
-    mixer = HybridFrontendRwkvAttention(
+    mixer = HybridSwaRwkvAttention(
         RwkvConfig(hidden_size=256, head_size=256), 0,
-        local_window=1024, sink_tokens=4, far_positive_bank=True,
+        sliding_window_size=1024, attention_sink_size=4, dual_recurrent_state=True,
     )
-    initial = mixer.far_pos_p.clone()
+    initial = mixer.kernel_state_p.clone()
     initialize_controls(mixer)
-    assert torch.equal(initial, mixer.far_pos_p)
-    assert mixer.far_pos_res_logit.item() == -10
+    assert torch.equal(initial, mixer.kernel_state_p)
+    assert mixer.kernel_state_res_logit.item() == -10
     # Only channel zero varies in the keys. In Euclidean distance the large
     # second channel would split each pair across different clusters.
     query = torch.zeros(1, 512, 1, 256)
@@ -455,27 +457,28 @@ def test_positive_prototypes_cluster_in_key_covariance_metric():
     key = torch.ones(1, 2, 1, 256)
     key[:, 0, :, 0] = -1
     _positive_prototypes(mixer, [SimpleNamespace(query=query, key=key)])
-    torch.testing.assert_close(mixer.far_pos_mu_k, key.mean((0, 1)))
+    torch.testing.assert_close(mixer.kernel_state_mu_k, key.mean((0, 1)))
     centers = query.reshape(256, 2, 256).mean(1)
-    torch.testing.assert_close(mixer.far_pos_p[0], centers)
-    torch.testing.assert_close(mixer.far_pos_wq[0], centers.T / 16)
+    torch.testing.assert_close(mixer.kernel_state_p[0], centers)
+    torch.testing.assert_close(mixer.kernel_state_wq[0], centers.T / 16)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashRWKV2 requires CUDA")
-def test_positive_bank_packed_flash_forward_and_backward():
+def test_dual_recurrent_state_packed_flash_forward_and_backward():
     torch.manual_seed(88)
     h, d = 2, 256
-    mixer = HybridFrontendRwkvAttention(
+    mixer = HybridSwaRwkvAttention(
         RwkvConfig(hidden_size=256, tmix_hidden_size=h * d, head_size=d), 0,
-        local_window=1024, sink_tokens=4, far_eviction_only=True, far_positive_bank=True,
+        sliding_window_size=1024, attention_sink_size=4,
+        recurrent_on_eviction=True, dual_recurrent_state=True,
     ).cuda()
     initialize_controls(mixer)
     shape = (1, 257, h, d)
     q, k, v = torch.randn(3, *shape, device="cuda").requires_grad_().unbind()
     with torch.no_grad():
-        mixer.far_pos_p.normal_(std=0.7)
-        mixer.far_pos_wq.normal_(std=0.05)
-        mixer.far_pos_b.fill_(25)
+        mixer.kernel_state_p.normal_(std=0.7)
+        mixer.kernel_state_wq.normal_(std=0.05)
+        mixer.kernel_state_b.fill_(25)
     pi, scale = mixer._positive_query(q)
     phi = mixer._positive_key(k)
     assert (phi > 0).all() and (scale == 20).all()
@@ -501,7 +504,7 @@ def test_positive_bank_packed_flash_forward_and_backward():
     assert (read - dense).norm() < 0.005 * dense.norm()
     torch.testing.assert_close(z, phi.sum(1))
     torch.testing.assert_close(log_plus, scale + scores.sum(-1).transpose(1, 2).log())
-    params = (x, mixer.w0, q, k, v, mixer.far_pos_p, mixer.far_pos_wq)
+    params = (x, mixer.w0, q, k, v, mixer.kernel_state_p, mixer.kernel_state_wq)
     grad = torch.randn_like(packed)
     actual = torch.autograd.grad(packed, params, grad, retain_graph=True)
     expected = torch.autograd.grad(separate, params, grad)
@@ -516,29 +519,31 @@ def test_far_retrieval_zero_init_and_first_gradients(eviction):
     source = _gqa()
     hidden = torch.randn(4, 24, source.config.hidden_size)
     frontend = {
-        "local_window": 8, "sink_tokens": 2, "qk_norm": True,
-        "rope_config": source.config.to_dict(), "far_eviction_only": eviction,
-        "far_shortcut": False,
+        "sliding_window_size": 8, "attention_sink_size": 2, "qk_norm": True,
+        "rope_config": source.config.to_dict(), "recurrent_on_eviction": eviction,
+        "recurrent_shortcut": False,
     }
     baseline = GQA2RWKVSurgeon(frontend_kwargs=frontend, dynamic_init=False)
     reference = baseline.step0_load_architecture(source)
     baseline.step1_math_init(source, reference, hidden)
     surgeon = GQA2RWKVSurgeon(frontend_kwargs=frontend | {
-        "far_q_rank": 8, "far_write_gate": True, "far_router_stats": True,
-        "far_readout_rank": 8,
+        "recurrent_q_rank": 8, "recurrent_write_gate": True, "recurrent_router_stats": True,
+        "recurrent_readout_rank": 8,
     }, dynamic_init=False)
     spec = surgeon.step0_load_architecture(source)
     target = spec.target
-    initial_down = target.far_q_down.detach().clone()
-    readout = (target.far_readout_a, target.far_readout_c)
+    initial_down = target.recurrent_q_down.detach().clone()
+    readout = (target.recurrent_readout_a, target.recurrent_readout_c)
     initial_readout = [p.detach().clone() for p in readout]
     surgeon.step1_math_init(source, spec, hidden)
-    assert initial_down.shape == (2, 256, 8) and torch.equal(target.far_q_down, initial_down)
+    assert initial_down.shape == (2, 256, 8) and torch.equal(target.recurrent_q_down, initial_down)
     assert not torch.equal(*readout)
     for param, initial in zip(readout, initial_readout, strict=True):
         assert param.shape == (2, 256, 8) and torch.equal(param, initial)
-    params = (target.far_q_up, target.far_write_gate.weight, target.far_write_gate.bias,
-              target.far_router_stats, target.far_readout_b)
+    params = (
+        target.recurrent_q_up, target.recurrent_write_gate.weight,
+        target.recurrent_write_gate.bias, target.recurrent_router_stats, target.recurrent_readout_b,
+    )
     assert all(p.count_nonzero() == 0 for p in params)
     actual, first = target(hidden)
     with torch.no_grad():
@@ -547,30 +552,30 @@ def test_far_retrieval_zero_init_and_first_gradients(eviction):
     actual.square().mean().backward()
     for p in params:
         assert p.grad.isfinite().all() and p.grad.count_nonzero() > 0
-    assert (target.far_router_stats.grad.abs().sum(0) > 0).all()
+    assert (target.recurrent_router_stats.grad.abs().sum(0) > 0).all()
     assert all(p.grad.count_nonzero() == 0 for p in readout)
     with torch.no_grad():
-        target.far_readout_b.add_(target.far_readout_b.grad.sign(), alpha=-0.01)
+        target.recurrent_readout_b.add_(target.recurrent_readout_b.grad.sign(), alpha=-0.01)
     grads = torch.autograd.grad(target(hidden)[0].square().mean(), readout)
     assert all(grad.isfinite().all() and grad.count_nonzero() > 0 for grad in grads)
 
 
-@pytest.mark.parametrize("far_rope", [True, False])
+@pytest.mark.parametrize("recurrent_rope", [True, False])
 @torch.no_grad()
-def test_far_query_and_write_gate_preserve_local_and_erase(far_rope):
+def test_far_query_and_write_gate_preserve_local_and_erase(recurrent_rope):
     torch.manual_seed(57)
     source = _gqa()
     target = GQA2RWKVSurgeon(frontend_kwargs={
-        "local_window": 4, "qk_norm": True, "rope_config": source.config.to_dict(),
-        "far_rope": far_rope, "far_q_rank": 8, "far_write_gate": True,
+        "sliding_window_size": 4, "qk_norm": True, "rope_config": source.config.to_dict(),
+        "recurrent_rope": recurrent_rope, "recurrent_q_rank": 8, "recurrent_write_gate": True,
     }).step0_load_architecture(source).target
     initialize_controls(target)
     hidden = torch.randn(2, 11, 32)
     pos = torch.arange(hidden.size(1))[None]
     baseline, _, _, local_q, local_k, *_ = target._frontend_inputs(hidden, pos, None)
-    target.far_q_up.normal_(std=0.2)
-    target.far_write_gate.weight.normal_(std=0.2)
-    target.far_write_gate.bias.normal_()
+    target.recurrent_q_up.normal_(std=0.2)
+    target.recurrent_write_gate.weight.normal_(std=0.2)
+    target.recurrent_write_gate.bias.normal_()
     inputs, _, _, q, k, *_ = target._frontend_inputs(hidden, pos, None)
     assert torch.equal(q, local_q) and torch.equal(k, local_k)
     for index in (1, 3, 4, 5):
@@ -578,27 +583,30 @@ def test_far_query_and_write_gate_preserve_local_and_erase(far_rope):
     query = target.q_norm(target.r_proj(hidden).unflatten(-1, (2, 256)))
     adapted = torch.stack([
         head + F.silu(head @ down) @ up
-        for head, down, up in zip(query.unbind(2), target.far_q_down, target.far_q_up, strict=True)
+        for head, down, up in zip(
+            query.unbind(2), target.recurrent_q_down, target.recurrent_q_up, strict=True,
+        )
     ], dim=2)
-    if far_rope:
+    if recurrent_rope:
         rotary = target.rotary(hidden, pos)
         assert rotary[0].size(-1) == 64
         adapted, _ = apply_rotary_pos_emb(adapted, k, *rotary, unsqueeze_dim=2)
     torch.testing.assert_close(inputs[0], adapted.flatten(-2))
     ctrl = torch.cat(((hidden @ target.w1).tanh(), hidden @ target.a1), dim=-1)
-    omega = 2 * target.far_write_gate(ctrl).sigmoid()
+    omega = 2 * target.recurrent_write_gate(ctrl).sigmoid()
     torch.testing.assert_close(inputs[2], baseline[2] * omega.repeat_interleave(256, dim=-1))
 
 
 @torch.no_grad()
-def test_far_router_statistics_match_masked_attention_and_raw_read():
+def test_recurrent_router_statistics_match_masked_attention_and_raw_read():
     torch.manual_seed(93)
-    target = HybridFrontendRwkvAttention(
-        RwkvConfig(hidden_size=128, head_size=64), 0, local_window=3, sink_tokens=1,
-        num_kv_heads=1, far_eviction_only=True, far_shortcut=False, far_router_stats=True,
+    target = HybridSwaRwkvAttention(
+        RwkvConfig(hidden_size=128, head_size=64), 0, sliding_window_size=3, attention_sink_size=1,
+        num_kv_heads=1, recurrent_on_eviction=True, recurrent_shortcut=False,
+        recurrent_router_stats=True,
     )
     initialize_controls(target)
-    target.far_router_stats.normal_()
+    target.recurrent_router_stats.normal_()
     hidden = torch.randn(2, 9, 128)
     pos = torch.arange(9).expand(2, -1)
     mask = pos < torch.tensor([[9], [6]])
@@ -612,7 +620,7 @@ def test_far_router_statistics_match_masked_attention_and_raw_read():
 
     raw, _ = target._scan(inputs, hidden, mask=mask)
     far = target.g_norm(raw.flatten(0, 1).flatten(1)).reshape_as(local)
-    z, n, r = target.far_router_stats.unbind(-1)
+    z, n, r = target.recurrent_router_stats.unbind(-1)
     logits = z * expected + n * (pos - 3).clamp_min(0).float().log1p().unsqueeze(-1)
     logits += r * (raw.square().mean(-1) + 1e-6).sqrt().log1p()
     alpha = logits.sigmoid() * (pos >= 4).unsqueeze(-1)
@@ -622,23 +630,24 @@ def test_far_router_statistics_match_masked_attention_and_raw_read():
     torch.testing.assert_close(actual, output.masked_fill(~mask.unsqueeze(-1), 0))
 
 
-@pytest.mark.parametrize("far_rope", [True, False])
+@pytest.mark.parametrize("recurrent_rope", [True, False])
 @torch.no_grad()
-def test_eviction_only_scan_writes_exact_complement(far_rope):
+def test_eviction_only_scan_writes_exact_complement(recurrent_rope):
     torch.manual_seed(39)
     source = _gqa()
     window, sink = 5, 2
     surgeon = GQA2RWKVSurgeon(layer_idx=1, frontend_kwargs={
-        "local_window": window, "sink_tokens": sink, "qk_norm": True,
-        "rope_config": source.config.to_dict(), "far_agqa_rank": 8,
-        "far_eviction_only": True, "far_rope": far_rope, "far_shortcut": False,
+        "sliding_window_size": window, "attention_sink_size": sink, "qk_norm": True,
+        "rope_config": source.config.to_dict(), "recurrent_agqa_rank": 8,
+        "recurrent_on_eviction": True, "recurrent_rope": recurrent_rope,
+        "recurrent_shortcut": False,
     })
     target = surgeon.step0_load_architecture(source).target
     initialize_controls(target)
     target.w2.normal_(std=0.2)
     target.a2.normal_(std=0.2)
-    target.far_k_up.weight.normal_(std=0.1)
-    target.far_v_up.weight.normal_(std=0.1)
+    target.recurrent_k_up.weight.normal_(std=0.1)
+    target.recurrent_v_up.weight.normal_(std=0.1)
     target.r_k.fill_(5)
     target.v0.fill_(5)
     hidden = torch.randn(2, 17, 32)
@@ -646,13 +655,13 @@ def test_eviction_only_scan_writes_exact_complement(far_rope):
     first = torch.randn(2, 17, 512)
     inputs, _, returned, q, k, *_ = target._frontend_inputs(hidden, pos, first)
     assert returned is first
-    target.far_eviction_only = False
+    target.recurrent_on_eviction = False
     current, _, _, q_local, k_local, *_ = target._frontend_inputs(hidden, pos, None)
-    target.far_eviction_only = True
+    target.recurrent_on_eviction = True
     torch.testing.assert_close(q_local, q)
     torch.testing.assert_close(k_local, k)
     unrotated = target.q_norm(target.r_proj(hidden).unflatten(-1, (2, 256)))
-    torch.testing.assert_close(inputs[0], (q if far_rope else unrotated).flatten(-2))
+    torch.testing.assert_close(inputs[0], (q if recurrent_rope else unrotated).flatten(-2))
     start = window + sink
     assert inputs[1][:, :start].isneginf().all()
     assert all(t[:, :start].count_nonzero() == 0 for t in inputs[2:])
@@ -671,7 +680,7 @@ def test_eviction_only_scan_writes_exact_complement(far_rope):
     perturbed = target._frontend_inputs(changed, pos, first)[0]
     assert not torch.equal(target._scan(perturbed, changed)[1], state)
     on = target(hidden, first)[0]
-    target.far_router.bias.fill_(-torch.inf)
+    target.recurrent_router.bias.fill_(-torch.inf)
     off = target(hidden, first)[0]
     assert torch.equal(on[:, :start], off[:, :start])
     assert not torch.equal(on[:, start], off[:, start])
@@ -681,9 +690,9 @@ def test_eviction_only_scan_writes_exact_complement(far_rope):
 def test_evicted_association_recall_with_and_without_far_field():
     # The two rows differ only in the value paired with the first unpinned key.
     window, sink = 1024, 2
-    target = HybridFrontendRwkvAttention(
-        RwkvConfig(hidden_size=64, head_size=64), 0, local_window=window,
-        sink_tokens=sink, far_eviction_only=True, far_shortcut=False,
+    target = HybridSwaRwkvAttention(
+        RwkvConfig(hidden_size=64, head_size=64), 0, sliding_window_size=window,
+        attention_sink_size=sink, recurrent_on_eviction=True, recurrent_shortcut=False,
     )
     initialize_controls(target)
     for proj in (target.r_proj, target.k_proj, target.v_proj, target.o_proj):
@@ -698,9 +707,9 @@ def test_evicted_association_recall_with_and_without_far_field():
     hidden[:, sink, 3] = 0
     hidden[:, [sink, -1], 0] = 1
     hidden[0, sink, 1] = hidden[1, sink, 2] = 1
-    target.far_router.bias.fill_(10)
+    target.recurrent_router.bias.fill_(10)
     on = target(hidden)[0][:, -1]
-    target.far_router.bias.fill_(-torch.inf)
+    target.recurrent_router.bias.fill_(-torch.inf)
     off = target(hidden)[0][:, -1]
     assert on.argmax(-1).tolist() == [0, 1]
     assert torch.equal(off[0], off[1]) and off[0].argmax() == 2
@@ -708,9 +717,9 @@ def test_evicted_association_recall_with_and_without_far_field():
 
 @torch.no_grad()
 def test_frontend_physical_half_life_and_isotropic_erase():
-    target = HybridFrontendRwkvAttention(
+    target = HybridSwaRwkvAttention(
         RwkvConfig(hidden_size=32, tmix_hidden_size=320, head_size=64, decay_scale=8.0),
-        0, local_window=1024, far_eviction_only=True,
+        0, sliding_window_size=1024, recurrent_on_eviction=True,
     )
     # Constant write frequency per head isolates the intercept on a singular design.
     controls = torch.ones(64, 32)
@@ -731,7 +740,8 @@ def test_frontend_decay_basis_survives_initialization_and_rejection(reject_fit, 
     torch.manual_seed(17)
     source = _gqa()
     surgeon = GQA2RWKVSurgeon(frontend_kwargs={
-        "local_window": 4, "sink_tokens": 2, "far_eviction_only": True, "far_shortcut": False,
+        "sliding_window_size": 4, "attention_sink_size": 2,
+        "recurrent_on_eviction": True, "recurrent_shortcut": False,
     })
     spec = surgeon.step0_load_architecture(source)
     target = spec.target
@@ -782,9 +792,9 @@ def test_frontend_joint_fit_improves_deployed_holdout_correction():
     ), 0)
     hidden = torch.randn(8, 40, 128)
     surgeon = GQA2RWKVSurgeon(dynamic_init=False, frontend_kwargs={
-        "local_window": 8, "sink_tokens": 2, "qk_norm": True,
+        "sliding_window_size": 8, "attention_sink_size": 2, "qk_norm": True,
         "rope_config": source.config.to_dict(),
-        "far_eviction_only": True, "far_rope": False, "far_shortcut": False,
+        "recurrent_on_eviction": True, "recurrent_rope": False, "recurrent_shortcut": False,
     })
     spec = surgeon.step0_load_architecture(source)
     metrics = surgeon.step1_math_init(source, spec, hidden).reports[0].metrics
@@ -793,8 +803,8 @@ def test_frontend_joint_fit_improves_deployed_holdout_correction():
     target = spec.target
     expected = exact_gqa_attention(source, holdout)[:, 10:]
     actual = target(holdout)[0][:, 10:]
-    target.far_router.weight.zero_()
-    target.far_router.bias.fill_(-torch.inf)
+    target.recurrent_router.weight.zero_()
+    target.recurrent_router.bias.fill_(-torch.inf)
     local = target(holdout)[0][:, 10:]
     nmse = (actual - expected).square().sum() / (expected - local).square().sum()
     assert nmse.item() == pytest.approx(metrics["frontend_far_nmse_after"], rel=1e-5)
@@ -809,7 +819,7 @@ def test_gqa_frontend_preserves_exact_prefix_and_shared_projections():
     source.k_norm.weight.uniform_(-0.1, 0.1)
     hidden = torch.randn(3, 33, source.config.hidden_size)
     surgeon = GQA2RWKVSurgeon(frontend_kwargs={
-        "local_window": 16, "sink_tokens": 4, "qk_norm": True,
+        "sliding_window_size": 16, "attention_sink_size": 4, "qk_norm": True,
         "rope_config": source.config.to_dict(),
     })
     spec = surgeon.step0_load_architecture(source)
@@ -829,7 +839,7 @@ def test_gqa_frontend_preserves_exact_prefix_and_shared_projections():
     assert torch.equal(target.v_proj.weight, source.v_proj.weight)
     assert torch.equal(target.o_proj.weight, source.o_proj.weight)
     assert state.reports[0].metrics["frontend_far_fit_tokens"] > 0
-    assert target.far_router.weight.count_nonzero() > 0
+    assert target.recurrent_router.weight.count_nonzero() > 0
 
 
 @torch.no_grad()
@@ -838,21 +848,21 @@ def test_gqa_frontend_far_agqa_zero_init_and_rotary_keys():
     source = _gqa()
     hidden = torch.randn(3, 33, source.config.hidden_size)
     frontend = {
-        "local_window": 16, "sink_tokens": 4, "qk_norm": True,
+        "sliding_window_size": 16, "attention_sink_size": 4, "qk_norm": True,
         "rope_config": source.config.to_dict(),
     }
     baseline_surgeon = GQA2RWKVSurgeon(frontend_kwargs=frontend)
     baseline = baseline_surgeon.step0_load_architecture(source)
     baseline_surgeon.step1_math_init(source, baseline, hidden)
-    surgeon = GQA2RWKVSurgeon(frontend_kwargs=frontend | {"far_agqa_rank": 8})
+    surgeon = GQA2RWKVSurgeon(frontend_kwargs=frontend | {"recurrent_agqa_rank": 8})
     spec = surgeon.step0_load_architecture(source)
     target = spec.target
-    down_weights = (target.far_k_down.weight, target.far_v_down.weight)
-    up_weights = (target.far_k_up.weight, target.far_v_up.weight)
+    down_weights = (target.recurrent_k_down.weight, target.recurrent_v_down.weight)
+    up_weights = (target.recurrent_k_up.weight, target.recurrent_v_up.weight)
     initial_down = tuple(weight.clone() for weight in down_weights)
     mixed_target = surgeon.step0_load_architecture(_gqa().to(torch.bfloat16)).target
     assert mixed_target.k_proj.weight.dtype == torch.bfloat16
-    for name in ("far_k_down", "far_k_up", "far_v_down", "far_v_up"):
+    for name in ("recurrent_k_down", "recurrent_k_up", "recurrent_v_down", "recurrent_v_up"):
         assert mixed_target.get_parameter(f"{name}.weight").dtype == torch.float32
     for down, up in zip(down_weights, up_weights, strict=True):
         assert down.shape == (8, 256) and up.shape == (512, 8)
@@ -883,9 +893,9 @@ def test_gqa_frontend_far_agqa_zero_init_and_rotary_keys():
         weight.normal_(std=0.25)
     inputs, _, _, q, local_key, *_ = target._frontend_inputs(hidden, positions, None)
     key = target.k_norm(target.k_proj(hidden).unflatten(-1, (1, 256)))
-    key_increment = target.far_k_up(F.silu(target.far_k_down(key.flatten(-2)))).unflatten(
-        -1, (2, 256),
-    )
+    key_increment = target.recurrent_k_up(
+        F.silu(target.recurrent_k_down(key.flatten(-2))),
+    ).unflatten(-1, (2, 256))
     _, expected = apply_rotary_pos_emb(
         q, key.repeat_interleave(2, dim=-2) + key_increment,
         *target.rotary(hidden, positions), unsqueeze_dim=2,
@@ -893,7 +903,9 @@ def test_gqa_frontend_far_agqa_zero_init_and_rotary_keys():
     assert torch.equal(inputs[2], expected.flatten(-2))
     assert torch.equal(local_key, baseline.target._frontend_inputs(hidden, positions, None)[4])
     value = target.v_proj(hidden)
-    expected_value = value.repeat(1, 1, 2) + target.far_v_up(F.silu(target.far_v_down(value)))
+    expected_value = value.repeat(1, 1, 2) + target.recurrent_v_up(
+        F.silu(target.recurrent_v_down(value)),
+    )
     assert torch.equal(target._expand_value(value), expected_value)
 
     shifted_inputs, _, _, shifted_q, *_ = target._frontend_inputs(hidden, positions + 17, None)
@@ -1181,20 +1193,20 @@ def test_recall_probe_distinguishes_retrieval_from_a_collapsed_key():
 
 @torch.no_grad()
 def test_recall_probe_uses_far_query_and_write_gate():
-    target = HybridFrontendRwkvAttention(
+    target = HybridSwaRwkvAttention(
         RwkvConfig(hidden_size=64, head_size=64), 0,
-        far_q_rank=8, far_write_gate=True, far_shortcut=False,
+        recurrent_q_rank=8, recurrent_write_gate=True, recurrent_shortcut=False,
     )
     initialize_controls(target)
     target.r_proj.weight.copy_(torch.eye(64))
     target.k_proj.weight.copy_(torch.eye(64))
     assert evaluate_gqa_recall(target, (16,))["recall_16_hit_at_1"] == 1
-    target.far_write_gate.bias.fill_(-100)
+    target.recurrent_write_gate.bias.fill_(-100)
     assert evaluate_gqa_recall(target, (16,))["recall_16_hit_at_1"] == 0
-    target.far_write_gate.bias.zero_()
+    target.recurrent_write_gate.bias.zero_()
     # Reverse the read direction for the probe's head-zero code.
-    target.far_q_down[0, 3, 0] = 1
-    target.far_q_up[0, 0, 3] = -3
+    target.recurrent_q_down[0, 3, 0] = 1
+    target.recurrent_q_up[0, 0, 3] = -3
     assert evaluate_gqa_recall(target, (16,))["recall_16_hit_at_1"] == 0
 
 

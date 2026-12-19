@@ -1,135 +1,164 @@
-# Any2RWKV
+# any2rwkv
 
-Architecture surgery for converting sequence mixers to RWKV-7. The library uses the RWKV
-modules and recurrent cache from `transformers-rwkv` and the CUDA kernels from FlashRWKV2.
+[English](README.md) | [中文](README_zh.md)
 
-`any2rwkv.tmix` contains GDN, GQA, QSA, MLA and KDA surgeries. QSA composes a sparse-to-dense
-GQA surgery with the GQA-to-RWKV surgery. Separate packages cover channel mixing, vocabulary
-transplants and residual connections.
+## O(1)-Memory Hybrid RWKV-7
 
-A block surgeon loads the architecture and derives a weight contract in Step 0. Step 1 assigns
-mathematical initialization weights. Steps 2 and 3 train and remove transitional scaffolds.
-Step 4 aligns the complete decoder block using the preceding converted block's activations.
-Step 5 measures output error. Weight reports track which parameters were assigned and which
-scaffold parameters remain. MLA, KDA and uncalibrated SwiGLU conversions may report unresolved
-weights.
+**any2rwkv** converts the $O(n^2)$ full-attention layers of modern hybrid large language
+models (LLMs) into constant-memory hybrid RWKV-7 layers through weight initialization and
+lightweight knowledge distillation.
 
-## Qwen3.5 conversion
+For Qwen3.5 Dense and MoE models, the conversion freezes all native Gated DeltaNet
+linear-attention layers, MLP or sparse Mixture-of-Experts (MoE) blocks, layer
+normalization, token embeddings, and the language modeling head (`lm_head`).
+It trains the converted attention layers with zero LoRA adapters.
 
-The example supports Qwen3.5-2B, Qwen3.5-27B Dense and Qwen3.5-35B-A3B MoE. The PISA-RWKV7
-launcher converts full-attention layers and keeps the original GDN linear-attention layers
-and Qwen MLP or sparse MoE blocks.
+Each converted layer combines four components.
 
-The two-stage conversion uses bounded sliding-window attention (`W=1024, Sink=4`), per-KV-head
-dynamic salience slots (`M=384` for `2b` and `27b`, `M=1536` for `35b-a3b`), and Two-Bank RWKV-7
-for long-range recall.
+| Component | Function |
+| --- | --- |
+| **Attention Sink** | Retains the first 4 tokens to stabilize attention. |
+| **Sliding-Window Attention** | Applies exact softmax attention to the most recent $W=1024$ tokens. |
+| **Heavy-Hitter KV Cache** | Dynamically retains up to $M$ high-attention tokens per KV head evicted from the window ($M=384$ for 2B and 27B, $M=1536$ for 35B-A3B). |
+| **Dual-State RWKV-7** | Writes every remaining evicted token into a fixed-size RWKV-7 recurrent state and a positive kernel linear-attention state for long-range recall. |
 
-1. `step1_3` initializes the PISA-RWKV7 frontend with 4096-token calibration sequences.
-2. `aligned-8192-pisa` calibrates Bank-1 and aligns the far field using 8K Global KL with frozen
-   projections. The `final` symlink points to the aligned checkpoint.
+The number of cached keys and values is bounded by $4+W+M$ per KV head. Together with
+the fixed-size recurrent states, this gives $O(1)$ persistent inference memory with respect to
+sequence length and $O(n)$ sequence processing with fixed component sizes.
 
-The verified conversions finish in under 30 minutes on 8 RTX PRO 6000 GPUs. Use
-`--stage all|step1_3|far` to select the full conversion (default) or either stage, and
-`--salience-slots <N>` to override the model-specific slot count.
+## Published Checkpoints and Benchmarks
 
-```sh
-uv sync
-examples/qwen3_5/scripts/convert_qwen35.sh \
-  --model 27b \
-  --source ~/Weights/Qwen/Qwen3.5-27B \
-  --output ~/Weights/Qwen/Qwen3.5-27B-pisa-rwkv7 \
-  --train-tokens ~/Datasets/any2rwkv/thinking-8192/train_8192.bin \
-  --val-tokens ~/Datasets/any2rwkv/thinking-8192/val_8192.bin
-```
+Download converted checkpoints from [rwkv-rs/qwen2rwkv](https://huggingface.co/rwkv-rs/qwen2rwkv).
+The repository provides Qwen3.5-2B, Qwen3.5-27B (Dense), and Qwen3.5-35B-A3B (MoE).
 
-The Python CLI also supports direct initialization and full layerwise conversion.
+All six benchmarks use **lm-eval 0.4.13** and cover 28,557 questions, with matched
+zero-shot settings for the original and converted models.
 
-```sh
-uv run --no-sync python -m examples.qwen3_5.convert Qwen/Qwen3.5-2B outputs/qwen35-rwkv --mode init_only
-uv run --no-sync python -m examples.qwen3_5.convert Qwen/Qwen3.5-27B outputs/qwen35-27b-rwkv \
-  --mode full --offload-source-layers
-```
-
-- `audit` writes per-layer component measurements to `surgery_report.json`.
-- `init_only` fits and exports the scaffold-free initialization.
-- `full` runs homotopy and blockwise distillation. Supply `--calibration-tokens` with an
-  `input_ids` tensor in safetensors format, or use the default Nemotron Agentic and Math packing.
-- `--offload-source-layers` stages one decoder layer at a time on the compute device and uses a
-  disk-backed hidden-state and first-layer-value cache during full conversion.
-
-Load a converted checkpoint with `Qwen35RWKVForCausalLM.from_pretrained` from
-`examples.qwen3_5.modeling`. Importing that module also registers the checkpoint type with
-`AutoConfig` and `AutoModelForCausalLM`.
-
-## Evaluation
-
-The evaluation launcher runs the full MMLU, MMLU-Pro, GSM8K, MATH-500, HumanEval, and MBPP
-suites through lm-eval 0.4.13. Multiple-choice suites, including optional C-Eval in the Python
-CLI, always use non-thinking loglikelihood. Code suites (HumanEval, MBPP) use non-thinking chat
-(up to 2048 new tokens, greedy) to stay compatible with lm-eval's instruct `gen_prefix`. Reasoning
-suites (GSM8K, MATH-500) default to Thinking mode (`--thinking`) with a 20480-token context, up to
-16384 new tokens, native reasoning-trace removal, and
-`do_sample=True,temperature=0.6,top_p=0.95,top_k=20,repetition_penalty=1.05`.
-Pass `--chat` or `--no-thinking` for non-thinking chat across all generative suites (8192-token
-context, up to 2048 new tokens).
-
-```sh
-uv sync --group eval
-uv run --no-sync uv pip install 'lm-eval[math]==0.4.13'
-examples/qwen3_5/scripts/eval_qwen35.sh \
-  --model 27b \
-  --source ~/Weights/Qwen/Qwen3.5-27B \
-  --converted ~/Weights/Qwen/Qwen3.5-27B-pisa-rwkv7/final \
-  --output ~/Weights/Qwen/Qwen3.5-27B-pisa-rwkv7/eval-full-thinking \
-  --suites all
-```
-
-Use `--suites math`, `--suites mc-code`, or a comma-separated list of suite names to select
-benchmarks. Use `--samples N` for a fixed-size subset, `--source-only` to save a reference report, and
-`--source-report` to reuse that report. The Python CLI also accepts individual lm-eval tasks and
-computes sliding-window NLL, bits per byte, and compression rate on Uncheatable Eval data.
-
-```sh
-uv run --no-sync python -m examples.qwen3_5.eval Qwen/Qwen3.5-2B outputs/qwen35-rwkv outputs/eval \
-  --tasks hellaswag --limit 100 --uncheatable /path/to/benchmark.jsonl
-```
-
-Pass `--uncheatable` without a path to use the checkout under
-`~/Projects/MachineLearning/uncheatable-eval`. The comparison writes
-`eval_comparison.json` and `eval_comparison.md`.
-
-## Published Checkpoints (`rwkv-rs/qwen2rwkv`)
-
-The Qwen3.5 PISA-RWKV7 checkpoints combine native GDN, bounded sliding-window attention
-(`W=1024, Sink=4`), dynamic salience slots and Two-Bank RWKV-7, with frozen
-GDN/Cmix/norms/embed/`lm_head` and no LoRA. Checkpoints are published at
-[huggingface.co/rwkv-rs/qwen2rwkv](https://huggingface.co/rwkv-rs/qwen2rwkv).
-
-The full six-benchmark evaluations use lm-eval 0.4.13, cover all 28,557 questions, and have
-100% matched source and converted settings (`chat_num_fewshot=0`).
-
-- MMLU and MMLU-Pro use non-thinking `loglikelihood`.
-- HumanEval and MBPP use 0-shot non-thinking chat (`max_gen_toks=2048`).
-- GSM8K uses 0-shot Thinking mode with a 16K generation budget for all three models.
-- MATH-500 uses 0-shot Thinking mode with a 16K generation budget for 2B and 27B,
+- **MMLU / MMLU-Pro** use non-thinking log-likelihood.
+- **HumanEval / MBPP** use non-thinking chat with up to 2,048 generated tokens
+  (`max_gen_toks=2048`).
+- **GSM8K** uses Thinking mode with a 16K generation budget for all three models.
+- **MATH-500** uses Thinking mode with a 16K generation budget for 2B and 27B,
   and the official Qwen3.5 32K generation budget for 35B-A3B.
 
-Benchmark cells show source → converted accuracy, with relative accuracy loss in parentheses.
-Macro average differences are reported in percentage points (converted minus source).
+Each benchmark reports original → converted accuracy, with relative accuracy loss in
+parentheses. Macro average changes are in percentage points (converted minus original).
 
-| Model (`subfolder`) | Salience slots (M) | Time (8× PRO 6000) | MMLU | MMLU-Pro | GSM8K (16K Think) | MATH-500 (Think) | HumanEval | MBPP | Macro Avg (Δ) |
+| Model (checkpoint subfolder) | Heavy-hitter slots (M) | Conversion time (8× RTX PRO 6000) | MMLU | MMLU-Pro | GSM8K (16K Think) | MATH-500 (Think) | HumanEval | MBPP | Macro Avg (Δ) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Qwen3.5-2B` | 384 | ~26m | 59.36 → **59.25%** (+0.19%) | 31.18 → **31.18%** (0.00%) | 82.11 → **82.34%** (-0.28%) | 62.40 → **63.00%** (-0.96%) | 49.39 → **49.39%** (0.00%) | 43.80 → **43.40%** (+0.91%) | 54.71 → **54.76%** (+0.05 pp) |
 | `Qwen3.5-27B` | 384 | ~28m 40s | 84.43 → **84.47%** (-0.04%) | 65.95 → **65.95%** (0.00%) | 87.57 → **87.72%** (-0.17%) | 78.20 → **74.40%** (+4.86%) | 97.56 → **96.34%** (+1.25%) | 83.20 → **83.60%** (-0.48%) | 82.82 → **82.08%** (-0.74 pp) |
 | `Qwen3.5-35B-A3B` | 1536 | 27m 33s | 82.82 → **82.73%** (+0.11%) | 62.09 → **62.03%** (+0.11%) | 87.79 → **87.72%** (+0.09%) | 85.00 → **81.20%** (+4.47%) | 95.12 → **93.90%** (+1.28%) | 79.20 → **79.20%** (0.00%) | 82.00 → **81.13%** (-0.87 pp) |
 
-### RWKV-7 long-range recall ablation
+### Long-Context Recurrent Memory Ablation
 
-Validation KL with the RWKV-7 far field disabled (FAR OFF) and enabled (FAR ON), on
-`val_8192` (32 sequences).
+Teacher–student KL divergence on 32 held-out 8K-token sequences, measured over the
+full sequence and the final 2K tokens. Enabling recurrent memory reduces KL divergence
+across all three models.
 
-| Model | FAR OFF (all / q4) | FAR ON (all / q4) | KL change (all / q4) |
+| Model | Recurrent state disabled (full 8K / final 2K) | Recurrent state enabled (full 8K / final 2K) | Relative KL change |
 | --- | ---: | ---: | ---: |
-| `Qwen3.5-2B` | 0.08613 / 0.15908 | 0.05091 / 0.09133 | -40.9% / -42.6% |
-| `Qwen3.5-27B` | 0.68729 / 1.20881 | 0.35207 / 0.59017 | -48.8% / -51.2% |
-| `Qwen3.5-35B-A3B` | 0.17808 / 0.32414 | 0.12740 / 0.22599 | -28.5% / -30.3% |
+| `Qwen3.5-2B` | 0.08613 / 0.15908 | **0.05091 / 0.09133** | **-40.9% / -42.6%** |
+| `Qwen3.5-27B` | 0.68729 / 1.20881 | **0.35207 / 0.59017** | **-48.8% / -51.2%** |
+| `Qwen3.5-35B-A3B` | 0.17808 / 0.32414 | **0.12740 / 0.22599** | **-28.5% / -30.3%** |
+
+## Quickstart
+
+### Installation
+
+From the repository root, install the dependencies with uv. The project uses the
+[Transformers RWKV fork](https://github.com/rwkv-rs/transformers-rwkv) and
+[FlashRWKV2](https://github.com/rwkv-rs/FlashRWKV2) CUDA kernels.
+
+```bash
+uv sync
+```
+
+### Load a converted model
+
+Run the following example in the project environment (`uv run python`).
+
+```python
+from transformers import AutoTokenizer
+
+from examples.qwen3_5.modeling import Qwen35RWKVForCausalLM, apply_mixed_precision
+
+repo_id = "rwkv-rs/qwen2rwkv"
+subfolder = "Qwen3.5-2B"
+
+tokenizer = AutoTokenizer.from_pretrained(repo_id, subfolder=subfolder)
+model = Qwen35RWKVForCausalLM.from_pretrained(
+    repo_id, subfolder=subfolder, dtype=None, device_map={"": "cuda:0"},
+)
+apply_mixed_precision(model)
+model.eval()
+
+messages = [{"role": "user", "content": "Explain recurrent linear attention."}]
+inputs = tokenizer.apply_chat_template(
+    messages, tokenize=True, add_generation_prompt=True,
+    enable_thinking=False, return_dict=True, return_tensors="pt",
+).to(model.device)
+outputs = model.generate(**inputs, max_new_tokens=256)
+print(tokenizer.decode(outputs[0, inputs.input_ids.shape[1]:], skip_special_tokens=True))
+```
+
+### Convert Qwen3.5 in under 30 minutes
+
+The published conversions completed in under 30 minutes on 8 RTX PRO 6000 GPUs.
+Prepare a local source checkpoint and separate training and validation token packs.
+
+```bash
+examples/qwen3_5/scripts/convert_qwen35.sh \
+  --model 27b \
+  --source "<source_model_dir>" \
+  --output "<output_dir>" \
+  --train-tokens "<train_tokens.bin>" \
+  --val-tokens "<val_tokens.bin>"
+```
+
+Conversion has two stages.
+
+1. **Initialization** (`init`) transfers attention weights and initializes the recurrent
+   state using 4K-token calibration sequences, writing the checkpoint to `<output_dir>/init`.
+2. **Distillation** (`distill`) calibrates the kernel state and aligns the converted
+   model to the source using KL-divergence-based knowledge distillation on 8K-token
+   sequences, with native attention projections frozen. The checkpoint is saved to
+   `<output_dir>/distill-8k`, and `<output_dir>/final` links to it.
+
+Select the model with `--model 2b|27b|35b-a3b`. Both stages run by default
+(`--stage all`). Use `--stage init` or `--stage distill` to run an individual stage,
+and `--from <checkpoint_dir>` to resume distillation from another initialized checkpoint.
+Use `--heavy-hitter-slots <N>` to override the per-KV-head cache capacity and
+`--nproc <N>` to specify the GPU count.
+
+Token packs contain token IDs produced by the source model's tokenizer. Binary
+packs store row-major little-endian unsigned 32-bit IDs with a same-stem JSON file
+containing the integer `rows` and `context` fields and `"dtype": "<u4"`.
+Use 8,192-token rows for distillation. PyTorch and safetensors token packs with
+an `input_ids` tensor are also supported.
+
+### Evaluate with lm-eval 0.4.13
+
+```bash
+uv sync --group eval
+uv pip install 'lm-eval[math]==0.4.13'
+
+examples/qwen3_5/scripts/eval_qwen35.sh \
+  --model 27b \
+  --source "<source_model_dir>" \
+  --converted "<output_dir>/final" \
+  --output "<eval_output_dir>" \
+  --suites all --thinking
+```
+
+Use `--suites all|math|mc-code` or a comma-separated list of benchmark names.
+`--thinking` (default) uses a 16K generation budget for reasoning, while `--chat`
+uses non-thinking chat with a 2K budget. Multiple-choice tasks always use
+non-thinking log-likelihood, and code tasks use non-thinking chat with a 2K budget.
+To reproduce the 35B-A3B benchmark protocol, evaluate GSM8K and the other suites
+with their default budgets, and run `--suites MATH-500 --context-length 36864
+--max-gen-toks 32768 --thinking` separately.
+
+The launcher compares the source and converted models using identical evaluation
+settings. Use `--source-only` to generate a source report and `--source-report`
+to reuse it in a later comparison.
