@@ -1,0 +1,658 @@
+"""Supplemental Qwen3.5 evaluation and static decode cache measurements.
+
+On an unmasked eight-GPU host the default assignments are 0-3, 4 and 5-7:
+
+  timeout 24h .venv/bin/python -m paper.experiments.run_supplemental_suite --task 64k --gpus 4
+  timeout 24h .venv/bin/python -m paper.experiments.run_supplemental_suite --task systems --gpus 1
+  timeout 24h .venv/bin/python -m paper.experiments.run_supplemental_suite --task mass --gpus 3
+
+Set CUDA_VISIBLE_DEVICES to choose a different assignment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import json
+import math
+import sys
+from contextlib import ExitStack
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import torch
+import torch.multiprocessing as mp
+import torch.nn.functional as F
+from safetensors.torch import load_file
+from transformers import AutoTokenizer
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from any2rwkv.tmix.micro_dplr import MicroHeadDPLR
+from paper.experiments import run_2b_fp16_suite as fp16
+from paper.experiments.check_read import load_teacher
+from paper.experiments.group_data import evictions, projections, retain
+from paper.experiments.interventions import dense_far
+from paper.experiments.sample import records
+from paper.experiments.study import cache_bytes, divergences
+
+PAPER = Path(__file__).resolve().parents[1]
+SEED, DRAWS = fp16.SEED, fp16.DRAWS
+SINKS, WINDOW, SLOTS = 4, 1024, 384
+START = SINKS + WINDOW + SLOTS
+LENGTH = 65_536
+SEGMENTS = {**fp16.SEGMENTS, "32-64K": (32768, LENGTH)}
+RAW, CAP = "micro-ortho", "micro-ortho-clamp"
+MODES = {
+    "64k": ("keep-384", "keep-415", RAW, CAP),
+    "mass": ("keep-384", "learned_gate", "exact_mass_m", "exact_content_F"),
+}
+PAIRS = {
+    "64k": ((CAP, "keep-415"), (CAP, RAW), (RAW, "keep-415"), (CAP, "keep-384")),
+    "mass": (("exact_mass_m", "learned_gate"), ("exact_content_F", "learned_gate"),
+             ("learned_gate", "keep-384")),
+}
+OUTPUTS = {
+    "64k": "v2_2b_64k_fp16.json",
+    "systems": "v2_systems_concurrency.json",
+    "mass": "v2_2b_mass_control.json",
+}
+DEVICES = {"64k": (0, 1, 2, 3), "systems": (4,), "mass": (5, 6, 7)}
+
+
+def papers(args):
+    heldout = json.loads((args.data_dir / "heldout.json").read_text())
+    long_docs = json.loads((args.data_dir / "long.json").read_text())
+    if len(long_docs) < 6:
+        raise ValueError("Expected six development rows in long.json")
+    exclude = {r["row"] for r in heldout + long_docs[:6]}
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    docs = []
+    seen = set()
+    for row, record in enumerate(records(args.parquet, ["category", "untruncated_content"])):
+        category, text = record["category"], record["untruncated_content"]
+        if row in exclude or not (category or "").startswith("arxiv_") or not text:
+            continue
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        if len(ids) < LENGTH:
+            continue
+        tokens = np.asarray(ids[:LENGTH], dtype="<u4")
+        digest = hashlib.sha256(tokens).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        meta = dict(index=len(docs), source=category, row=row, category=category,
+                    digest=digest, orig_tokens=len(ids))
+        docs.append((meta, tokens))
+        print(f"Selected 64K paper {len(docs)} from row {row} ({len(ids)} tokens)", flush=True)
+        if len(docs) == 16:
+            break
+    if not docs:
+        raise ValueError(f"No eligible 64K papers in {args.parquet}")
+    if len(docs) < 12:
+        print(f"Found {len(docs)} eligible papers, below target 12. Using all.", flush=True)
+    return docs
+
+
+def heldout_documents(data_dir):
+    meta = json.loads((data_dir / "heldout.json").read_text())
+    data = np.load(data_dir / "heldout.npy", mmap_mode="r")
+    if data.shape != (len(meta), 8192) or len(meta) < 64:
+        raise ValueError(f"Unexpected heldout shape {data.shape} or metadata count {len(meta)}")
+    if sum(r["source"] == "math" for r in meta[32:64]) != 16:
+        raise ValueError("Expected 16 math and 16 papers/code documents in heldout[32:64]")
+    docs = []
+    for i in range(32, 64):
+        tokens = np.asarray(data[i], dtype="<u4")
+        if hashlib.sha256(tokens).hexdigest() != meta[i]["digest"]:
+            raise ValueError(f"Token digest mismatch for heldout[{i}]")
+        docs.append((dict(index=i, **meta[i]), tokens))
+    return docs
+
+
+def load_micro(directory, config, device):
+    nets = {}
+    for i, kind in enumerate(config.layer_types):
+        if kind == "full_attention":
+            net = MicroHeadDPLR(groups=config.num_key_value_heads, heads=config.num_attention_heads,
+                                width=config.head_dim, gamma_cap=1.0)
+            net.load_state_dict(load_file(directory / f"{i}.safetensors"))
+            nets[RAW, i] = net.requires_grad_(False).eval().to(device)
+    return nets
+
+
+def mass_attention(layer, net, mode, *, hidden_states, position_embeddings, **kwargs):
+    q, k, v, output_gate = projections(layer, hidden_states, position_embeddings)
+    local, logz, trace, geometry, start = retain(q, k, v, SLOTS, WINDOW, SINKS)
+    key, value = evictions(k, v, trace, start)
+    query, z, retained = q[0, start:], logz[0, start:], local[0, start:]
+    positions = torch.arange(start, q.size(1), device=q.device)
+    info = SimpleNamespace(log_z=logz, trace=trace)
+    mass, far = dense_far(geometry, (None, None, None, q, k, v, info), positions)
+    effective = net.effective_gates
+
+    def substitute(query, z, counts, read, local_blocks):
+        if mode == "exact_mass_m":
+            # A single dense mass per query head broadcasts over its four value blocks.
+            return mass[0, ..., None]
+        assert mode == "exact_content_F"
+        # Reliability depends on the rounded read. Evaluate it before substituting F
+        # in the transient read buffer used by sequential_blend's final interpolation.
+        gate = effective(query, z, counts, read, local_blocks)
+        read.copy_(far[0].view_as(read))
+        return gate
+
+    with patch.object(net, "effective_gates", substitute):
+        tail, state = net.sequential_blend(key, value, query, z, retained,
+                                           state_dtype=torch.float16)
+    assert state.dtype == torch.float16 and state.nbytes == 65_536
+    if not torch.isfinite(tail).all().item() or not torch.isfinite(state).all().item():
+        raise FloatingPointError(f"Nonfinite {mode} at layer {layer.layer_idx}")
+    local[0, start:] = tail
+    return layer.o_proj((local * output_gate.float()).flatten(2).to(hidden_states)), None
+
+
+def policy_forward(model, nets, tokens, task, mode):
+    if task == "64k":
+        # Extend both the suite's effective-gate and per-write FP16 observers. Each
+        # GPU worker runs one document at a time, with absolute query coordinates.
+        with patch.dict(fp16.SEGMENTS, SEGMENTS):
+            output, stats = fp16.policy_forward(model, nets, tokens, mode, long=True)
+        if mode in (RAW, CAP):
+            assert stats["state_bytes"] == 65_536
+        return output, stats
+
+    if mode in ("keep-384", "learned_gate"):
+        name = RAW if mode == "learned_gate" else mode
+        output, stats = fp16.policy_forward(model, nets, tokens, name)
+        if output is None:
+            raise FloatingPointError(f"Nonfinite {mode} at layer {stats['first_nonfinite_layer']}")
+        return output, dict(state_bytes=stats["state_bytes"])
+    with ExitStack() as stack:
+        for i in fp16.ALL_LAYERS:
+            layer = model.model.layers[i].self_attn
+            forward = partial(mass_attention, layer, nets[RAW, i], mode)
+            stack.enter_context(patch.object(layer, "forward", forward))
+        output = model.model(input_ids=tokens, use_cache=False).last_hidden_state
+    return output, dict(state_bytes=65_536)
+
+
+def segment_kls(blocks):
+    assert len(blocks) == 16
+    return {name: float(np.mean(blocks[a // 4096:b // 4096]))
+            for name, (a, b) in SEGMENTS.items()}
+
+
+def evaluate_document(model, nets, tokens, task, meta):
+    logits = {}
+
+    def teacher_head(block):
+        # divergences projects 512-token views and returns 4096-token KL means.
+        offset = block.storage_offset()
+        if offset not in logits:
+            logits[offset] = model.lm_head(block)
+            assert logits[offset].dtype == torch.bfloat16
+        return logits[offset]
+
+    teacher = SimpleNamespace(lm_head=teacher_head)
+    rows = []
+    try:
+        hidden = model.model(input_ids=tokens, use_cache=False).last_hidden_state
+        labels = tokens.roll(-1, dims=1)
+        for mode in MODES[task]:
+            target, stats = policy_forward(model, nets, tokens, task, mode)
+            if target is None:
+                scores = dict(kl=None, nll=None, prefix=None, tail=None,
+                              teacher_nll=rows[0]["teacher_nll"],
+                              seg_kls=dict.fromkeys(SEGMENTS))
+            else:
+                scores = divergences(teacher, model, hidden, target, labels)
+                del target
+                if rows:
+                    assert scores["teacher_nll"] == rows[0]["teacher_nll"]
+                blocks = scores.pop("segments")
+                if task == "64k":
+                    scores["seg_kls"] = segment_kls(blocks)
+                if not all(math.isfinite(scores[k]) for k in ("kl", "nll", "teacher_nll")):
+                    raise FloatingPointError(f"Nonfinite scores for {meta['index']=}, {mode=}")
+            rows.append(dict(**meta, mode=mode, **scores, **stats))
+        del hidden
+        return rows
+    finally:
+        logits.clear()
+        torch.cuda.empty_cache()
+
+
+def score_summary(task, scores, indices, draws, segment=None):
+    metrics = ("kl",) if segment else ("kl", "nll", "teacher_nll", "prefix", "tail")
+    values, means, paired = {}, {}, {}
+    for mode in MODES[task]:
+        sample = [scores[i, mode] for i in indices]
+        means[mode] = {}
+        for metric in metrics:
+            x = np.array([r["seg_kls"][segment] if segment else r[metric] for r in sample],
+                         dtype=float)
+            values[mode, metric] = x
+            means[mode][metric] = fp16.bootstrap(x, draws)
+    for mode, control in PAIRS[task]:
+        pair = {}
+        for metric in ("kl",) if segment else ("kl", "nll"):
+            diff = values[mode, metric] - values[control, metric]
+            pair[metric] = dict(**fp16.bootstrap(diff, draws), wins=int((diff < 0).sum()),
+                                losses=int((diff > 0).sum()), ties=int((diff == 0).sum()))
+        paired.setdefault(mode, {})[control] = pair
+    return dict(n=len(indices), means=means, paired=paired)
+
+
+def document_result(task, docs, rows):
+    order = MODES[task]
+    rows.sort(key=lambda r: (r["index"], order.index(r["mode"])))
+    indices = [meta["index"] for meta, _ in docs]
+    scores = {(r["index"], r["mode"]): r for r in rows}
+    assert len(scores) == len(rows) == len(indices) * len(order)
+    draws = {}
+    groups = dict(all=indices)
+    if task == "mass":
+        groups["math"] = [i for i in indices if scores[i, "keep-384"]["source"] == "math"]
+        groups["other"] = [i for i in indices if scores[i, "keep-384"]["source"] != "math"]
+    summary = {name: dict(full=score_summary(task, scores, ids, draws))
+               for name, ids in groups.items()}
+    result = dict(task=task, seed=SEED, gamma_cap=1.0, state_dtype="float16",
+                  sinks=SINKS, window=WINDOW, slots=SLOTS, rows=rows, summary=summary,
+                  bootstrap=dict(draws=DRAWS, seed=SEED, unit="document",
+                                 difference="mode minus control", interval="percentile 95%"))
+    if task == "64k":
+        result["clamp_counts"] = fp16.CAP
+        result["trajectory_measurement"] = (
+            "Post-eviction queries by absolute position. Per-layer means over heads and "
+            "blocks, maximum absolute finite FP16 write and count of nonfinite elements."
+        )
+        group = summary["all"]
+        group["segments"] = {s: score_summary(task, scores, indices, draws, s) for s in SEGMENTS}
+        with patch.dict(fp16.SEGMENTS, SEGMENTS):
+            group["trajectory"] = fp16.trajectory_summary(scores, indices)
+        group["state"] = {}
+        for mode in (RAW, CAP):
+            sample = [scores[i, mode] for i in indices]
+            group["state"][mode] = dict(state_bytes=sample[0]["state_bytes"],
+                                        nonfinite_docs=sum(r["nonfinite"] for r in sample),
+                                        **fp16.combine_states(sample))
+    return result
+
+
+@torch.no_grad()
+def worker(rank, args, docs, shards):
+    device = torch.device("cuda", args.devices[rank])
+    torch.cuda.set_device(device)
+    torch.manual_seed(SEED)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model = load_teacher(args.model, device).requires_grad_(False).eval()
+    nets = load_micro(args.ckpt_dir / RAW, model.config.get_text_config(), device)
+    assert [i for _, i in nets] == fp16.ALL_LAYERS
+    rows = []
+    for meta, ids in docs[rank::args.gpus]:
+        tokens = torch.tensor(ids.astype(np.int64)[None], device=device)
+        rows.extend(evaluate_document(model, nets, tokens, args.task, meta))
+        print(f"[rank {rank}] {args.task} document {meta['index']} complete", flush=True)
+    shards[rank] = rows
+
+
+# Static cache accounting. Each component is one contiguous tensor with axes
+# [layer, request, ...]. The cursor belongs to a request in each converted layer.
+CONTEXTS = (8192, 32768, 65536, 131072)
+PROBE_LENGTHS = (32768, 131072)
+HEADROOM = 4 << 30
+
+
+@dataclass(frozen=True)
+class Component:
+    layers: int
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+
+    @property
+    def nbytes(self):
+        return self.layers * math.prod(self.shape) * self.dtype.itemsize
+
+    def allocate(self, batch, *, one_layer=False):
+        return torch.empty(1 if one_layer else self.layers, batch, *self.shape,
+                           dtype=self.dtype, device="cuda")
+
+
+def gqa_layout(cfg, length, blockwise):
+    layers = cfg.layer_types.count("full_attention")
+    groups, width = cfg.num_key_value_heads, cfg.head_dim
+    kv = Component(layers, (groups, START if blockwise else length, width), torch.bfloat16)
+    layout = dict(keys=kv, values=kv)
+    if blockwise:
+        layout.update(priority=Component(layers, (groups, WINDOW + SLOTS), torch.float32),
+                      cursor=Component(layers, (), torch.int64),
+                      state=Component(layers, (groups, 4, 64, width // 4), torch.float16))
+        assert layout["state"].nbytes // layers == groups * 32768
+    return layout
+
+
+def native_cache(model, cfg):
+    """Read native cache dtypes from the installed Qwen kernels, including GDN."""
+    full = [i for i, t in enumerate(cfg.layer_types) if t == "full_attention"]
+    linear = [i for i, t in enumerate(cfg.layer_types) if t == "linear_attention"]
+    assert len(full) + len(linear) == cfg.num_hidden_layers
+    token = torch.zeros((1, 1), device=model.device, dtype=torch.long)
+    cache = model.model(input_ids=token, use_cache=True).cache
+    measured = cache_bytes(cache, full)
+    channels = (2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim
+                + cfg.linear_num_value_heads * cfg.linear_value_head_dim)
+    conv = Component(len(linear), (channels, cfg.linear_conv_kernel_dim),
+                     cache.get_conv_state(linear[0]).dtype)
+    recurrent = Component(len(linear), (cfg.linear_num_value_heads, cfg.linear_key_head_dim,
+                                        cfg.linear_value_head_dim),
+                          cache.get_recurrent_state(linear[0]).dtype)
+    for i in linear:
+        for x, component in ((cache.get_conv_state(i), conv),
+                             (cache.get_recurrent_state(i), recurrent)):
+            assert x.shape == (1, *component.shape) and x.dtype == component.dtype
+    for i in full:
+        for x in (cache.layers[i].keys, cache.layers[i].values):
+            assert x.shape == (1, cfg.num_key_value_heads, 1, cfg.head_dim)
+            assert x.dtype == torch.bfloat16
+    assert measured["backbone"] == conv.nbytes + recurrent.nbytes
+    assert measured["attention"] == sum(c.nbytes for c in gqa_layout(cfg, 1, False).values())
+    return dict(conv=conv, recurrent=recurrent), measured
+
+
+def update_micro(net, state, key, value, q, logz, local, counts):
+    """One independent write/read per batch row. Only the projection axes share work."""
+    batch = len(q)
+    u, eta, log_w, delta = (x.transpose(0, 1) for x in net.writes(key.transpose(0, 1)))
+    v = value.float().reshape(batch, net.groups * net.blocks, net.dv)
+    decayed = log_w.exp().unsqueeze(-1) * state.flatten(1, 2).float()
+    pred = u.unsqueeze(-2) @ decayed
+    write = eta * u
+    nxt = decayed + write.unsqueeze(-1) * v.unsqueeze(-2) - (write + delta).unsqueeze(-1) * pred
+    state.copy_(nxt.view_as(state))
+    # Read after rounding the updated matrices into persistent FP16 storage.
+    r = net.reads(q).permute(2, 0, 1, 3, 4)
+    read = (r @ state.float()).transpose(2, 3).flatten(1, 2)
+    local = local.unflatten(-1, (net.blocks, net.dv))
+    gate = net.effective_gates(q, logz, counts, read, local)
+    return (local + gate[..., None] * (read - local)).flatten(2)
+
+
+def blockwise_step(net, cache, q, k, v):
+    """Batched compact.step on a saturated cache with one eviction per KV group."""
+    keys, values = cache["keys"], cache["values"]
+    priority, cursor = cache["priority"], cache["cursor"]
+    slot = (cursor % WINDOW)[:, None, None].expand(-1, net.groups, 1)
+    minimum, index = priority[..., WINDOW:].min(-1, keepdim=True)
+    incoming = priority.gather(2, slot)
+    take = incoming > minimum
+    priority.scatter_(2, index + WINDOW, torch.where(take, incoming, minimum))
+    ring = (slot + SINKS).unsqueeze(-1).expand(-1, -1, -1, net.width)
+    bank = (index + WINDOW + SINKS).unsqueeze(-1).expand_as(ring)
+    outgoing = []
+    for x, new in ((keys, k), (values, v)):
+        old, candidate = x.gather(2, bank), x.gather(2, ring)
+        outgoing.append(torch.where(take[..., None], old, candidate).squeeze(2))
+        x.scatter_(2, bank, torch.where(take[..., None], candidate, old))
+        x.scatter_(2, ring, new.transpose(1, 2))
+
+    # As in HybridSwaRwkvAttention._local_attention_step, accumulate in FP32
+    # without allocating an FP32 copy of the entire cache at the capacity limit.
+    query = q.reshape(len(q) * net.groups, net.heads // net.groups, net.width)
+    scores = torch.bmm(query, keys.flatten(0, 1).mT, out_dtype=torch.float32) * net.width**-0.5
+    delta = scores[..., :SINKS + WINDOW].softmax(-1)[..., SINKS:].sum(1)
+    priority[..., :WINDOW].add_(delta.view_as(priority[..., :WINDOW])).scatter_(2, slot, 0.0)
+    cursor.add_(1)
+    probs = scores.softmax(-1)
+    high = probs.bfloat16()
+    pair = torch.cat((high, (probs - high).bfloat16()), dim=1)
+    hi, lo = torch.bmm(pair, values.flatten(0, 1), out_dtype=torch.float32).chunk(2, dim=1)
+    local = (hi + lo).reshape(len(q), net.heads, net.width)
+    logz = scores.logsumexp(-1).view(len(q), net.heads)
+    return update_micro(net, cache["state"], *outgoing, q[:, 0], logz, local, cursor - START)
+
+
+def decode_step(layer, net, cache, hidden, rotary):
+    q, k, v, gate = projections(layer, hidden, rotary)
+    if net is None:
+        keys, values = cache["keys"], cache["values"]
+        keys[:, :, -1:] = k.transpose(1, 2)
+        values[:, :, -1:] = v.transpose(1, 2)
+        # One decode query per head can attend to the entire cache. Treat each
+        # group as an independent SDPA batch to avoid materializing repeated KV.
+        batch, groups, _, width = keys.shape
+        query = q.reshape(batch * groups, 1, -1, width)
+        output = F.scaled_dot_product_attention(
+            query, keys.flatten(0, 1)[:, None], values.flatten(0, 1)[:, None],
+        ).reshape_as(q)
+    else:
+        output = blockwise_step(net, cache, q, k, v)[:, None]
+    return layer.o_proj((output * gate.float()).flatten(2).to(hidden))
+
+
+def run_layer(model, net, tensors, length, *, timing=False):
+    """Exercise one GQA layer with synthetic, populated KV and real projection weights."""
+    cache = {name: x[0] for name, x in tensors.items() if name not in ("conv", "recurrent")}
+    batch = len(cache["keys"])
+    cache["keys"].normal_()
+    cache["values"].normal_()
+    if net is not None:
+        cache["state"].normal_(std=0.01)
+        cache["priority"].uniform_()
+        cache["cursor"].fill_(length - 1)
+    cfg = model.config.get_text_config()
+    layer = model.model.layers[cfg.layer_types.index("full_attention")].self_attn
+    hidden = torch.randn(batch, 1, cfg.hidden_size, dtype=torch.bfloat16, device=model.device)
+    pos = torch.full((batch, 1), length - 1, dtype=torch.long, device=model.device)
+    rotary = model.model.rotary_emb(hidden, pos)
+    step = partial(decode_step, layer, net, cache, hidden, rotary)
+    output = step()
+    if not torch.isfinite(output).all().item():
+        raise FloatingPointError(f"Nonfinite decode at {length=}, {batch=}")
+    if not timing:
+        return
+    for _ in range(3):
+        step()
+    start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(10):
+        step()
+    stop.record()
+    stop.synchronize()
+    ms = start.elapsed_time(stop) / 10
+    return dict(ms_per_step=ms, tokens_per_second=1000 * batch / ms)
+
+
+def probe(model, net, layout, length, batch, *, decode=False, timing=False):
+    """Keep all cache components live through the step. Timing isolates just one layer."""
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    baseline = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    result = dict(batch=batch, baseline_bytes=baseline)
+    stage = "allocation"
+    try:
+        tensors = {k: c.allocate(batch, one_layer=timing) for k, c in layout.items()}
+        allocated = torch.cuda.memory_allocated() - baseline
+        payload = {k: x.untyped_storage().nbytes() for k, x in tensors.items()}
+        for k, spec in layout.items():
+            assert payload[k] == batch * spec.nbytes // (spec.layers if timing else 1)
+        assert allocated >= sum(payload.values())
+        result.update(allocated_bytes=allocated, storage_bytes=payload)
+        if decode or timing:
+            stage = "decode"
+            latency = run_layer(model, net, tensors, length, timing=timing)
+            torch.cuda.synchronize()
+            result["decode_ok"] = True
+            if timing:
+                result.update(latency)
+        result["status"] = "ok"
+    except torch.cuda.OutOfMemoryError as exc:
+        result.update(status="oom", stage=stage, message=str(exc))
+    result["peak_bytes_above_baseline"] = torch.cuda.max_memory_allocated() - baseline
+    return result
+
+
+def capacity(model, net, gqa, gdn, length, usable):
+    layout = {**gqa, **gdn}
+    gqa_bytes = sum(c.nbytes for c in gqa.values())
+    gdn_bytes = sum(c.nbytes for c in gdn.values())
+    total = gqa_bytes + gdn_bytes
+    limit = usable // total
+    single = probe(model, net, layout, length, 1)
+    if single["status"] != "ok":
+        raise RuntimeError(f"Single-request cache allocation failed: {single}")
+    assert sum(single["storage_bytes"][k] for k in gqa) == gqa_bytes
+    assert sum(single["storage_bytes"].values()) == total
+    row = dict(gqa_bytes_per_request=gqa_bytes, gdn_bytes_per_request=gdn_bytes,
+               total_bytes_per_request=total, budget_max_batch=limit, single_request=single)
+    # First try the payload bound. If allocator rounding, fragmentation or
+    # workspace prevents it, locate the largest successful batch below it.
+    trials = []
+    low, high = 0, limit
+    while low < high:
+        batch = high if not trials else (low + high + 1) // 2
+        trial = probe(model, net, layout, length, batch, decode=True)
+        trials.append(trial)
+        if trial["status"] == "ok" and trial["allocated_bytes"] <= usable:
+            low = batch
+        else:
+            high = batch - 1
+    row.update(verified_max_batch=low, capacity_trials=trials)
+    if length in PROBE_LENGTHS:
+        row["layer_latency"] = [probe(model, net, gqa, length, b, timing=True)
+                                for b in (1, 16, 64)]
+    return row
+
+
+def benchmark_model(path, checkpoint, device, total_vram):
+    cfg = SimpleNamespace(**json.loads((path / "config.json").read_text())["text_config"])
+    model = load_teacher(path, device).requires_grad_(False).eval()
+    assert all(p.device == device for p in model.parameters())
+    assert list(model.config.get_text_config().layer_types) == cfg.layer_types
+    gdn, one_token = native_cache(model, cfg)
+    # parameters() counts tied embedding/output weights once. load_teacher keeps
+    # selected GDN parameters in FP32, so report actual and all-BF16 sizes.
+    weights = sum(p.nbytes for p in model.parameters())
+    bf16 = sum(p.numel() for p in model.parameters()) * torch.bfloat16.itemsize
+    architecture = {k: getattr(cfg, k) for k in (
+        "num_hidden_layers", "layer_types", "num_attention_heads", "num_key_value_heads",
+        "head_dim", "linear_conv_kernel_dim", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim",
+    )}
+    architecture.update(gqa_layers=cfg.layer_types.count("full_attention"),
+                        gdn_layers=cfg.layer_types.count("linear_attention"),
+                        bf16_weight_bytes=bf16, resident_parameter_bytes=weights)
+    result = dict(model=str(path), architecture=architecture, one_token_cache=one_token,
+                  gdn={k: dict(shape_per_layer=c.shape, dtype=str(c.dtype), bytes=c.nbytes)
+                       for k, c in gdn.items()})
+    for mode in ("blockwise_rwkv7", "original"):
+        blockwise = mode == "blockwise_rwkv7"
+        nets = load_micro(checkpoint, cfg, device) if blockwise else {}
+        net = next(iter(nets.values()), None)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        resident = torch.cuda.memory_allocated()
+        usable = total_vram - resident - HEADROOM
+        contexts = {}
+        result[mode] = dict(resident_bytes=resident, usable_cache_bytes=usable,
+                            free_before_probes=torch.cuda.mem_get_info()[0], contexts=contexts)
+        for length in CONTEXTS:
+            gqa = gqa_layout(cfg, length, blockwise)
+            row = capacity(model, net, gqa, gdn, length, usable)
+            contexts[length] = row
+            if not blockwise and length in PROBE_LENGTHS:
+                other = result["blockwise_rwkv7"]["contexts"][length]["verified_max_batch"]
+                if other > 0:
+                    # Attempt the same full batch on the original model without
+                    # the additional micro-head parameters resident on the GPU.
+                    row["at_blockwise_batch"] = probe(model, None, {**gqa, **gdn}, length, other)
+            print(f"{path.name} {mode} {length}: verified batch {row['verified_max_batch']} "
+                  f"of {row['budget_max_batch']}", flush=True)
+        del net, nets
+    return result
+
+
+@torch.no_grad()
+def systems(args):
+    device = torch.device("cuda", args.devices[0])
+    torch.cuda.set_device(device)
+    torch.manual_seed(SEED)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    name = torch.cuda.get_device_name()
+    total = torch.cuda.get_device_properties(device).total_memory
+    models = {}
+    for label, path, directory in (("2B", args.model, RAW),
+                                   ("27B", args.model_27b, RAW + "-27b")):
+        models[label] = benchmark_model(path, args.ckpt_dir / directory, device, total)
+        gc.collect()
+        torch.cuda.empty_cache()
+    return dict(task="systems", seed=SEED, gpu=name, torch=torch.__version__,
+                sinks=SINKS, window=WINDOW, slots=SLOTS, gamma_cap=1.0,
+                total_vram_bytes=total, runtime_headroom_bytes=HEADROOM,
+                cache_measurement=(
+                    "Static tensors across all GQA and GDN layers. Capacity subtracts live "
+                    "model allocations and runtime headroom. Each successful capacity trial "
+                    "includes a batched step on the first GQA layer."
+                ),
+                latency_measurement=(
+                    "One saturated GQA layer with synthetic cache and hidden inputs, real "
+                    "projections, attention, cache update and output projection. Blockwise "
+                    "includes FP16 write, read and gate. CUDA event mean of 10 steps after "
+                    "4 warmups, with only the measured layer's cache allocated."
+                ), models=models)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--task", choices=OUTPUTS, required=True)
+    parser.add_argument("--gpus", type=int, help="Number of visible GPUs to use (default 4/1/3)")
+    parser.add_argument("--model", type=Path, default=Path("~/Weights/Qwen/Qwen3.5-2B"))
+    parser.add_argument("--model-27b", type=Path, default=Path("~/Weights/Qwen/Qwen3.5-27B"))
+    parser.add_argument("--data-dir", type=Path, default=PAPER / "build/data")
+    parser.add_argument("--parquet", type=Path, default=Path(
+        "~/Datasets/uncheatable-eval-2026-07/data/test-00000-of-00001.parquet"))
+    parser.add_argument("--ckpt-dir", type=Path, default=PAPER / "evidence/grouped")
+    parser.add_argument("--out-dir", type=Path, default=PAPER / "build")
+    args = parser.parse_args()
+    for key, value in vars(args).items():
+        if isinstance(value, Path):
+            setattr(args, key, value.expanduser())
+    devices = DEVICES[args.task]
+    if args.gpus is None:
+        args.gpus = len(devices)
+    if args.gpus < 1 or (args.task == "systems" and args.gpus != 1):
+        parser.error("--gpus must be positive and must be 1 for systems")
+    visible = torch.cuda.device_count()
+    if visible < args.gpus:
+        parser.error(f"Expected {args.gpus} GPUs, found {visible} visible")
+    # Use logical indices after any caller-provided CUDA_VISIBLE_DEVICES mask.
+    args.devices = (devices[:args.gpus] if visible >= 8 and args.gpus <= len(devices)
+                    else tuple(range(args.gpus)))
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.task == "systems":
+        result = systems(args)
+    else:
+        docs = papers(args) if args.task == "64k" else heldout_documents(args.data_dir)
+        with mp.get_context("spawn").Manager() as manager:
+            shards = manager.dict()
+            mp.spawn(worker, args=(args, docs, shards), nprocs=args.gpus)
+            rows = [r for rank in range(args.gpus) for r in shards[rank]]
+        result = document_result(args.task, docs, rows)
+        result["model"] = str(args.model)
+    path = args.out_dir / OUTPUTS[args.task]
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(fp16.json_safe(result), indent=2, allow_nan=False) + "\n")
+    tmp.replace(path)
+    print(f"Saved {path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
