@@ -2414,14 +2414,16 @@ def _dry_run(command, model, *args):
 
 
 @pytest.mark.parametrize(
-    ("model", "global_batch", "batch_size", "grad_ckpt", "steps", "interval"),
+    ("model", "global_batch", "batch_size", "grad_ckpt", "steps", "interval", "salience_slots"),
     [
-        ("2b", 16, 2, False, 300, 150),
-        ("35b-a3b", 8, 1, True, 160, 80),
-        ("27b", 8, 1, True, 50, 50),
+        ("2b", 16, 2, False, 300, 150, 384),
+        ("35b-a3b", 8, 1, True, 120, 60, 1536),
+        ("27b", 8, 1, True, 50, 50, 384),
     ],
 )
-def test_conversion_launch_script(model, global_batch, batch_size, grad_ckpt, steps, interval):
+def test_conversion_launch_script(
+    model, global_batch, batch_size, grad_ckpt, steps, interval, salience_slots,
+):
     init, far, link = _dry_run(_CONVERT_CMD, model)
     assert init[:8] == [
         "uv", "run", "--no-sync", "python", "-m", "examples.qwen3_5.convert",
@@ -2431,7 +2433,7 @@ def test_conversion_launch_script(model, global_batch, batch_size, grad_ckpt, st
         "--mode": "init_only", "--device": "cuda:0",
         "--gqa-local-window": "1024", "--gqa-sink-tokens": "4",
         "--gqa-far-agqa-rank": "128", "--gqa-far-q-rank": "128",
-        "--gqa-far-readout-rank": "32", "--gqa-far-salience-slots": "384",
+        "--gqa-far-readout-rank": "32", "--gqa-far-salience-slots": str(salience_slots),
         "--calibration-tokens": "/train.bin", "--calibration-count": "32",
         "--context-length": "4096", "--math-calibration-sequences": "32",
         "--min-gqa-recall": "0.9",
@@ -2481,7 +2483,7 @@ def test_conversion_launch_script(model, global_batch, batch_size, grad_ckpt, st
 
 def test_conversion_launch_stage_overrides():
     init, = _dry_run(
-        _CONVERT_CMD, "2b", "--stage", "step1_3", "--init-device", "cuda:3",
+        _CONVERT_CMD, "35b-a3b", "--stage", "step1_3", "--init-device", "cuda:3",
         "--salience-slots", "256",
     )
     assert init[init.index("--device") + 1] == "cuda:3"
@@ -2502,7 +2504,7 @@ def test_conversion_launch_stage_overrides():
 @pytest.mark.parametrize("mode", [None, "--thinking", "--no-thinking", "--chat"])
 @pytest.mark.parametrize(
     ("model", "batch_size", "gen_batch_size"),
-    [("2b", "16", "128"), ("35b-a3b", "4", "32"), ("27b", "4", "32")],
+    [("2b", "16", "128"), ("35b-a3b", "4", "32"), ("27b", "4", "16")],
 )
 def test_eval_launch_script(model, batch_size, gen_batch_size, mode):
     thinking = mode in (None, "--thinking")

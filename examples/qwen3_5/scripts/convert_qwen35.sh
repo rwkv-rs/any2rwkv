@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Initialize Qwen3.5 PISA-RWKV7, then calibrate Bank-1 and align the far field
-# at 8192 tokens. Frozen projections keep [0:1412] exact with 384 salience slots.
+# at 8192 tokens. Default salience slots per KV head are 384 for 2b/27b and
+# 1536 for 35b-a3b, which uses 120 Global KL steps with validation every 60 steps.
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
@@ -23,10 +24,12 @@ Options:
   --from <dir>         Input for --stage far (default: <output>/step1_3)
   --nproc <N>          GPUs for Global KL torchrun (default: 8)
   --init-device <dev>  CUDA device for single-GPU step1_3 init (default: cuda:0)
-  --salience-slots <N> Salience slots for step1_3 (default: 384)
+  --salience-slots <N> Salience slots per KV head for step1_3 (default: 384 for 2b/27b, 1536 for 35b-a3b)
   --master-port <P>    torchrun rendezvous port (default: 29501)
   --dry-run            Print the exact commands without executing them
   -h, --help           Show this help message
+
+Global KL steps / validation interval: 2b 300/150, 35b-a3b 120/60, 27b 50/50.
 EOF
 }
 
@@ -39,7 +42,7 @@ STAGE="all"
 FROM_DIR=""
 NPROC=8
 INIT_DEVICE="cuda:0"
-SALIENCE_SLOTS=384
+SALIENCE_SLOTS=""
 MASTER_PORT=29501
 DRY_RUN=0
 
@@ -81,6 +84,7 @@ fi
 # Defaults for 8 RTX PRO 6000 GPUs.
 case "$MODEL" in
   2b)
+    DEFAULT_SALIENCE_SLOTS=384
     GLOBAL_BATCH=16
     KL_BATCH_SIZE=2
     GRAD_CKPT=0
@@ -88,13 +92,15 @@ case "$MODEL" in
     FAR_VAL_INTERVAL=150
     ;;
   35b-a3b)
+    DEFAULT_SALIENCE_SLOTS=1536
     GLOBAL_BATCH=8
     KL_BATCH_SIZE=1
     GRAD_CKPT=1
-    FAR_STEPS=160
-    FAR_VAL_INTERVAL=80
+    FAR_STEPS=120
+    FAR_VAL_INTERVAL=60
     ;;
   27b)
+    DEFAULT_SALIENCE_SLOTS=384
     GLOBAL_BATCH=8
     KL_BATCH_SIZE=1
     GRAD_CKPT=1
@@ -106,6 +112,8 @@ case "$MODEL" in
     exit 2
     ;;
 esac
+
+SALIENCE_SLOTS="${SALIENCE_SLOTS:-$DEFAULT_SALIENCE_SLOTS}"
 
 if [[ ! "$NPROC" =~ ^[1-9][0-9]*$ ]] || (( GLOBAL_BATCH % (NPROC * KL_BATCH_SIZE) != 0 )); then
   echo "Error: GLOBAL_BATCH=${GLOBAL_BATCH} must be divisible by nproc (${NPROC}) * batch_size (${KL_BATCH_SIZE})." >&2
