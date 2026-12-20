@@ -1,0 +1,4639 @@
+{
+  "rows": [
+    {
+      "task": "hotpotqa",
+      "index": 0,
+      "row": 0,
+      "length": 11796,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Miller v. California"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 4,
+      "row": 4,
+      "length": 15120,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "On film"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 8,
+      "row": 8,
+      "length": 13423,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1997"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 12,
+      "row": 12,
+      "length": 16007,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Bette Davis"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 16,
+      "row": 16,
+      "length": 6579,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Luis Artime"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 20,
+      "row": 20,
+      "length": 11537,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Cartoon Cartoon Fridays"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 24,
+      "row": 24,
+      "length": 14678,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "It's Always Sunny in Philadelphia"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 28,
+      "row": 28,
+      "length": 3351,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Band-e Amir National Park"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 32,
+      "row": 32,
+      "length": 15163,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "14,000"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 36,
+      "row": 36,
+      "length": 16257,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The Hunger Games: Mockingjay \u2013 Part 1"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 40,
+      "row": 40,
+      "length": 16943,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "The Nobel Prize in Physics"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 44,
+      "row": 44,
+      "length": 17108,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Fred Hampton"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 48,
+      "row": 48,
+      "length": 10396,
+      "mode": "micro-ortho-layercap",
+      "score": 0.125,
+      "response": "Himalchuli"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 52,
+      "row": 52,
+      "length": 15339,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 56,
+      "row": 56,
+      "length": 15273,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Washington State"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 60,
+      "row": 60,
+      "length": 17045,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "British"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 64,
+      "row": 64,
+      "length": 17043,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "American"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 68,
+      "row": 68,
+      "length": 13550,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "India"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 72,
+      "row": 72,
+      "length": 9311,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "7"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 76,
+      "row": 76,
+      "length": 15550,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "The Big 12 Conference"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 80,
+      "row": 80,
+      "length": 10100,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "Lev Yilmaz"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 84,
+      "row": 84,
+      "length": 17677,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5714285714285714,
+      "response": "Due to complications with Alzheimer's disease."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 88,
+      "row": 88,
+      "length": 16328,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Both buildings are office buildings."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 92,
+      "row": 92,
+      "length": 16510,
+      "mode": "micro-ortho-layercap",
+      "score": 0.11764705882352941,
+      "response": "No, Werther is an opera by Jules Massenet, while The Odyssey is an ancient Greek epic poem by Homer."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 96,
+      "row": 96,
+      "length": 17446,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "New York, New York"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 100,
+      "row": 100,
+      "length": 16548,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Des Moines"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 104,
+      "row": 104,
+      "length": 15894,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Santer\u00eda"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 108,
+      "row": 108,
+      "length": 17565,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "New York"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 112,
+      "row": 112,
+      "length": 16094,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Vienna"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 116,
+      "row": 116,
+      "length": 14634,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Corbin"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 120,
+      "row": 120,
+      "length": 3608,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Pochard"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 124,
+      "row": 124,
+      "length": 15887,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Ellie Kemper"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 128,
+      "row": 128,
+      "length": 16599,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "University of Western Australia"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 132,
+      "row": 132,
+      "length": 14437,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Jean-Baptiste Joseph Fourier"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 136,
+      "row": 136,
+      "length": 6770,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Allan McNish"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 140,
+      "row": 140,
+      "length": 14348,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "They are both poets."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 144,
+      "row": 144,
+      "length": 16951,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "2,000 to 3,000"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 148,
+      "row": 148,
+      "length": 11906,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Cortina d'Ampezzo"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 152,
+      "row": 152,
+      "length": 17088,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Brian Stokes Mitchell"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 156,
+      "row": 156,
+      "length": 16528,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Sonic Mania"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 160,
+      "row": 160,
+      "length": 11794,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Kentucky Derby Day"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 164,
+      "row": 164,
+      "length": 16503,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1,000"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 168,
+      "row": 168,
+      "length": 17504,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "Green and gold"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 172,
+      "row": 172,
+      "length": 14592,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Martin Scorsese"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 176,
+      "row": 176,
+      "length": 16927,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3333333333333333,
+      "response": "DreamWorks Dragons"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 180,
+      "row": 180,
+      "length": 16321,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "The Han Dynasty"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 184,
+      "row": 184,
+      "length": 12871,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Matthew Good Band"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 188,
+      "row": 188,
+      "length": 9879,
+      "mode": "micro-ortho-layercap",
+      "score": 0.13333333333333333,
+      "response": "Bangor Daily News is talking about Sawin Millett because he was a Maine politician who served as Commissioner of Administrative Services under Governor Paul LePage from 2"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 192,
+      "row": 192,
+      "length": 11277,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "Jale White"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 196,
+      "row": 196,
+      "length": 14865,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "1998"
+    },
+    {
+      "task": "qasper",
+      "index": 0,
+      "row": 0,
+      "length": 3998,
+      "mode": "micro-ortho-layercap",
+      "score": 0.21621621621621623,
+      "response": "The ground truth for fake news is established through manual inspection of the text field of viral tweets, which labels 117 tweets as containing fake news and 8 as supporting Hillary Clinton."
+    },
+    {
+      "task": "qasper",
+      "index": 4,
+      "row": 4,
+      "length": 4427,
+      "mode": "micro-ortho-layercap",
+      "score": 0.125,
+      "response": "Fox News, The Late Night Show, and The Guardian"
+    },
+    {
+      "task": "qasper",
+      "index": 8,
+      "row": 8,
+      "length": 3446,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "The proposed GM_KL approach achieves significantly better word similarity and entailment correlations than existing WSD approaches like w2g and w2gm on benchmark datasets."
+    },
+    {
+      "task": "qasper",
+      "index": 12,
+      "row": 12,
+      "length": 3387,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "IMDb"
+    },
+    {
+      "task": "qasper",
+      "index": 16,
+      "row": 16,
+      "length": 15863,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 20,
+      "row": 20,
+      "length": 3621,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Several points"
+    },
+    {
+      "task": "qasper",
+      "index": 24,
+      "row": 24,
+      "length": 7524,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 28,
+      "row": 28,
+      "length": 2783,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The baselines included end-to-end speech recognition models, models trained with SGD with momentum, and models trained with NovoGrad."
+    },
+    {
+      "task": "qasper",
+      "index": 32,
+      "row": 32,
+      "length": 5815,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 36,
+      "row": 36,
+      "length": 3691,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Yes, the paper introduces an unsupervised approach to spam detection using the LDA model."
+    },
+    {
+      "task": "qasper",
+      "index": 40,
+      "row": 40,
+      "length": 7033,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3157894736842105,
+      "response": "Human judgements were assembled by annotating samples from the RNSearch and RNSearch+Word2Vec models to evaluate their adequacy, fluency, and relative ranking."
+    },
+    {
+      "task": "qasper",
+      "index": 44,
+      "row": 44,
+      "length": 6793,
+      "mode": "micro-ortho-layercap",
+      "score": 0.34782608695652173,
+      "response": "Source domain: Book, Electronics, Beauty, Kitchen; Target domain: Book, Electronics, Beauty, Kitchen"
+    },
+    {
+      "task": "qasper",
+      "index": 48,
+      "row": 48,
+      "length": 3371,
+      "mode": "micro-ortho-layercap",
+      "score": 0.10526315789473684,
+      "response": "The baselines were BERT and RoBERTa."
+    },
+    {
+      "task": "qasper",
+      "index": 52,
+      "row": 52,
+      "length": 3903,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 56,
+      "row": 56,
+      "length": 4787,
+      "mode": "micro-ortho-layercap",
+      "score": 0.125,
+      "response": "The article does not provide the total size of the Twitter dataset."
+    },
+    {
+      "task": "qasper",
+      "index": 60,
+      "row": 60,
+      "length": 3644,
+      "mode": "micro-ortho-layercap",
+      "score": 0.27906976744186046,
+      "response": "The quality of the data is empirically evaluated using sentence-level BLEU scores, speaker diversity metrics (BLEU_MS and CoefVar_MS), and sanity checks on professional translations."
+    },
+    {
+      "task": "qasper",
+      "index": 64,
+      "row": 64,
+      "length": 3997,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "A tweet is considered viral if it has been retweeted more than 1000 times."
+    },
+    {
+      "task": "qasper",
+      "index": 68,
+      "row": 68,
+      "length": 3681,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4666666666666667,
+      "response": "The benchmark dataset is the Social Honeypot dataset, and its quality is not high because most Twitter accounts only have a limited number of posts."
+    },
+    {
+      "task": "qasper",
+      "index": 72,
+      "row": 72,
+      "length": 6612,
+      "mode": "micro-ortho-layercap",
+      "score": 0.25925925925925924,
+      "response": "The baseline was the M2M Transformer model trained from scratch on the mixture of six-way pseudo-parallel data generated by the VII stage and the original parallel data."
+    },
+    {
+      "task": "qasper",
+      "index": 76,
+      "row": 76,
+      "length": 3973,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 80,
+      "row": 80,
+      "length": 5708,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No, the authors do not hypothesize that humans' robustness to noise is due to their general knowledge; rather, they propose that MRC models can achieve similar robustness by explicitly utilizing general knowledge extracted from passages."
+    },
+    {
+      "task": "qasper",
+      "index": 84,
+      "row": 84,
+      "length": 5813,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 88,
+      "row": 88,
+      "length": 6711,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8,
+      "response": "Logistic Regression and Multilayer Perceptron (MLP)"
+    },
+    {
+      "task": "qasper",
+      "index": 92,
+      "row": 92,
+      "length": 2481,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2222222222222222,
+      "response": "Yes, they use attention in the span detector module."
+    },
+    {
+      "task": "qasper",
+      "index": 96,
+      "row": 96,
+      "length": 2160,
+      "mode": "micro-ortho-layercap",
+      "score": 0.25,
+      "response": "No, the dataset is not balanced among classes."
+    },
+    {
+      "task": "qasper",
+      "index": 100,
+      "row": 100,
+      "length": 7522,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6,
+      "response": "The baselines include vanilla ST, pre-training baselines, multi-task baselines, and a cascaded system."
+    },
+    {
+      "task": "qasper",
+      "index": 104,
+      "row": 104,
+      "length": 2407,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5454545454545454,
+      "response": "GloVe and Edinburgh embeddings"
+    },
+    {
+      "task": "qasper",
+      "index": 108,
+      "row": 108,
+      "length": 4427,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "They compared to the Affective Text, Fairy Tales, and ISEAR datasets."
+    },
+    {
+      "task": "qasper",
+      "index": 112,
+      "row": 112,
+      "length": 7967,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18181818181818182,
+      "response": "Word subspace can represent the semantic meaning of words and the content of texts."
+    },
+    {
+      "task": "qasper",
+      "index": 116,
+      "row": 116,
+      "length": 3620,
+      "mode": "micro-ortho-layercap",
+      "score": 0.21052631578947367,
+      "response": "The SemEval Twitter Challenge 2016 dataset (specifically the SemEval-2016 Task 1 dataset)."
+    },
+    {
+      "task": "qasper",
+      "index": 120,
+      "row": 120,
+      "length": 4427,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The article does not provide specific performance metrics for emotion detection."
+    },
+    {
+      "task": "qasper",
+      "index": 124,
+      "row": 124,
+      "length": 5681,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "InferSent and Universal Sentence Encoder"
+    },
+    {
+      "task": "qasper",
+      "index": 128,
+      "row": 128,
+      "length": 6808,
+      "mode": "micro-ortho-layercap",
+      "score": 0.16666666666666666,
+      "response": "Knowledge Base tuples (BIBREF0)"
+    },
+    {
+      "task": "qasper",
+      "index": 132,
+      "row": 132,
+      "length": 4544,
+      "mode": "micro-ortho-layercap",
+      "score": 0.09302325581395349,
+      "response": "They evaluated their proposed CAS-LSTM model on four variants: (i) plain stacked LSTMs, (ii) models with different forget gate values, (iii) models without the forget gate, and (iv) models integrating lower contexts via peephole connections."
+    },
+    {
+      "task": "qasper",
+      "index": 136,
+      "row": 136,
+      "length": 6310,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2222222222222222,
+      "response": "Based on the provided text, the question \"Which component is the least impactful?\" cannot be answered because the article does not contain information regarding the relative impact of different components of the Message Passing Attention (MPAD) network."
+    },
+    {
+      "task": "qasper",
+      "index": 140,
+      "row": 140,
+      "length": 7300,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1111111111111111,
+      "response": "The difference is significant, with ALOHA achieving a boost in Hits@n/N accuracy and other metrics compared to baselines, while the Uniform Model (without HLA knowledge) fails to imitate human impressions."
+    },
+    {
+      "task": "qasper",
+      "index": 144,
+      "row": 144,
+      "length": 4367,
+      "mode": "micro-ortho-layercap",
+      "score": 0.46153846153846156,
+      "response": "The dataset contains 10,000 sentences."
+    },
+    {
+      "task": "qasper",
+      "index": 148,
+      "row": 148,
+      "length": 6394,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6153846153846154,
+      "response": "Pointer-Gen, Pointer-Gen+Pos, Pointer-Gen+Same, Pointer-Gen+Same+FT, Pointer-Gen+RL-ROUGE, and Pointer-Gen+ARL-SEN."
+    },
+    {
+      "task": "qasper",
+      "index": 152,
+      "row": 152,
+      "length": 3235,
+      "mode": "micro-ortho-layercap",
+      "score": 0.24242424242424243,
+      "response": "The proposed strategies significantly outperform baseline methods by enabling agents to pass the game's bottleneck and achieve comparable scores, with KG-A2C-chained being notably more sample-efficient."
+    },
+    {
+      "task": "qasper",
+      "index": 156,
+      "row": 156,
+      "length": 3764,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6451612903225806,
+      "response": "Bulgarian, Croatian, Czech, Danish, English, French, Indonesian, Persian, Polish, Russian, Serbian, Turkish, and Ukrainian."
+    },
+    {
+      "task": "qasper",
+      "index": 160,
+      "row": 160,
+      "length": 4948,
+      "mode": "micro-ortho-layercap",
+      "score": 0.47058823529411764,
+      "response": "They obtained the annotated clinical notes from the i2b2/VA BIBREF0 dataset."
+    },
+    {
+      "task": "qasper",
+      "index": 164,
+      "row": 164,
+      "length": 2852,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4444444444444444,
+      "response": "The dataset is annotated with 9,473 annotations for each of the 9,300 tweets, categorizing them as no evidence of depression or evidence of depression with specific depressive symptoms."
+    },
+    {
+      "task": "qasper",
+      "index": 168,
+      "row": 168,
+      "length": 4299,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4864864864864865,
+      "response": "The baseline for the task was the logistic regression classifier with default parameters."
+    },
+    {
+      "task": "qasper",
+      "index": 172,
+      "row": 172,
+      "length": 3138,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "English"
+    },
+    {
+      "task": "qasper",
+      "index": 176,
+      "row": 176,
+      "length": 6238,
+      "mode": "micro-ortho-layercap",
+      "score": 0.36363636363636365,
+      "response": "The clinical datasets used in the paper are NUBes-PHI and MEDDOCAN."
+    },
+    {
+      "task": "qasper",
+      "index": 180,
+      "row": 180,
+      "length": 2858,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8,
+      "response": "Galatasaray and Fenerbah\u00e7e"
+    },
+    {
+      "task": "qasper",
+      "index": 184,
+      "row": 184,
+      "length": 6626,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6153846153846154,
+      "response": "Baseline features are the features extracted from the baseline CNN architecture."
+    },
+    {
+      "task": "qasper",
+      "index": 188,
+      "row": 188,
+      "length": 3942,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No, the article does not provide information on converting cloze-style questions to naturally-looking questions."
+    },
+    {
+      "task": "qasper",
+      "index": 192,
+      "row": 192,
+      "length": 4367,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The dataset contains 3,000 sentences."
+    },
+    {
+      "task": "qasper",
+      "index": 196,
+      "row": 196,
+      "length": 9861,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "9.5%"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 0,
+      "row": 0,
+      "length": 31714,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "He is destitute."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 4,
+      "row": 5,
+      "length": 13735,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Three days"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 8,
+      "row": 11,
+      "length": 16804,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "He is where he is and forever."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 12,
+      "row": 16,
+      "length": 23853,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2608695652173913,
+      "response": "He argues that the town needs improvements and that Joe Clark is a good man."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 16,
+      "row": 24,
+      "length": 31717,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6,
+      "response": "Lady Coxon is Saltram's wife."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 20,
+      "row": 32,
+      "length": 31692,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3333333333333333,
+      "response": "JOF"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 24,
+      "row": 39,
+      "length": 31883,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "She was educated in London by her father."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 28,
+      "row": 47,
+      "length": 31883,
+      "mode": "micro-ortho-layercap",
+      "score": 0.125,
+      "response": "She was educated in London by her father."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 32,
+      "row": 58,
+      "length": 12212,
+      "mode": "micro-ortho-layercap",
+      "score": 0.75,
+      "response": "Harvard Medical School"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 36,
+      "row": 64,
+      "length": 13728,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Sherlock Holmes"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 40,
+      "row": 70,
+      "length": 11570,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Virginie"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 44,
+      "row": 77,
+      "length": 11415,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1,
+      "response": "They built a wall to trap Rosalie inside."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 48,
+      "row": 85,
+      "length": 9199,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "A slave"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 52,
+      "row": 94,
+      "length": 11411,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "He did not open the cupboard."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 56,
+      "row": 102,
+      "length": 31893,
+      "mode": "micro-ortho-layercap",
+      "score": 0.16666666666666666,
+      "response": "She asks her daughter to be her comforter."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 60,
+      "row": 106,
+      "length": 31689,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Chess"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 64,
+      "row": 113,
+      "length": 31715,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Frank Saltram"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 68,
+      "row": 120,
+      "length": 11575,
+      "mode": "micro-ortho-layercap",
+      "score": 0.07407407407407407,
+      "response": "He fears that artists will laugh at his work and that his name will be a term of contempt."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 72,
+      "row": 128,
+      "length": 23856,
+      "mode": "micro-ortho-layercap",
+      "score": 0.25,
+      "response": "Jim was sentenced to death by hanging."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 76,
+      "row": 134,
+      "length": 13730,
+      "mode": "micro-ortho-layercap",
+      "score": 0.08695652173913043,
+      "response": "He was estranged from his siblings because he had quarreled with them over money."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 80,
+      "row": 139,
+      "length": 11405,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "A novel by Honor\u00e9 de Balzac."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 84,
+      "row": 147,
+      "length": 9196,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "A father and a slave"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 88,
+      "row": 154,
+      "length": 31716,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Hand her the letter."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 92,
+      "row": 160,
+      "length": 11571,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The Vervelles"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 96,
+      "row": 166,
+      "length": 11405,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2,
+      "response": "On the banks of the Loing river, near Vend\u00f4me."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 100,
+      "row": 174,
+      "length": 23853,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Joe Clark"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 104,
+      "row": 183,
+      "length": 11418,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1,
+      "response": "Tell Gorenflot to wake her up."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 108,
+      "row": 188,
+      "length": 8707,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "All mortals"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 112,
+      "row": 195,
+      "length": 13721,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "Mortimer Tregennis"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 1,
+      "row": 1,
+      "length": 17313,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "H.G. Wells"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 5,
+      "row": 5,
+      "length": 15791,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "Conservative Member of Parliament"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 9,
+      "row": 9,
+      "length": 9320,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Fitz and The Tantrums"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 13,
+      "row": 13,
+      "length": 10930,
+      "mode": "micro-ortho-layercap",
+      "score": 0.21052631578947367,
+      "response": "It did not. The song \"Finally\" by CeCe Peniston peaked at number five on the US Billboard Hot 100."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 17,
+      "row": 17,
+      "length": 16972,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Richard Darman worked with Ronald Reagan, who was also a president."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 21,
+      "row": 21,
+      "length": 16120,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Sydney"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 25,
+      "row": 25,
+      "length": 9974,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1st"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 29,
+      "row": 29,
+      "length": 17778,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8888888888888888,
+      "response": "University of Southern California (USC)"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 33,
+      "row": 33,
+      "length": 16629,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2857142857142857,
+      "response": "Charles Haughey was Taoiseach."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 37,
+      "row": 37,
+      "length": 13983,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Darla Drysdale"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 41,
+      "row": 41,
+      "length": 16699,
+      "mode": "micro-ortho-layercap",
+      "score": 0.46153846153846156,
+      "response": "Stop motion animation"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 45,
+      "row": 45,
+      "length": 14594,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Keith Morris"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 49,
+      "row": 49,
+      "length": 15465,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1791"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 53,
+      "row": 53,
+      "length": 8968,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1,000"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 57,
+      "row": 57,
+      "length": 17262,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Oklahoma"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 61,
+      "row": 61,
+      "length": 5487,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 65,
+      "row": 65,
+      "length": 16044,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8,
+      "response": "Vernon L. Smith"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 69,
+      "row": 69,
+      "length": 17149,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Yes"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 73,
+      "row": 73,
+      "length": 12759,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Capital Cities"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 77,
+      "row": 77,
+      "length": 15939,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Brittany, Cornwall, Ireland, Isle of Man, Wales, and Scotland."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 81,
+      "row": 81,
+      "length": 16618,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Manipur"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 85,
+      "row": 85,
+      "length": 5797,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Yes"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 89,
+      "row": 89,
+      "length": 10860,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1918"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 93,
+      "row": 93,
+      "length": 17169,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Activist"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 97,
+      "row": 97,
+      "length": 13405,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1931"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 101,
+      "row": 101,
+      "length": 15262,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5714285714285714,
+      "response": "James II"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 105,
+      "row": 105,
+      "length": 15957,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "American"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 109,
+      "row": 109,
+      "length": 12050,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1982"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 113,
+      "row": 113,
+      "length": 14614,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No, Tantrix is a game while Personal Preference is a book."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 117,
+      "row": 117,
+      "length": 16696,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Burnt by the Sun"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 121,
+      "row": 121,
+      "length": 7256,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Mimosa"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 125,
+      "row": 125,
+      "length": 12374,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Yes"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 129,
+      "row": 129,
+      "length": 1897,
+      "mode": "micro-ortho-layercap",
+      "score": 0.25,
+      "response": "Suining"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 133,
+      "row": 133,
+      "length": 9259,
+      "mode": "micro-ortho-layercap",
+      "score": 0.17391304347826086,
+      "response": "It was not released on the fourth Elvis studio album in 1957. The fourth Elvis studio album released in 1957 was *El"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 137,
+      "row": 137,
+      "length": 16671,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Socrates"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 141,
+      "row": 141,
+      "length": 16879,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Le R\u00eave was created by Franco Zeffirelli, the director behind the 1998 production of \"The Phantom of the Opera.\""
+    },
+    {
+      "task": "hotpotqa",
+      "index": 145,
+      "row": 145,
+      "length": 16673,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Paulo Coelho"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 149,
+      "row": 149,
+      "length": 16886,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1904"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 153,
+      "row": 153,
+      "length": 12779,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Netflix"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 157,
+      "row": 157,
+      "length": 17279,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "Donohue"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 161,
+      "row": 161,
+      "length": 11487,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Neighbours"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 165,
+      "row": 165,
+      "length": 3542,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Atlantic Ocean"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 169,
+      "row": 169,
+      "length": 15119,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2222222222222222,
+      "response": "Claire Beaumont"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 173,
+      "row": 173,
+      "length": 16611,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Luigi Cherubini"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 177,
+      "row": 177,
+      "length": 13844,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1967"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 181,
+      "row": 181,
+      "length": 7261,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Henrik Ibsen"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 185,
+      "row": 185,
+      "length": 16523,
+      "mode": "micro-ortho-layercap",
+      "score": 0.10526315789473684,
+      "response": "No, Portland International Airport is located in Oregon, but Gerald R. Ford International Airport is located in Michigan."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 189,
+      "row": 189,
+      "length": 15959,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Syed Masood"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 193,
+      "row": 193,
+      "length": 7529,
+      "mode": "micro-ortho-layercap",
+      "score": 0.125,
+      "response": "There is no lake in Australia named after a Scottish Knight mentioned in the provided passages."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 197,
+      "row": 197,
+      "length": 4553,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Shakespeare"
+    },
+    {
+      "task": "qasper",
+      "index": 1,
+      "row": 1,
+      "length": 3336,
+      "mode": "micro-ortho-layercap",
+      "score": 0.125,
+      "response": "GhostVLAD is a pooling method inspired by Ghost clusters that aggregates local descriptors from ResNet features into global utterance-level representations for language identification."
+    },
+    {
+      "task": "qasper",
+      "index": 5,
+      "row": 5,
+      "length": 5424,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2,
+      "response": "Yes, the hashtag and SemEval datasets contain only English data."
+    },
+    {
+      "task": "qasper",
+      "index": 9,
+      "row": 9,
+      "length": 5292,
+      "mode": "micro-ortho-layercap",
+      "score": 0.05405405405405406,
+      "response": "The ensemble method works by starting with the best-performing model and iteratively adding other models that improve validation performance, discarding those that do not, until all 10 models have been tried once."
+    },
+    {
+      "task": "qasper",
+      "index": 13,
+      "row": 13,
+      "length": 8727,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 17,
+      "row": 17,
+      "length": 5162,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "RNN-based NMT, Transformer-NMT, and SMT"
+    },
+    {
+      "task": "qasper",
+      "index": 21,
+      "row": 21,
+      "length": 7900,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18604651162790697,
+      "response": "Their model improves interpretability by using sparse attention heads (via $\\alpha$-entmax) that can assign zero attention to irrelevant tokens, whereas softmax transformers assign non-zero attention to all context words."
+    },
+    {
+      "task": "qasper",
+      "index": 25,
+      "row": 25,
+      "length": 4934,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Gaze-based features and complex features derived from a graph structure."
+    },
+    {
+      "task": "qasper",
+      "index": 29,
+      "row": 29,
+      "length": 5362,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 33,
+      "row": 33,
+      "length": 7895,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "German $\\rightarrow$ English, Romanian $\\rightarrow$ English, English $\\rightarrow$ German, and Romanian $\\rightarrow$ German."
+    },
+    {
+      "task": "qasper",
+      "index": 37,
+      "row": 37,
+      "length": 2635,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5833333333333334,
+      "response": "The Nguni languages (zul, xho, nbl, ven) are similar to each other."
+    },
+    {
+      "task": "qasper",
+      "index": 41,
+      "row": 41,
+      "length": 5818,
+      "mode": "micro-ortho-layercap",
+      "score": 0.15384615384615385,
+      "response": "Yes, they test their framework on under-resourced language pairs such as English-to-German."
+    },
+    {
+      "task": "qasper",
+      "index": 45,
+      "row": 45,
+      "length": 4675,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "They compare with LSTMs."
+    },
+    {
+      "task": "qasper",
+      "index": 49,
+      "row": 49,
+      "length": 5544,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8571428571428571,
+      "response": "English, Spanish, and Finnish"
+    },
+    {
+      "task": "qasper",
+      "index": 53,
+      "row": 53,
+      "length": 1986,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2857142857142857,
+      "response": "They use the Meaning Extraction Method (MEM) to analyze survey responses from U.S. respondents about their personal values."
+    },
+    {
+      "task": "qasper",
+      "index": 57,
+      "row": 57,
+      "length": 21739,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3225806451612903,
+      "response": "The 12 languages covered are English, French, German, Italian, Spanish, Portuguese, Russian, Chinese, Japanese, Korean, Tagalog, and Swahili."
+    },
+    {
+      "task": "qasper",
+      "index": 61,
+      "row": 61,
+      "length": 4355,
+      "mode": "micro-ortho-layercap",
+      "score": 0.09302325581395349,
+      "response": "They concatenate the final hidden state of the audio RNN with the final hidden state of the text RNN to form the input for the fully connected layer."
+    },
+    {
+      "task": "qasper",
+      "index": 65,
+      "row": 65,
+      "length": 2479,
+      "mode": "micro-ortho-layercap",
+      "score": 0.08333333333333333,
+      "response": "None of the basic neural architectures (LSTM-CRF, CNN, or BERT) perform best by itself; the best results were achieved through ensemble schemes and multi-granularity architectures."
+    },
+    {
+      "task": "qasper",
+      "index": 69,
+      "row": 69,
+      "length": 3118,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The decoder is an LSTM-based character sequence decoder."
+    },
+    {
+      "task": "qasper",
+      "index": 73,
+      "row": 73,
+      "length": 9860,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 77,
+      "row": 77,
+      "length": 5317,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Experts from the privacy and NLP communities."
+    },
+    {
+      "task": "qasper",
+      "index": 81,
+      "row": 81,
+      "length": 4373,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8,
+      "response": "Racism, sexism, and personal attacks."
+    },
+    {
+      "task": "qasper",
+      "index": 85,
+      "row": 85,
+      "length": 5410,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2222222222222222,
+      "response": "The imbalance is significant, with 65% of speakers being men and 35% women, resulting in a 24% WER increase for women compared to men."
+    },
+    {
+      "task": "qasper",
+      "index": 89,
+      "row": 89,
+      "length": 2160,
+      "mode": "micro-ortho-layercap",
+      "score": 0.27586206896551724,
+      "response": "They use NLTK, Stanford CoreNLP, TwitterNLP, SentiStrength, TensiStrength, Google Cloud, Rosette Text Analytics, CogComp-NLP, and spaCy."
+    },
+    {
+      "task": "qasper",
+      "index": 93,
+      "row": 93,
+      "length": 3762,
+      "mode": "micro-ortho-layercap",
+      "score": 0.875,
+      "response": "CSAT, 20 newsgroups, and Fisher Phase 1 corpus"
+    },
+    {
+      "task": "qasper",
+      "index": 97,
+      "row": 97,
+      "length": 5857,
+      "mode": "micro-ortho-layercap",
+      "score": 0.13333333333333333,
+      "response": "The invertibility condition requires that the learned latent embedding space is invertible and that the corresponding invertibility constraint exists."
+    },
+    {
+      "task": "qasper",
+      "index": 101,
+      "row": 101,
+      "length": 5896,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "English"
+    },
+    {
+      "task": "qasper",
+      "index": 105,
+      "row": 105,
+      "length": 3987,
+      "mode": "micro-ortho-layercap",
+      "score": 0.19607843137254902,
+      "response": "The article does not provide specific results on the new dataset; it only mentions that the authors generated plausible, personalized, and coherent recipes preferred by human evaluators on a large novel dataset of 180K recipes and 700K reviews."
+    },
+    {
+      "task": "qasper",
+      "index": 109,
+      "row": 109,
+      "length": 3994,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2608695652173913,
+      "response": "The distribution results showed that viral tweets containing fake news were created more recently, had fewer followers, used more hashtags, had fewer friends, contained more URLs, and were more polarized than viral tweets without fake news."
+    },
+    {
+      "task": "qasper",
+      "index": 113,
+      "row": 113,
+      "length": 10316,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18461538461538463,
+      "response": "S1 (based on lexical similarity) and S2 (the overall best performing baseline)."
+    },
+    {
+      "task": "qasper",
+      "index": 117,
+      "row": 117,
+      "length": 3053,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "They use the BERT$_\\mathrm{BASE}$ model."
+    },
+    {
+      "task": "qasper",
+      "index": 121,
+      "row": 121,
+      "length": 3863,
+      "mode": "micro-ortho-layercap",
+      "score": 0.47058823529411764,
+      "response": "The tagging scheme employs three tags: {INLINEFORM0} for non-pun words, {INLINEFORM1} for pun words, and {INLINEFORM2} for words preceding the pun."
+    },
+    {
+      "task": "qasper",
+      "index": 125,
+      "row": 125,
+      "length": 5702,
+      "mode": "micro-ortho-layercap",
+      "score": 0.32727272727272727,
+      "response": "For English datasets, the proposed method achieves a +0.29 improvement in F1, while for Chinese datasets, it achieves a +0.30 improvement in F1."
+    },
+    {
+      "task": "qasper",
+      "index": 129,
+      "row": 129,
+      "length": 3984,
+      "mode": "micro-ortho-layercap",
+      "score": 0.45454545454545453,
+      "response": "The baseline models include a name-based Nearest Neighbor (NN) model and a name-based Encoder-Decoder model."
+    },
+    {
+      "task": "qasper",
+      "index": 133,
+      "row": 133,
+      "length": 8063,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No, they report results on both English and Chinese data."
+    },
+    {
+      "task": "qasper",
+      "index": 137,
+      "row": 137,
+      "length": 2662,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8,
+      "response": "DTA18 and DTA19"
+    },
+    {
+      "task": "qasper",
+      "index": 141,
+      "row": 141,
+      "length": 5258,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1276595744680851,
+      "response": "The article does not provide specific quantitative data on the improvement gained from Adversarial Reward Augmented Maximum Likelihood (ARAML)."
+    },
+    {
+      "task": "qasper",
+      "index": 145,
+      "row": 145,
+      "length": 5696,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8571428571428571,
+      "response": "The proposed DSC loss improves F1 scores by +0.58 for MRPC and +0.73 for QQP."
+    },
+    {
+      "task": "qasper",
+      "index": 149,
+      "row": 149,
+      "length": 2977,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "Traditional machine learning classifiers (NB, SVM, LR, GBT, RF) and neural network models (CNN, RNN, HybridCNN, LTC-RNN) are used on the dataset."
+    },
+    {
+      "task": "qasper",
+      "index": 153,
+      "row": 153,
+      "length": 5325,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1875,
+      "response": "An individual model consists of individual Bayesian models for each language coupled with crosslingual latent variables to incorporate soft role agreement between aligned constituents."
+    },
+    {
+      "task": "qasper",
+      "index": 157,
+      "row": 157,
+      "length": 5781,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2222222222222222,
+      "response": "NCEL outperforms state-of-the-art collective methods across five different datasets with an average gain of 1.5% in Micro F1 score."
+    },
+    {
+      "task": "qasper",
+      "index": 161,
+      "row": 161,
+      "length": 5777,
+      "mode": "micro-ortho-layercap",
+      "score": 0.21052631578947367,
+      "response": "Masking words in the decoder is helpful because it allows the model to learn to predict the next word based on the context of the remaining words, which is essential for generating coherent summaries."
+    },
+    {
+      "task": "qasper",
+      "index": 165,
+      "row": 165,
+      "length": 5136,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The provided text does not contain information about which eight NER tasks were evaluated."
+    },
+    {
+      "task": "qasper",
+      "index": 169,
+      "row": 169,
+      "length": 3864,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1702127659574468,
+      "response": "They compare with a baseline that uses POS tags, n-grams, and word2vec features."
+    },
+    {
+      "task": "qasper",
+      "index": 173,
+      "row": 173,
+      "length": 3620,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 177,
+      "row": 177,
+      "length": 4934,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "They used unigram features, readability features, and implicit incongruity features."
+    },
+    {
+      "task": "qasper",
+      "index": 181,
+      "row": 181,
+      "length": 6123,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18604651162790697,
+      "response": "The authors conduct experiments on irony generation and non-irony transformation using a large-scale Twitter dataset, including automatic evaluations, human evaluations, and additional experiments on sentiment and content preservation."
+    },
+    {
+      "task": "qasper",
+      "index": 185,
+      "row": 185,
+      "length": 3609,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4375,
+      "response": "The hyperparameters varied were the number of clusters (k) and the type of word vectors (in-domain vs. out-of-domain)."
+    },
+    {
+      "task": "qasper",
+      "index": 189,
+      "row": 189,
+      "length": 5087,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3333333333333333,
+      "response": "Text categorization, sentiment analysis, and topic modeling."
+    },
+    {
+      "task": "qasper",
+      "index": 193,
+      "row": 193,
+      "length": 4228,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18181818181818182,
+      "response": "They compare to MLP (modified for their representation) and Eusboost."
+    },
+    {
+      "task": "qasper",
+      "index": 197,
+      "row": 197,
+      "length": 5857,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8,
+      "response": "They evaluate on the Wall Street Journal (WSJ) portion of the Penn Treebank corpus."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 1,
+      "row": 1,
+      "length": 31888,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Mary's death."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 5,
+      "row": 6,
+      "length": 31695,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Mia"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 9,
+      "row": 12,
+      "length": 11413,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "50 years"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 13,
+      "row": 19,
+      "length": 9193,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Two"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 17,
+      "row": 26,
+      "length": 9196,
+      "mode": "micro-ortho-layercap",
+      "score": 0.26666666666666666,
+      "response": "Because he is a citizen of Athens."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 21,
+      "row": 33,
+      "length": 31891,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "She read novels."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 25,
+      "row": 42,
+      "length": 9191,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Athens"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 29,
+      "row": 48,
+      "length": 23855,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Methodism"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 33,
+      "row": 60,
+      "length": 8703,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "A living Image"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 37,
+      "row": 66,
+      "length": 12213,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "A doctor"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 41,
+      "row": 72,
+      "length": 31689,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Chess"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 45,
+      "row": 78,
+      "length": 31897,
+      "mode": "micro-ortho-layercap",
+      "score": 0.14285714285714285,
+      "response": "She spent her time reading novels, writing letters, and composing music."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 49,
+      "row": 88,
+      "length": 16797,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Failure"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 53,
+      "row": 95,
+      "length": 12214,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No one"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 57,
+      "row": 103,
+      "length": 31690,
+      "mode": "micro-ortho-layercap",
+      "score": 0.19047619047619047,
+      "response": "He asks Antonius if he is prepared to play chess with him."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 61,
+      "row": 107,
+      "length": 31883,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "She was forced to marry him by poverty."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 65,
+      "row": 114,
+      "length": 23860,
+      "mode": "micro-ortho-layercap",
+      "score": 0.36363636363636365,
+      "response": "They go to the Baptist church."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 69,
+      "row": 125,
+      "length": 9194,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The agreement to die."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 73,
+      "row": 129,
+      "length": 31889,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Mary"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 77,
+      "row": 135,
+      "length": 12216,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "In a sterile room"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 81,
+      "row": 140,
+      "length": 31725,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Saltram's marriage to Gravener was confirmed."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 85,
+      "row": 148,
+      "length": 8706,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "The coffin"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 89,
+      "row": 155,
+      "length": 16815,
+      "mode": "micro-ortho-layercap",
+      "score": 0.13333333333333333,
+      "response": "By waiting for a future where he would be a ghost."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 93,
+      "row": 162,
+      "length": 11578,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5833333333333334,
+      "response": "That artists laugh at his work and that his name is a term of contempt in the studios."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 97,
+      "row": 167,
+      "length": 23853,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Dave cut Jim's shirt."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 101,
+      "row": 175,
+      "length": 16802,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "They stared at him and followed him around."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 105,
+      "row": 184,
+      "length": 8703,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "On Atlas mountain"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 109,
+      "row": 190,
+      "length": 19262,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The young lady from Maine."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 113,
+      "row": 196,
+      "length": 13723,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Powder"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 2,
+      "row": 2,
+      "length": 17443,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Battle Creek"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 6,
+      "row": 6,
+      "length": 15809,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Thirukkalacherry is a village in the Tranquebar (Bylakuppe) area of Karnataka."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 10,
+      "row": 10,
+      "length": 16932,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1974"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 14,
+      "row": 14,
+      "length": 16718,
+      "mode": "micro-ortho-layercap",
+      "score": 0.06896551724137931,
+      "response": "The forests of Mara and Mondrem are located in Cheshire, England, and share a common deer species (the fallow deer) with the forests of the"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 18,
+      "row": 18,
+      "length": 14581,
+      "mode": "micro-ortho-layercap",
+      "score": 0.08695652173913043,
+      "response": "The song that came out ahead of The Wanted's \"Lightning\" on the UK Singles Chart was \"Glad to Be Around\" by The Script, which"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 22,
+      "row": 22,
+      "length": 5414,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "Jones Beach Island"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 26,
+      "row": 26,
+      "length": 16635,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Ribosomes"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 30,
+      "row": 30,
+      "length": 17077,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "1.2 million"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 34,
+      "row": 34,
+      "length": 15022,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "Troy"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 38,
+      "row": 38,
+      "length": 17063,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8,
+      "response": "Xcel Energy"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 42,
+      "row": 42,
+      "length": 12850,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "Eileen Atkins"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 46,
+      "row": 46,
+      "length": 11431,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "YIVO"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 50,
+      "row": 50,
+      "length": 5200,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Alberic II of Spoleto"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 54,
+      "row": 54,
+      "length": 9405,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Nissan Motorsport"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 58,
+      "row": 58,
+      "length": 15940,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "2010"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 62,
+      "row": 62,
+      "length": 15989,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "2005"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 66,
+      "row": 66,
+      "length": 13787,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Deftones"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 70,
+      "row": 70,
+      "length": 14212,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1930"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 74,
+      "row": 74,
+      "length": 12079,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Morgan Llywelyn"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 78,
+      "row": 78,
+      "length": 5528,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "Coaxial cable"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 82,
+      "row": 82,
+      "length": 15053,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Hawaii"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 86,
+      "row": 86,
+      "length": 16272,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Democritus"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 90,
+      "row": 90,
+      "length": 12300,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2857142857142857,
+      "response": "The University of Colorado Boulder (now the Colorado Buffaloes) is a member of the Pac-12 Conference."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 94,
+      "row": 94,
+      "length": 11704,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1,
+      "response": "No, Duke Energy is headquartered in Charlotte, North Carolina, while Affiliated Managers Group is headquartered in New York City."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 98,
+      "row": 98,
+      "length": 10206,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Bill McCutcheon"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 102,
+      "row": 102,
+      "length": 12472,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "\"Pinball Wizard\""
+    },
+    {
+      "task": "hotpotqa",
+      "index": 106,
+      "row": 106,
+      "length": 16881,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Wayne Berrett"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 110,
+      "row": 110,
+      "length": 16702,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Montana's governor"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 114,
+      "row": 114,
+      "length": 4752,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Albert Park"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 118,
+      "row": 118,
+      "length": 12913,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "WNYC"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 122,
+      "row": 122,
+      "length": 14417,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4444444444444444,
+      "response": "Disappearance of people and paranormal phenomena."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 126,
+      "row": 126,
+      "length": 5240,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5714285714285714,
+      "response": "Umina Beach"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 130,
+      "row": 130,
+      "length": 14225,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Video game"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 134,
+      "row": 134,
+      "length": 16989,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "Operation Downfall"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 138,
+      "row": 138,
+      "length": 16898,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "New Zealand"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 142,
+      "row": 142,
+      "length": 17191,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Worcester Polytechnic Institute"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 146,
+      "row": 146,
+      "length": 16142,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18181818181818182,
+      "response": "No, the French Spaniel is not universally recognized, whereas the Beagle is."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 150,
+      "row": 150,
+      "length": 15194,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Britain"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 154,
+      "row": 154,
+      "length": 6449,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4444444444444444,
+      "response": "No, Clans was created by Leo Colovini while Drunter und Dr\u00fcber was created by Klaus Teuber."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 158,
+      "row": 158,
+      "length": 11372,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1111111111111111,
+      "response": "Brandon James Routh's career as an actor led him to move to the city where Brian Ralston lives."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 162,
+      "row": 162,
+      "length": 11612,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Bill Miner"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 166,
+      "row": 166,
+      "length": 16635,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "Actor and Director"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 170,
+      "row": 170,
+      "length": 16082,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The organization is the MBL's Josephine Bay Paul Center for Comparative Molecular Biology and Evolution."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 174,
+      "row": 174,
+      "length": 14631,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Babylon"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 178,
+      "row": 178,
+      "length": 8104,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "J\u0101nis V\u0101cietis"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 182,
+      "row": 182,
+      "length": 12590,
+      "mode": "micro-ortho-layercap",
+      "score": 0.09523809523809523,
+      "response": "The punter for the Dallas Cowboys in the 1980s was Jim Brown, and he played college football at the University of Mississippi."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 186,
+      "row": 186,
+      "length": 15986,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5714285714285714,
+      "response": "Brothers Quay won more awards."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 190,
+      "row": 190,
+      "length": 15317,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "The Thames"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 194,
+      "row": 194,
+      "length": 17147,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "26,000"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 198,
+      "row": 198,
+      "length": 17085,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Mike Allred"
+    },
+    {
+      "task": "qasper",
+      "index": 2,
+      "row": 2,
+      "length": 4357,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "0.028"
+    },
+    {
+      "task": "qasper",
+      "index": 6,
+      "row": 6,
+      "length": 5732,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The task is evaluated using a low-context importance annotation scheme to create a new benchmark corpus for concept-map-based multi-document summarization."
+    },
+    {
+      "task": "qasper",
+      "index": 10,
+      "row": 10,
+      "length": 4579,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2608695652173913,
+      "response": "The sources of the datasets are scripts from the TV sitcom Friends and chat logs from the social media platform Twitter."
+    },
+    {
+      "task": "qasper",
+      "index": 14,
+      "row": 14,
+      "length": 4773,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Yes, they developed and released the new dataset (ZuCo 1.0 and ZuCo 2.0) as part of their research on human language processing and natural reading."
+    },
+    {
+      "task": "qasper",
+      "index": 18,
+      "row": 18,
+      "length": 5086,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5925925925925926,
+      "response": "Neutral features, maximum entropy regularization, and KL divergence."
+    },
+    {
+      "task": "qasper",
+      "index": 22,
+      "row": 22,
+      "length": 5178,
+      "mode": "micro-ortho-layercap",
+      "score": 0.21052631578947367,
+      "response": "The baseline was a context-agnostic machine translation system trained on 6 million sentence pairs."
+    },
+    {
+      "task": "qasper",
+      "index": 26,
+      "row": 26,
+      "length": 3118,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The encoder is an LSTM-based character sequence encoder."
+    },
+    {
+      "task": "qasper",
+      "index": 30,
+      "row": 30,
+      "length": 3985,
+      "mode": "micro-ortho-layercap",
+      "score": 0.17777777777777778,
+      "response": "BLEU-1/4, ROUGE-1/4, Distinctive Unigrams, Recipe-Level Coherence, and Recipe Step Entailment."
+    },
+    {
+      "task": "qasper",
+      "index": 34,
+      "row": 34,
+      "length": 4656,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 38,
+      "row": 38,
+      "length": 5587,
+      "mode": "micro-ortho-layercap",
+      "score": 0.16666666666666666,
+      "response": "They compared the 9-layer sMBR model with the 8-layer sMBR model and the 6-layer sMBR model."
+    },
+    {
+      "task": "qasper",
+      "index": 42,
+      "row": 42,
+      "length": 2664,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1891891891891892,
+      "response": "Models are evaluated by training an encoder-decoder pair to optimize a constrained objective balancing communication cost and reconstruction loss, with performance measured by token retention rates and exact match accuracy on a Yelp review corpus."
+    },
+    {
+      "task": "qasper",
+      "index": 46,
+      "row": 46,
+      "length": 2425,
+      "mode": "micro-ortho-layercap",
+      "score": 0.12121212121212122,
+      "response": "The toolkit includes a Block Zoo with reusable components like embedding, CNN/RNN, Transformer, and attention mechanisms, and a Model Zoo with end-to-end network templates for common NLP tasks."
+    },
+    {
+      "task": "qasper",
+      "index": 50,
+      "row": 50,
+      "length": 3527,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "They test their method on predicting hashtags for social media posts."
+    },
+    {
+      "task": "qasper",
+      "index": 54,
+      "row": 54,
+      "length": 20100,
+      "mode": "micro-ortho-layercap",
+      "score": 0.34782608695652173,
+      "response": "The ML methods aim to identify argument components such as claims, grounds, backing, warrant, rebuttal, refutation, and refutation."
+    },
+    {
+      "task": "qasper",
+      "index": 58,
+      "row": 58,
+      "length": 6597,
+      "mode": "micro-ortho-layercap",
+      "score": 0.35,
+      "response": "The model is applied to two datasets: the expanded `Conversations` dataset from Wikipedia and the `Change` dataset from the subreddit Change.org."
+    },
+    {
+      "task": "qasper",
+      "index": 62,
+      "row": 62,
+      "length": 3196,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4375,
+      "response": "2.11 BLEU, 1.7 FKGL, and 1.07 SARI"
+    },
+    {
+      "task": "qasper",
+      "index": 66,
+      "row": 66,
+      "length": 5173,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Crowdsourcing"
+    },
+    {
+      "task": "qasper",
+      "index": 70,
+      "row": 70,
+      "length": 5572,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No, they report results on three datasets including FSD (Chinese), Twitter (English), and Google (English)."
+    },
+    {
+      "task": "qasper",
+      "index": 74,
+      "row": 74,
+      "length": 5799,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The paper explores word embeddings, phrase embeddings, and sentence embeddings."
+    },
+    {
+      "task": "qasper",
+      "index": 78,
+      "row": 78,
+      "length": 2193,
+      "mode": "micro-ortho-layercap",
+      "score": 0.07407407407407407,
+      "response": "CNNs for painting embedding and seq2seq models for language style transfer"
+    },
+    {
+      "task": "qasper",
+      "index": 82,
+      "row": 82,
+      "length": 3370,
+      "mode": "micro-ortho-layercap",
+      "score": 0.30985915492957744,
+      "response": "They propose an extended middle context representation that uses all parts of the sentence (the relation arguments, left of the arguments, between the arguments, and right of the arguments) with special attention paid to the middle part."
+    },
+    {
+      "task": "qasper",
+      "index": 86,
+      "row": 86,
+      "length": 2562,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Multi30K"
+    },
+    {
+      "task": "qasper",
+      "index": 90,
+      "row": 90,
+      "length": 5654,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "SQuAD and Zhou2017NeuralQA (Zhou2017NeuralQG)"
+    },
+    {
+      "task": "qasper",
+      "index": 94,
+      "row": 94,
+      "length": 4749,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "IMDb movie reviews"
+    },
+    {
+      "task": "qasper",
+      "index": 98,
+      "row": 98,
+      "length": 6614,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The proposed qualitative annotation schema categorizes gold standards into six dimensions: linguistic complexity, reasoning types, factual correctness, and knowledge sources, while also identifying specific linguistic features like redundancy, synonym usage, and negation."
+    },
+    {
+      "task": "qasper",
+      "index": 102,
+      "row": 102,
+      "length": 3139,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "Linear SVM, BiLSTM, and CNN models are used in the experiment."
+    },
+    {
+      "task": "qasper",
+      "index": 106,
+      "row": 106,
+      "length": 6128,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5882352941176471,
+      "response": "The combination of rewards for reinforcement learning includes irony accuracy and sentiment preservation."
+    },
+    {
+      "task": "qasper",
+      "index": 110,
+      "row": 110,
+      "length": 5420,
+      "mode": "micro-ortho-layercap",
+      "score": 0.34782608695652173,
+      "response": "The dataset is sourced from the Stanford dataset (STAN), created by Bansal et al. (2018), which consists of 1,000 unique English hashtags from 10,000 tweets."
+    },
+    {
+      "task": "qasper",
+      "index": 114,
+      "row": 114,
+      "length": 3058,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 118,
+      "row": 118,
+      "length": 9250,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 122,
+      "row": 122,
+      "length": 3647,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18181818181818182,
+      "response": "No, Arabic is not one of the 11 languages in CoVoST."
+    },
+    {
+      "task": "qasper",
+      "index": 126,
+      "row": 126,
+      "length": 3256,
+      "mode": "micro-ortho-layercap",
+      "score": 0.7272727272727273,
+      "response": "They test their conflict method on two tasks: Quora duplicate question pair detection and ranking questions in Bing's People Also Ask."
+    },
+    {
+      "task": "qasper",
+      "index": 130,
+      "row": 130,
+      "length": 2996,
+      "mode": "micro-ortho-layercap",
+      "score": 0.36363636363636365,
+      "response": "Manually categorizing baby images, analyzing adjectives for nouns, and using coreference graphs with Louvain clustering."
+    },
+    {
+      "task": "qasper",
+      "index": 134,
+      "row": 134,
+      "length": 4248,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The authors experimented with summarization algorithms provided by the Sumy package."
+    },
+    {
+      "task": "qasper",
+      "index": 138,
+      "row": 138,
+      "length": 3338,
+      "mode": "micro-ortho-layercap",
+      "score": 0.625,
+      "response": "Kannada, Hindi, Gujarati, Marathi, Tamil, Telugu, and Bengali"
+    },
+    {
+      "task": "qasper",
+      "index": 142,
+      "row": 142,
+      "length": 5715,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1875,
+      "response": "The authors present evidence by showing that misclassifications of hate samples as offensive are higher in datasets with specific language (African American Vernacular English) and geographic restrictions (United States) due to data collection biases, yet the model still accurately differentiates hate from offensive content in tweets lacking these biases."
+    },
+    {
+      "task": "qasper",
+      "index": 146,
+      "row": 146,
+      "length": 2393,
+      "mode": "micro-ortho-layercap",
+      "score": 0.24489795918367346,
+      "response": "The datasets used are the data from BIBREF0 (a corpus of 1000 words from the book Harry Potter and the Sorcerer's Stone) and eye-tracking, self-paced reading, and ERP data."
+    },
+    {
+      "task": "qasper",
+      "index": 150,
+      "row": 150,
+      "length": 2694,
+      "mode": "micro-ortho-layercap",
+      "score": 0.38461538461538464,
+      "response": "Bi-directional language models for augmenting the encoder and uni-directional models for augmenting the decoder."
+    },
+    {
+      "task": "qasper",
+      "index": 154,
+      "row": 154,
+      "length": 4215,
+      "mode": "micro-ortho-layercap",
+      "score": 0.17391304347826086,
+      "response": "The article does not provide information on how non-standard pronunciation is identified."
+    },
+    {
+      "task": "qasper",
+      "index": 158,
+      "row": 158,
+      "length": 6563,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "Yes, the data is de-identified."
+    },
+    {
+      "task": "qasper",
+      "index": 162,
+      "row": 162,
+      "length": 2535,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 166,
+      "row": 166,
+      "length": 3161,
+      "mode": "micro-ortho-layercap",
+      "score": 0.36363636363636365,
+      "response": "The training data was translated using Apertium."
+    },
+    {
+      "task": "qasper",
+      "index": 170,
+      "row": 170,
+      "length": 6686,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4186046511627907,
+      "response": "The political bias of different sources is accounted for by labeling outlets and using a balanced dataset of left-biased and right-biased articles."
+    },
+    {
+      "task": "qasper",
+      "index": 174,
+      "row": 174,
+      "length": 5935,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 178,
+      "row": 178,
+      "length": 8639,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0975609756097561,
+      "response": "The article does not specify the metrics used to establish that chatbots are more knowledgeable or better at learning and conversation."
+    },
+    {
+      "task": "qasper",
+      "index": 182,
+      "row": 182,
+      "length": 5123,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3170731707317073,
+      "response": "Gaussian-masked directional multi-head attention works by using a Gaussian mask to cast a local relationship between adjacent characters into a Gaussian weight, which is then combined with standard multi-head self-attention to generate sentence representations."
+    },
+    {
+      "task": "qasper",
+      "index": 186,
+      "row": 186,
+      "length": 3162,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 190,
+      "row": 190,
+      "length": 8028,
+      "mode": "micro-ortho-layercap",
+      "score": 0.25,
+      "response": "The model is compared to baseline models, a CNN sentence classifier, and a BERT QA model."
+    },
+    {
+      "task": "qasper",
+      "index": 194,
+      "row": 194,
+      "length": 5505,
+      "mode": "micro-ortho-layercap",
+      "score": 0.09523809523809523,
+      "response": "Yes, their NER model learns NER from both text and images by incorporating visual contexts into the traditional text-based NER baselines."
+    },
+    {
+      "task": "qasper",
+      "index": 198,
+      "row": 198,
+      "length": 2440,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The article does not contain information to answer this question."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 2,
+      "row": 2,
+      "length": 8703,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "On Atlas mountain"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 6,
+      "row": 8,
+      "length": 31713,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "American"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 10,
+      "row": 13,
+      "length": 11577,
+      "mode": "micro-ortho-layercap",
+      "score": 0.14285714285714285,
+      "response": "The Vervelle couple believe Grassou is the perfect match for their own family."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 14,
+      "row": 20,
+      "length": 13730,
+      "mode": "micro-ortho-layercap",
+      "score": 0.17391304347826086,
+      "response": "He was estranged from his siblings because he had quarreled with them over money."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 18,
+      "row": 28,
+      "length": 31719,
+      "mode": "micro-ortho-layercap",
+      "score": 0.36363636363636365,
+      "response": "She went back and destroyed it."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 22,
+      "row": 34,
+      "length": 12213,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The story provided does not contain information about a character named Anderson or any attractions he attracts."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 26,
+      "row": 44,
+      "length": 12219,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "To prevent the court from convicting him of murder."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 30,
+      "row": 49,
+      "length": 19258,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Miss Vane"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 34,
+      "row": 61,
+      "length": 11403,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "In the cupboard"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 38,
+      "row": 67,
+      "length": 31718,
+      "mode": "micro-ortho-layercap",
+      "score": 0.25,
+      "response": "To marry him."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 42,
+      "row": 73,
+      "length": 9198,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "He will not escape."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 46,
+      "row": 83,
+      "length": 16801,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "100 years"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 50,
+      "row": 89,
+      "length": 31885,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Mary"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 54,
+      "row": 96,
+      "length": 11579,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "\"Rubens, Rembrandt, Titian, Gerard Douw.\""
+    },
+    {
+      "task": "narrativeqa",
+      "index": 58,
+      "row": 104,
+      "length": 12214,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The Lord Mayor"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 62,
+      "row": 108,
+      "length": 13727,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Dr. Leon Sterndale"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 66,
+      "row": 118,
+      "length": 31714,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "He is destitute."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 70,
+      "row": 126,
+      "length": 11579,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "\"Rubens, Rembrandt, Titian, Gerard Douw.\""
+    },
+    {
+      "task": "narrativeqa",
+      "index": 74,
+      "row": 131,
+      "length": 31884,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Mary"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 78,
+      "row": 136,
+      "length": 11574,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "He wants his child to wed Pierre Grassou."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 82,
+      "row": 141,
+      "length": 19261,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Mary Ann"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 86,
+      "row": 152,
+      "length": 23854,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Orange"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 90,
+      "row": 156,
+      "length": 8703,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Apis"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 94,
+      "row": 163,
+      "length": 31882,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Charles"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 98,
+      "row": 170,
+      "length": 8707,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Strange dreams"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 102,
+      "row": 178,
+      "length": 16812,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "It is spelled \"fure\""
+    },
+    {
+      "task": "narrativeqa",
+      "index": 106,
+      "row": 186,
+      "length": 9199,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "A slave"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 110,
+      "row": 192,
+      "length": 13729,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1111111111111111,
+      "response": "Holmes' feet got wet because he was standing in the rain."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 114,
+      "row": 198,
+      "length": 31692,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "JOF"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 3,
+      "row": 3,
+      "length": 16915,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Jupiter"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 7,
+      "row": 7,
+      "length": 2298,
+      "mode": "micro-ortho-layercap",
+      "score": 0.25,
+      "response": "Both Pueraria and Pleiospilos are flowering plants."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 11,
+      "row": 11,
+      "length": 16715,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Warner Bros. Discovery"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 15,
+      "row": 15,
+      "length": 13030,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5714285714285714,
+      "response": "2000 Summer Olympics"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 19,
+      "row": 19,
+      "length": 16110,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Bob Dylan"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 23,
+      "row": 23,
+      "length": 11688,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Henry Winkler and Jay Leno"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 27,
+      "row": 27,
+      "length": 9988,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Dracula"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 31,
+      "row": 31,
+      "length": 15379,
+      "mode": "micro-ortho-layercap",
+      "score": 0.8,
+      "response": "A123 Systems"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 35,
+      "row": 35,
+      "length": 17044,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Mika H\u00e4kkinen"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 39,
+      "row": 39,
+      "length": 16512,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Around the World in 80 Days"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 43,
+      "row": 43,
+      "length": 16475,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Iran"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 47,
+      "row": 47,
+      "length": 10354,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "1813"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 51,
+      "row": 51,
+      "length": 16771,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Old Trafford Football Club"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 55,
+      "row": 55,
+      "length": 13828,
+      "mode": "micro-ortho-layercap",
+      "score": 0.1111111111111111,
+      "response": "No, Yoo-hoo is not a carbonated drink; it is a chocolate beverage, while Faygo is a carbonated lemon-lime soft drink."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 59,
+      "row": 59,
+      "length": 12066,
+      "mode": "micro-ortho-layercap",
+      "score": 0.11764705882352941,
+      "response": "Elephants are connected to Gajabrishta because the Sanskrit word \"Gajabrishta\" literally translates to \"elephant hip,\" referring to"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 63,
+      "row": 63,
+      "length": 14170,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Robin Wright"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 67,
+      "row": 67,
+      "length": 12924,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1,000"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 71,
+      "row": 71,
+      "length": 15939,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Philip K. Dick"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 75,
+      "row": 75,
+      "length": 6172,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "12"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 79,
+      "row": 79,
+      "length": 9189,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Steel Venom"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 83,
+      "row": 83,
+      "length": 9519,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "100 metres"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 87,
+      "row": 87,
+      "length": 16924,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "Hollywood"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 91,
+      "row": 91,
+      "length": 16991,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "7:00 PM"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 95,
+      "row": 95,
+      "length": 16957,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "200,000"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 99,
+      "row": 99,
+      "length": 16940,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3333333333333333,
+      "response": "Field Marshal Lord Harding"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 103,
+      "row": 103,
+      "length": 9501,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "2004"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 107,
+      "row": 107,
+      "length": 16473,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Juan Rulfo"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 111,
+      "row": 111,
+      "length": 16869,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5714285714285714,
+      "response": "Alice in Wonderland"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 115,
+      "row": 115,
+      "length": 12371,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Comedians"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 119,
+      "row": 119,
+      "length": 17732,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Norwood"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 123,
+      "row": 123,
+      "length": 15437,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "FEMSA"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 127,
+      "row": 127,
+      "length": 8257,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Quezon City"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 131,
+      "row": 131,
+      "length": 12180,
+      "mode": "micro-ortho-layercap",
+      "score": 0.13333333333333333,
+      "response": "No, Frank Lloyd is a British film director, while Olivier Assayas is a French film director."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 135,
+      "row": 135,
+      "length": 12446,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "Puli"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 139,
+      "row": 139,
+      "length": 17147,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Joe Gooch"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 143,
+      "row": 143,
+      "length": 15836,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "John Locke"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 147,
+      "row": 147,
+      "length": 13867,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "2012"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 151,
+      "row": 151,
+      "length": 16650,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "University of Bucharest"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 155,
+      "row": 155,
+      "length": 6296,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Louisville"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 159,
+      "row": 159,
+      "length": 9230,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "S Pictures"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 163,
+      "row": 163,
+      "length": 16957,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "Manistee County"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 167,
+      "row": 167,
+      "length": 4564,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Str\u00f8msgodset"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 171,
+      "row": 171,
+      "length": 16552,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Upper Nahrawan"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 175,
+      "row": 175,
+      "length": 6816,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Ten Walls"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 179,
+      "row": 179,
+      "length": 16939,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "They were both authors."
+    },
+    {
+      "task": "hotpotqa",
+      "index": 183,
+      "row": 183,
+      "length": 12418,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Yes"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 187,
+      "row": 187,
+      "length": 8078,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "1.2 miles"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 191,
+      "row": 191,
+      "length": 5782,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Allure"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 195,
+      "row": 195,
+      "length": 10928,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Two Episodes of Mash"
+    },
+    {
+      "task": "hotpotqa",
+      "index": 199,
+      "row": 199,
+      "length": 6576,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "No"
+    },
+    {
+      "task": "qasper",
+      "index": 3,
+      "row": 3,
+      "length": 2976,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6,
+      "response": "Context tweets (tweets that users replied to or quoted) are proposed as additional features to capture contextual information."
+    },
+    {
+      "task": "qasper",
+      "index": 7,
+      "row": 7,
+      "length": 6537,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3333333333333333,
+      "response": "CNN/DailyMail, NYT, and XSum"
+    },
+    {
+      "task": "qasper",
+      "index": 11,
+      "row": 11,
+      "length": 3196,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "English"
+    },
+    {
+      "task": "qasper",
+      "index": 15,
+      "row": 15,
+      "length": 17931,
+      "mode": "micro-ortho-layercap",
+      "score": 0.21428571428571427,
+      "response": "The authors used a domain-specific dataset of 100,000 Portuguese financial documents and a large-scale Portuguese financial corpus (PortuFin) for training and testing the intent classification system."
+    },
+    {
+      "task": "qasper",
+      "index": 19,
+      "row": 19,
+      "length": 5931,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6046511627906976,
+      "response": "SVM with unigram and bigram features, SVM with average word embedding, and CNN/RCNN models with and without user information."
+    },
+    {
+      "task": "qasper",
+      "index": 23,
+      "row": 23,
+      "length": 5342,
+      "mode": "micro-ortho-layercap",
+      "score": 0.15384615384615385,
+      "response": "LAS (Language Model Score) and LAS (Arcsine-Like Score)"
+    },
+    {
+      "task": "qasper",
+      "index": 27,
+      "row": 27,
+      "length": 9252,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No, WordNet is not useful for taxonomic reasoning for this task because the study found that WordNet-based probes did not improve model performance compared to other baselines, and the authors suggest that WordNet is not a suitable knowledge source for probing open-domain QA models."
+    },
+    {
+      "task": "qasper",
+      "index": 31,
+      "row": 31,
+      "length": 4678,
+      "mode": "micro-ortho-layercap",
+      "score": 0.04878048780487805,
+      "response": "They create templates and expression pools on their dataset."
+    },
+    {
+      "task": "qasper",
+      "index": 35,
+      "row": 35,
+      "length": 10626,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The authors are scholars from very different disciplines who have analyzed text as social and cultural data."
+    },
+    {
+      "task": "qasper",
+      "index": 39,
+      "row": 39,
+      "length": 5737,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 43,
+      "row": 43,
+      "length": 4248,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "ROUGE unigram score"
+    },
+    {
+      "task": "qasper",
+      "index": 47,
+      "row": 47,
+      "length": 4352,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5384615384615384,
+      "response": "They used the multilingual pronunciation corpus from Wiktionary and the Carnegie Pronunciation Dictionary."
+    },
+    {
+      "task": "qasper",
+      "index": 51,
+      "row": 51,
+      "length": 5895,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "No, the authors do not mention using pretrained embeddings in their model."
+    },
+    {
+      "task": "qasper",
+      "index": 55,
+      "row": 55,
+      "length": 5118,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The question cannot be answered based on the provided text."
+    },
+    {
+      "task": "qasper",
+      "index": 59,
+      "row": 59,
+      "length": 3071,
+      "mode": "micro-ortho-layercap",
+      "score": 0.07692307692307693,
+      "response": "No, the pipeline components were not based on deep learning models; they used Freeling library, Eudoc, and Freeling for part-of-speech tagging, and Freeling for dependency parsing."
+    },
+    {
+      "task": "qasper",
+      "index": 63,
+      "row": 63,
+      "length": 5180,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 67,
+      "row": 67,
+      "length": 10319,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3333333333333333,
+      "response": "Logistic Regression and deep learning models (specifically RQE)."
+    },
+    {
+      "task": "qasper",
+      "index": 71,
+      "row": 71,
+      "length": 2485,
+      "mode": "micro-ortho-layercap",
+      "score": 0.17391304347826086,
+      "response": "The best performing model was the ensemble of configurations II and IV, achieving a macro-F1 score of 0.673 on the external development set."
+    },
+    {
+      "task": "qasper",
+      "index": 75,
+      "row": 75,
+      "length": 2996,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "They translate each word in the source language into English using a bilingual dictionary."
+    },
+    {
+      "task": "qasper",
+      "index": 79,
+      "row": 79,
+      "length": 3771,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 83,
+      "row": 83,
+      "length": 4370,
+      "mode": "micro-ortho-layercap",
+      "score": 0.3333333333333333,
+      "response": "Three (Person, Location, and Organization)"
+    },
+    {
+      "task": "qasper",
+      "index": 87,
+      "row": 87,
+      "length": 5122,
+      "mode": "micro-ortho-layercap",
+      "score": 0.03636363636363636,
+      "response": "The strong baselines model is compared to other LSTM models, specifically LSTM models that incorporate dictionaries into neural networks for CWS."
+    },
+    {
+      "task": "qasper",
+      "index": 91,
+      "row": 91,
+      "length": 6194,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Existing approaches include bag-of-words representations (BOW), term selection methods, and the use of structured information encoded as proposed in BIBREF7."
+    },
+    {
+      "task": "qasper",
+      "index": 95,
+      "row": 95,
+      "length": 2041,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18181818181818182,
+      "response": "Yes, BIBREF1, BIBREF2, and BIBREF3 were evaluated in previous work."
+    },
+    {
+      "task": "qasper",
+      "index": 99,
+      "row": 99,
+      "length": 3196,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5263157894736842,
+      "response": "WikiSmall: 82,000 sentence pairs; WikiLarge: 200,000 sentence pairs"
+    },
+    {
+      "task": "qasper",
+      "index": 103,
+      "row": 103,
+      "length": 2055,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18181818181818182,
+      "response": "No, the answered questions do not measure for the usefulness of the answer."
+    },
+    {
+      "task": "qasper",
+      "index": 107,
+      "row": 107,
+      "length": 2191,
+      "mode": "micro-ortho-layercap",
+      "score": 0.375,
+      "response": "The authors demonstrate limitations in the generated English poem's performance with Shakespeare style transfer when the style transfer dataset lacks similar words in the training set, as well as the need for future experimentation with GANs and cross-aligned auto-encoders."
+    },
+    {
+      "task": "qasper",
+      "index": 111,
+      "row": 111,
+      "length": 5173,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 115,
+      "row": 115,
+      "length": 3642,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "unanswerable"
+    },
+    {
+      "task": "qasper",
+      "index": 119,
+      "row": 119,
+      "length": 4630,
+      "mode": "micro-ortho-layercap",
+      "score": 0.11764705882352941,
+      "response": "Yes, the images are from the ShapeWorldICE diagnostic benchmark, which uses abstract colored shapes to evaluate captioning models."
+    },
+    {
+      "task": "qasper",
+      "index": 123,
+      "row": 123,
+      "length": 5089,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2692307692307692,
+      "response": "The authors define robustness as the ability of a model to remain effective and not be overly sensitive to biases in prior knowledge, particularly when leveraging unlabeled features or neutral information."
+    },
+    {
+      "task": "qasper",
+      "index": 127,
+      "row": 127,
+      "length": 8187,
+      "mode": "micro-ortho-layercap",
+      "score": 0.18867924528301888,
+      "response": "They compared against other models that utilized different sentence encoder architectures, including RvNN, RvLM, and RvLM-2, as well as various baseline models such as RvLM-1, RvLM-3, and RvLM-4."
+    },
+    {
+      "task": "qasper",
+      "index": 131,
+      "row": 131,
+      "length": 3387,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "French"
+    },
+    {
+      "task": "qasper",
+      "index": 135,
+      "row": 135,
+      "length": 4831,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The previous state of the art was modeled using hierarchical LSTMs with a complete thread as context, which was later improved by attention-based models that explicitly select optimal context subsequences."
+    },
+    {
+      "task": "qasper",
+      "index": 139,
+      "row": 139,
+      "length": 3463,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2127659574468085,
+      "response": "The model performance on target language reading comprehension is competitive with zero-shot transfer from the same source language, but translation of training data degrades performance."
+    },
+    {
+      "task": "qasper",
+      "index": 143,
+      "row": 143,
+      "length": 5321,
+      "mode": "micro-ortho-layercap",
+      "score": 0.11764705882352941,
+      "response": "Yes, SVM, CNN, and BERT baselines were tested."
+    },
+    {
+      "task": "qasper",
+      "index": 147,
+      "row": 147,
+      "length": 3299,
+      "mode": "micro-ortho-layercap",
+      "score": 0.08163265306122448,
+      "response": "The article does not contain information about the specific data presented to subjects to elicit event-related responses."
+    },
+    {
+      "task": "qasper",
+      "index": 151,
+      "row": 151,
+      "length": 5690,
+      "mode": "micro-ortho-layercap",
+      "score": 0.358974358974359,
+      "response": "Weights are dynamically adjusted by associating a weight with each training example based on its probability $p_i$ and its inverse probability $1/p_i$."
+    },
+    {
+      "task": "qasper",
+      "index": 155,
+      "row": 155,
+      "length": 5948,
+      "mode": "micro-ortho-layercap",
+      "score": 0.07407407407407407,
+      "response": "The provided text does not contain information about a \"semicharacter architecture.\""
+    },
+    {
+      "task": "qasper",
+      "index": 159,
+      "row": 159,
+      "length": 2759,
+      "mode": "micro-ortho-layercap",
+      "score": 0.14285714285714285,
+      "response": "The baseline used was the Felice2014a system trained on the FCE dataset."
+    },
+    {
+      "task": "qasper",
+      "index": 163,
+      "row": 163,
+      "length": 2808,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "TF-IDF features"
+    },
+    {
+      "task": "qasper",
+      "index": 167,
+      "row": 167,
+      "length": 5363,
+      "mode": "micro-ortho-layercap",
+      "score": 0.19047619047619047,
+      "response": "They used a multinomial logistic regression model."
+    },
+    {
+      "task": "qasper",
+      "index": 171,
+      "row": 171,
+      "length": 5162,
+      "mode": "micro-ortho-layercap",
+      "score": 0.41379310344827586,
+      "response": "The ancient Chinese dataset comes from 1,200 ancient-modern Chinese articles collected from the internet."
+    },
+    {
+      "task": "qasper",
+      "index": 175,
+      "row": 175,
+      "length": 6196,
+      "mode": "micro-ortho-layercap",
+      "score": 0.06060606060606061,
+      "response": "The paper uses the Natura 2000 Natura 2000 Natura 2000 Natura 2000 dataset (specifically the Natura 2000 Natura 2000 dataset) as the ground truth for predicting species distribution and soil types, and the Scenicness"
+    },
+    {
+      "task": "qasper",
+      "index": 179,
+      "row": 179,
+      "length": 2667,
+      "mode": "micro-ortho-layercap",
+      "score": 0.06451612903225806,
+      "response": "No, the authors do not employ their indexing-based method to create a sample of a QA Wikipedia dataset; they use Lucene indexing to retrieve answer sentences from the entire Wikipedia for the answer retrieval task."
+    },
+    {
+      "task": "qasper",
+      "index": 183,
+      "row": 183,
+      "length": 5233,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The article does not specify the types of social media considered; it only mentions analyzing social media text in general."
+    },
+    {
+      "task": "qasper",
+      "index": 187,
+      "row": 187,
+      "length": 3647,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2727272727272727,
+      "response": "The corpus consists of 53 documents containing an average of 1,825 sentences and 10,000 tokens."
+    },
+    {
+      "task": "qasper",
+      "index": 191,
+      "row": 191,
+      "length": 4660,
+      "mode": "micro-ortho-layercap",
+      "score": 0.11764705882352941,
+      "response": "The training sets for these versions of ELMo are larger than the previous ones."
+    },
+    {
+      "task": "qasper",
+      "index": 195,
+      "row": 195,
+      "length": 5858,
+      "mode": "micro-ortho-layercap",
+      "score": 0.11764705882352941,
+      "response": "Yes, the experiments are conducted on Wall Street Journal (WSJ) portions of the Wall Street Journal (WSJ) corpus."
+    },
+    {
+      "task": "qasper",
+      "index": 199,
+      "row": 199,
+      "length": 6810,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5714285714285714,
+      "response": "On SimpleQuestions and WebQSP datasets."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 3,
+      "row": 3,
+      "length": 9194,
+      "mode": "micro-ortho-layercap",
+      "score": 0.25,
+      "response": "To persuade Socrates to escape."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 7,
+      "row": 9,
+      "length": 8709,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "The priests"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 11,
+      "row": 14,
+      "length": 11572,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Elie Magus"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 15,
+      "row": 23,
+      "length": 9195,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "He is compared to a slave."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 19,
+      "row": 30,
+      "length": 16801,
+      "mode": "micro-ortho-layercap",
+      "score": 0.11764705882352941,
+      "response": "Because he is furious that Beerbohm nodded and smiled to him."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 23,
+      "row": 37,
+      "length": 13725,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "To investigate a murder."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 27,
+      "row": 45,
+      "length": 16806,
+      "mode": "micro-ortho-layercap",
+      "score": 0.15384615384615385,
+      "response": "He wore a uniformed crowd."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 31,
+      "row": 56,
+      "length": 31715,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "As a lecturer"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 35,
+      "row": 63,
+      "length": 23853,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Orange County"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 39,
+      "row": 68,
+      "length": 19256,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Her mother"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 43,
+      "row": 76,
+      "length": 13729,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "Brenda"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 47,
+      "row": 84,
+      "length": 13729,
+      "mode": "micro-ortho-layercap",
+      "score": 0.125,
+      "response": "Holmes' feet got wet because he was standing in the rain."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 51,
+      "row": 93,
+      "length": 9203,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "He believes he will be judged by the gods."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 55,
+      "row": 97,
+      "length": 11568,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "That artists laugh at his work."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 59,
+      "row": 105,
+      "length": 31886,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "She learns to struggle for resignation and to find support in benevolence and religion."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 63,
+      "row": 110,
+      "length": 31713,
+      "mode": "micro-ortho-layercap",
+      "score": 1.0,
+      "response": "American"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 67,
+      "row": 119,
+      "length": 11403,
+      "mode": "micro-ortho-layercap",
+      "score": 0.5,
+      "response": "In the cupboard"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 71,
+      "row": 127,
+      "length": 23853,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Dave Weston"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 75,
+      "row": 133,
+      "length": 16806,
+      "mode": "micro-ortho-layercap",
+      "score": 0.36363636363636365,
+      "response": "He was very hardly used."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 79,
+      "row": 137,
+      "length": 11410,
+      "mode": "micro-ortho-layercap",
+      "score": 0.15384615384615385,
+      "response": "He discovered that Rosalie had spoken to Gorenflot."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 83,
+      "row": 145,
+      "length": 11576,
+      "mode": "micro-ortho-layercap",
+      "score": 0.25,
+      "response": "A bottle of wine"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 87,
+      "row": 153,
+      "length": 11409,
+      "mode": "micro-ortho-layercap",
+      "score": 0.6666666666666666,
+      "response": "M. de Merret"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 91,
+      "row": 157,
+      "length": 13727,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Three"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 95,
+      "row": 164,
+      "length": 11405,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "A novel by Honor\u00e9 de Balzac."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 99,
+      "row": 171,
+      "length": 11573,
+      "mode": "micro-ortho-layercap",
+      "score": 0.4,
+      "response": "In a studio in the Rue du Temple."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 103,
+      "row": 180,
+      "length": 31886,
+      "mode": "micro-ortho-layercap",
+      "score": 0.2857142857142857,
+      "response": "Mary and Ann meet in Lisbon."
+    },
+    {
+      "task": "narrativeqa",
+      "index": 107,
+      "row": 187,
+      "length": 19258,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "To make him"
+    },
+    {
+      "task": "narrativeqa",
+      "index": 111,
+      "row": 194,
+      "length": 23854,
+      "mode": "micro-ortho-layercap",
+      "score": 0.0,
+      "response": "Orange"
+    }
+  ]
+}
