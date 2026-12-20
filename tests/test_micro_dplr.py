@@ -1,5 +1,8 @@
 """Unit tests for MicroHeadDPLR, Lean P0 numerical invariants, and LESSPositiveState."""
 
+from unittest.mock import patch
+
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -8,6 +11,7 @@ from any2rwkv.tmix import (
     MicroHeadDPLR,
     chunk_dplr_parallel_reads,
     chunk_dplr_scan,
+    micro_dplr,
     sequential_dplr_scan,
 )
 from paper.experiments.grouped import GroupedState
@@ -181,6 +185,71 @@ def test_causal_blend_short_chunks_and_capped_router():
     assert seq.shape == states.shape == (4, 0, 4, 4)
     _, final = micro.parallel_blend(k[:, :7], v[:, :7], q[:7], logz[:7], local[:7])
     torch.testing.assert_close(final, last, rtol=1e-5, atol=2e-6)
+
+
+requires_triton = pytest.mark.skipif(
+    not torch.cuda.is_available() or micro_dplr.triton is None, reason="requires CUDA and Triton",
+)
+
+
+@requires_triton
+@pytest.mark.parametrize("groups,heads", [(2, 8), (4, 24)])
+@pytest.mark.parametrize("mode", ["ortho_dplr", "kda"])
+@pytest.mark.parametrize("state_dtype,count_mode,length", [
+    (torch.float16, "raw", 67),
+    (torch.bfloat16, "neff_unit", 67),
+    (torch.float32, "neff_eta", 512),
+    (torch.float16, "neff_unit_groupmean", 7),
+])
+@torch.no_grad()
+def test_triton_sequential_blend(groups, heads, mode, state_dtype, count_mode, length):
+    torch.manual_seed(42)
+    net = MicroHeadDPLR(groups=groups, heads=heads, mode=mode).cuda()
+    net.w_up.normal_(0, 0.3)
+    net.k_up.normal_(0, 0.1)
+    net.q_up.normal_(0, 0.1)
+    if mode == "ortho_dplr":
+        net.d_up.normal_(0, 0.5)
+    # Make the gate sensitive to both effective counts and readout errors.
+    net.ratio[:, -2].fill_(0.25)
+    net.rel_w.normal_(0, 0.05)
+    key, value = torch.randn(2, length, groups, 512, device="cuda").transpose(1, 2)[..., ::2]
+    query, local = torch.randn(2, heads, length, 256, device="cuda").transpose(1, 2)
+    logz = torch.randn(heads, length, device="cuda").T
+    args = key, value, query, logz, local
+    opts = dict(state_dtype=state_dtype, count_mode=count_mode, clamp_counts=17, gate_scale=0.8)
+    kernel = micro_dplr._sequential_reads_kernel
+    with patch.object(kernel, "run", wraps=kernel.run) as launch:
+        ref, ref_state = net.sequential_blend(*args, **opts, use_triton=False)
+        launch.assert_not_called()
+        out, state = net.sequential_blend(*args, **opts, use_triton=True)
+        launch.assert_called_once()
+    torch.testing.assert_close(out, ref, atol=2e-6, rtol=1e-5)
+    torch.testing.assert_close(state, ref_state, atol=2e-6, rtol=1e-5)
+
+
+@requires_triton
+@pytest.mark.parametrize("length,dtype", [
+    (0, torch.float16), (1, torch.float16), (7, torch.bfloat16), (4096, torch.float16),
+])
+def test_triton_rounded_reads_and_writeback_observer(length, dtype):
+    from paper.experiments.run_2b_fp16_suite import Writebacks
+
+    torch.manual_seed(7)
+    net = MicroHeadDPLR(groups=1, heads=2, width=8, blocks=2, rank=4, dynamic_gate=False).cuda()
+    # Zero keys and queries select the first state row exactly. A unit gate
+    # exposes every rounded write with no readout reduction error.
+    k = torch.zeros(1, length, 8, device="cuda")
+    q = torch.zeros(length, 2, 8, device="cuda")
+    args = k, torch.randn_like(k), q, q[..., 0], q
+    out, state = net.sequential_blend(*args, state_dtype=dtype, gate_scale=2.0)
+    observer = Writebacks(dtype, check_less=False)
+    with observer.capture():
+        ref, ref_state = net.sequential_blend(*args, state_dtype=dtype, gate_scale=2.0)
+    if length:
+        observer.summarize(ref_state, length, 0, {})
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    torch.testing.assert_close(state, ref_state, atol=0, rtol=0)
 
 
 def test_chronological_targets_recover_dense_attention():

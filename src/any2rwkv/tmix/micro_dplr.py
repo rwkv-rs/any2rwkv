@@ -8,6 +8,17 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+try:
+    import triton
+    import triton.language as tl
+    from triton.language.extra.cuda import libdevice
+except ImportError:
+    triton = None
+
+
+_ORIG_TENSOR_TO = torch.Tensor.to
+_COUNT_MODES = ("raw", "neff_unit", "neff_unit_groupmean", "neff_eta")
+
 
 def chunk_dplr_scan(
     u: torch.Tensor,
@@ -208,6 +219,73 @@ def sequential_dplr_scan(
             outs.append(state.to(comp_dtype))
     boundaries = torch.stack(outs, dim=1) if outs else state[:, None].to(comp_dtype)[:, :0]
     return boundaries, state, overflows
+
+
+if triton is not None:
+    @triton.jit
+    def _split_four(x):
+        even, odd = tl.split(tl.reshape(x, (x.shape[0], x.shape[1] // 4, 2, 2)))
+        x0, x2 = tl.split(even)
+        x1, x3 = tl.split(odd)
+        return x0, x1, x2, x3
+
+    @triton.jit
+    def _sequential_reads_kernel(
+        U, V, Eta, LogW, Delta, R, Reads, State, Counts,
+        length, stride_vg, stride_vt, stride_vd, BLOCKS: tl.constexpr, Q_PER_GROUP: tl.constexpr,
+        DK: tl.constexpr, DV: tl.constexpr, BV: tl.constexpr, COUNT_MODE: tl.constexpr,
+    ):
+        # Value columns evolve independently. Each program keeps all keys for its
+        # columns in registers through the entire sequence, including readout.
+        tile = tl.program_id(0)
+        h = tl.program_id(1)
+        h_tot = tl.num_programs(1)
+        group = h // BLOCKS
+        block = h % BLOCKS
+        k = tl.arange(0, DK)
+        j = tile * BV + tl.arange(0, BV)
+        v_ptr = V + group * stride_vg + (block * DV + j) * stride_vd
+        state = tl.full((BV, DK), 0.0, tl.float32)
+        n_cur = 0.0
+
+        for t in tl.range(length, num_stages=3):
+            t64 = t.to(tl.int64)
+            row = h.to(tl.int64) * length + t64
+            u = tl.load(U + row * DK + k)
+            w = libdevice.exp(tl.load(LogW + row * DK + k))
+            eta = tl.load(Eta + row)
+            v = tl.load(v_ptr + t64 * stride_vt).to(tl.float32)
+            decayed = w[None, :] * state
+            if DK >= 4:
+                # Match the four-key FP32 partials of the CUDA batched GEMV.
+                u0, u1, u2, u3 = _split_four(u[None, :])
+                d0, d1, d2, d3 = _split_four(decayed)
+                partial = tl.fma(u1, d1, u0 * d0)
+                partial = tl.fma(u2, d2, partial)
+                pred = tl.sum(tl.fma(u3, d3, partial), axis=1)
+            else:
+                pred = tl.sum(u[None, :] * decayed, axis=1)
+            key = eta * u
+            a = key
+            if Delta is not None:
+                a = key + tl.load(Delta + row * DK + k)
+            nxt = decayed + key[None, :] * v[:, None] - a[None, :] * pred[:, None]
+            # Both the inclusive read and the next step see the stored precision.
+            state = nxt.to(State.dtype.element_ty).to(tl.float32)
+
+            for q in tl.static_range(Q_PER_GROUP):
+                head = (group * Q_PER_GROUP + q) * BLOCKS + block
+                r = tl.load(R + (head.to(tl.int64) * length + t64) * DK + k)
+                read = tl.sum(r[None, :] * state, axis=1)
+                tl.store(Reads + (t64 * h_tot * Q_PER_GROUP + head) * DV + j, read)
+
+            if COUNT_MODE != 0:
+                if tile == 0:
+                    inc = eta if COUNT_MODE == 2 else 1.0
+                    n_cur = tl.sum(u * u * w, axis=0) * n_cur + inc
+                    tl.store(Counts + t64 * h_tot + h, n_cur)
+
+        tl.store(State + (h * DK + k[:, None]) * DV + j[None, :], tl.trans(state))
 
 
 def _mass_features(q: torch.Tensor, logz: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
@@ -486,45 +564,70 @@ class MicroHeadDPLR(nn.Module):
         clamp_counts: int | None = None,
         count_mode: str = "raw",
         gate_scale: float = 1.0,
+        use_triton: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Token-by-token deployment path with exact persistent state dtype rounding."""
+        """Round the persistent state before every read and subsequent write.
+
+        Use Triton on supported CUDA inputs unless ``use_triton=False`` requests the reference.
+        """
+        if count_mode not in _COUNT_MODES:
+            raise ValueError(f"Unsupported count_mode {count_mode!r}; expected {_COUNT_MODES}")
         u, eta, log_w, delta = self.writes(key)
-        v_blocks = value.float().unflatten(-1, (self.blocks, self.dv)).transpose(1, 2).flatten(0, 1)
         r = self.reads(query)
         h_tot, length, dk = u.shape
         dv = self.dv
-        state = torch.zeros(h_tot, dk, dv, dtype=state_dtype, device=u.device)
         reads_out = torch.empty(
             length, self.heads, self.blocks, dv, dtype=torch.float32, device=u.device,
         )
         track_neff = count_mode != "raw"
-        if track_neff:
-            w_bar = (u.square() * log_w.exp()).sum(dim=-1)  # [h_tot, length]
-            inc = (
-                eta.squeeze(-1)
-                if count_mode == "neff_eta"
-                else torch.ones_like(w_bar)
-            )
-            n_cur = torch.zeros(h_tot, dtype=torch.float32, device=u.device)
-            n_eff = torch.empty(length, h_tot, dtype=torch.float32, device=u.device)
-        for t in range(length):
-            w_t = log_w[:, t].exp().unsqueeze(-1)
-            decayed = w_t * state.float()
-            u_t = u[:, t]
-            v_t = v_blocks[:, t]
-            eta_t = eta[:, t]
-            pred = (u_t.unsqueeze(1) @ decayed).squeeze(1)
-            a_t = eta_t * u_t if delta is None else eta_t * u_t + delta[:, t]
-            nxt = (
-                decayed + (eta_t * u_t).unsqueeze(-1) * v_t.unsqueeze(1)
-                - a_t.unsqueeze(-1) * pred.unsqueeze(1)
-            )
-            state = nxt.to(state_dtype)
-            st_gb = state.float().unflatten(0, (self.groups, self.blocks))
-            reads_out[t] = (r[:, :, t] @ st_gb).transpose(1, 2).flatten(0, 1)
+        n_eff = reads_out.new_empty(length, h_tot) if track_neff else None
+        if (
+            use_triton is not False and triton is not None and u.is_cuda and length > 0
+            and state_dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and all(0 < d <= 128 and d & (d - 1) == 0 for d in (dk, dv))
+            and torch.Tensor.to is _ORIG_TENSOR_TO  # Preserve per-write observers.
+        ):
+            state = torch.empty(h_tot, dk, dv, dtype=state_dtype, device=u.device)
+            bv = min(dv, 4)
+            with torch.cuda.device(u.device):
+                _sequential_reads_kernel[(dv // bv, h_tot)](
+                    u.contiguous(), value, eta.contiguous(), log_w.contiguous(),
+                    None if delta is None else delta.contiguous(),
+                    r.permute(0, 3, 1, 2, 4).contiguous(), reads_out, state, n_eff,
+                    length, *value.stride(), self.blocks, self.heads // self.groups, dk, dv, bv,
+                    COUNT_MODE=2 if count_mode == "neff_eta" else int(track_neff),
+                    # Keep multiply/add rounding separate in the state update, as in PyTorch.
+                    num_warps=max(1, dk // 32), enable_fp_fusion=False,
+                )
+        else:
+            v_blocks = value.float().unflatten(-1, (self.blocks, dv)).transpose(1, 2).flatten(0, 1)
+            state = torch.zeros(h_tot, dk, dv, dtype=state_dtype, device=u.device)
             if track_neff:
-                n_cur = w_bar[:, t] * n_cur + inc[:, t]
-                n_eff[t] = n_cur
+                w_bar = (u.square() * log_w.exp()).sum(dim=-1)  # [h_tot, length]
+                inc = (
+                    eta.squeeze(-1)
+                    if count_mode == "neff_eta"
+                    else torch.ones_like(w_bar)
+                )
+                n_cur = torch.zeros(h_tot, dtype=torch.float32, device=u.device)
+            for t in range(length):
+                w_t = log_w[:, t].exp().unsqueeze(-1)
+                decayed = w_t * state.float()
+                u_t = u[:, t]
+                v_t = v_blocks[:, t]
+                eta_t = eta[:, t]
+                pred = (u_t.unsqueeze(1) @ decayed).squeeze(1)
+                a_t = eta_t * u_t if delta is None else eta_t * u_t + delta[:, t]
+                nxt = (
+                    decayed + (eta_t * u_t).unsqueeze(-1) * v_t.unsqueeze(1)
+                    - a_t.unsqueeze(-1) * pred.unsqueeze(1)
+                )
+                state = nxt.to(state_dtype)
+                st_gb = state.float().unflatten(0, (self.groups, self.blocks))
+                reads_out[t] = (r[:, :, t] @ st_gb).transpose(1, 2).flatten(0, 1)
+                if track_neff:
+                    n_cur = w_bar[:, t] * n_cur + inc[:, t]
+                    n_eff[t] = n_cur
         local_hbd = local.float().unflatten(-1, (self.blocks, dv))
         if track_neff:
             counts = n_eff.unflatten(1, (self.groups, self.blocks))
