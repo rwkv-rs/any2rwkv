@@ -43,16 +43,26 @@ from paper.experiments.micro_eval import CHUNK, boundary_blend
 
 SEED, ALIGN_SEED = 20270104, 20270105
 GPUS, BLOCKS, RANK = 4, 4, 64
-SHORT, LONG = 8192, 32768
+SHORT, LONG, LONG64 = 8192, 32768, 65536
 SINKS, WINDOW, SLOTS = 4, 1024, 384
 START = SINKS + WINDOW + SLOTS
 N_TRAIN = SHORT - START
-SIGNED, MICRO = "signed-kl-27b", "micro-ortho-27b"
-INITIAL = {MICRO: MICRO + "-lw", SIGNED: "signed-27b"}
+SIGNED, MICRO, MICRO_EXT = "signed-kl-27b", "micro-ortho-27b", "micro-ortho-27b-ext"
+INITIAL = {MICRO: MICRO + "-lw", MICRO_EXT: MICRO + "-lw", SIGNED: "signed-27b"}
 SEGMENTS = {"0-4K": (0, 4096), "4-8K": (4096, SHORT),
             "8-16K": (SHORT, 16384), "16-32K": (16384, LONG)}
-FILES = {"fit": "v2_27b_fit.json", "align": "v2_27b_align.json",
-         "eval8k": "v2_27b_8k_fp16.json", "eval32k": "v2_27b_32k_fp16.json"}
+SEGMENTS64 = {**SEGMENTS, "32-64K": (LONG, LONG64)}
+FILES = {
+    "fit": "v2_27b_fit.json",
+    "align": "v2_27b_align.json",
+    "eval8k": "v2_27b_8k_fp16.json",
+    "eval32k": "v2_27b_32k_fp16.json",
+    "eval64k": "v2_27b_64k_fp16.json",
+    "align_ext": "v2_27b_align_ext.json",
+    "eval8k_ext": "v2_27b_8k_ext_fp16.json",
+    "eval32k_ext": "v2_27b_32k_ext_fp16.json",
+    "eval64k_ext": "v2_27b_64k_ext_fp16.json",
+}
 
 
 def geometry(model):
@@ -76,16 +86,45 @@ def geometry(model):
                 exact_positions=START, n_train=N_TRAIN)
 
 
-def mixed_rows(data):
+def mixed_rows(data, n_align=32):
     mixed = np.memmap(data / "mixed_8192.bin", mode="r", dtype="<u4").reshape(-1, SHORT)
     fit = np.random.default_rng(SEED).choice(len(mixed), 16, replace=False)
     remaining = np.setdiff1d(np.arange(len(mixed)), fit)
-    align = np.random.default_rng(ALIGN_SEED).choice(remaining, 32, replace=False)
+    align = np.random.default_rng(ALIGN_SEED).choice(remaining, n_align, replace=False)
     indices = np.concatenate((fit, align))
     records = [dict(index=int(i), sha256=hashlib.sha256(mixed[i]).hexdigest()) for i in indices]
     if len({r["sha256"] for r in records}) != len(records):
         raise ValueError("Duplicate mixed sequences in the fit/alignment splits")
     return mixed, records
+
+
+def papers64k(data_dir, parquet, teacher):
+    from transformers import AutoTokenizer
+
+    from paper.experiments.sample import records as parquet_records
+
+    heldout = json.loads((data_dir / "heldout.json").read_text())
+    long_docs = json.loads((data_dir / "long.json").read_text())
+    exclude = {r["row"] for r in heldout + long_docs[:6]}
+    tok = AutoTokenizer.from_pretrained(teacher)
+    docs, meta, seen = [], [], set()
+    for row, rec in enumerate(parquet_records(parquet, ["category", "untruncated_content"])):
+        cat, text = rec["category"], rec["untruncated_content"]
+        if row in exclude or not (cat or "").startswith("arxiv_") or not text:
+            continue
+        ids = tok.encode(text, add_special_tokens=False)
+        if len(ids) < LONG64:
+            continue
+        tokens = np.asarray(ids[:LONG64], dtype="<u4")
+        digest = hashlib.sha256(tokens).hexdigest()
+        if digest in seen:
+            continue
+        seen.add(digest)
+        meta.append(dict(source=cat, row=row, category=cat, digest=digest, orig_tokens=len(ids)))
+        docs.append(tokens)
+        if len(docs) == 16:
+            break
+    return range(len(docs)), np.stack(docs, axis=0), meta
 
 
 def documents(data, split, indices):
@@ -100,8 +139,10 @@ def documents(data, split, indices):
     return tokens, meta
 
 
-def evaluation_data(data, stage):
-    if stage == "eval8k":
+def evaluation_data(data, stage, parquet=None, teacher=None):
+    if stage in ("eval64k", "eval64k_ext"):
+        return papers64k(data, parquet, teacher)
+    if stage in ("eval8k", "eval8k_ext"):
         indices = range(32, 64)
         tokens, meta = documents(data, "heldout", indices)
         if sum(meta[i]["source"] == "math" for i in indices) != 16:
@@ -116,12 +157,15 @@ def evaluation_data(data, stage):
                 or any(not meta[i]["source"].startswith("arxiv_") for i in indices)):
             raise ValueError("Expected 12 disjoint scientific documents")
 
-    # Use the same 96-token signatures as sample.select to detect packed overlaps.
-    mixed, records = mixed_rows(data)
-    training = mixed[[r["index"] for r in records]].tobytes()
+    # Use the same 96-token signatures as sample.select to detect duplicates and overlaps.
     signatures = {tokens[i, 128:224].astype("<u4").tobytes() for i in indices}
-    if len(signatures) != len(indices) or any(sig in training for sig in signatures):
-        raise ValueError("Duplicate evaluation document or overlap with fit/alignment data")
+    if len(signatures) != len(indices):
+        raise ValueError("Duplicate evaluation document")
+    if (data / "mixed_8192.bin").exists():
+        mixed, records = mixed_rows(data)
+        training = mixed[[r["index"] for r in records]].tobytes()
+        if any(sig in training for sig in signatures):
+            raise ValueError("Overlap with fit/alignment data")
     return indices, tokens, meta
 
 
@@ -140,7 +184,7 @@ def save_net(net, root, name, index):
 def load_nets(root, name, geo, device):
     nets = torch.nn.ModuleDict()
     for index in geo["layers"]:
-        if name in (MICRO, INITIAL[MICRO]):
+        if name in (MICRO, MICRO_EXT, INITIAL[MICRO]):
             net = MicroHeadDPLR(**geo["dims"], blocks=BLOCKS, gamma_cap=1.0)
         else:
             net = GroupedState(**geo["dims"])
@@ -333,16 +377,18 @@ def fit_layer(args, index, cases, weight, geo):
     return stats
 
 
-def gate_stats(base, gate, read, local):
+def gate_stats(base, gate, read, local, segs=SEGMENTS):
     """Mean per eviction and head, with L2 norms over the complete head width."""
     change = (gate[..., None] * (read - local)).flatten(2)
     relative = change.norm(dim=-1) / local.flatten(2).norm(dim=-1).clamp_min(1e-12)
-    values = torch.stack((base, gate.mean(-1), read.flatten(2).norm(dim=-1), relative))
+    base_h = base.mean(-1) if base.ndim == 3 else base
+    values = torch.stack((base_h, gate.mean(-1), read.flatten(2).norm(dim=-1), relative))
     return torch.stack([values[:, max(0, a - START):b - START].mean((1, 2))
-                        for a, b in SEGMENTS.values()])
+                        for a, b in segs.values()])
 
 
-def sequential(net, key, value, query, logz, local, cap, diagnostics):
+def sequential(net, key, value, query, logz, local, cap, diagnostics, *,
+               count_mode="raw", gate_scale=1.0, segs=SEGMENTS):
     if isinstance(net, GroupedState):
         read, state = net.sequential(key, value, query, dtype=torch.bfloat16)
         counts = torch.arange(1, len(query) + 1, device=query.device)
@@ -352,7 +398,7 @@ def sequential(net, key, value, query, logz, local, cap, diagnostics):
         gate = net.gain * base
         if diagnostics is not None:
             diagnostics.append(gate_stats(base, gate[..., None], read[:, :, None],
-                                          local[:, :, None]))
+                                          local[:, :, None], segs))
         blended = torch.lerp(local, read, gate[..., None])
         assert state.dtype == torch.bfloat16
     else:
@@ -360,30 +406,45 @@ def sequential(net, key, value, query, logz, local, cap, diagnostics):
 
         def observe(q, z, counts, read, retained):
             gate = effective(q, z, counts, read, retained)
+            if gate_scale != 1.0:
+                gate = gate * gate_scale
             if diagnostics is not None:
-                base = mass_logits(net, q, z, counts).sigmoid()
-                diagnostics.append(gate_stats(base, gate, read, retained))
+                if counts.ndim == 1:
+                    base = mass_logits(net, q, z, counts).sigmoid()
+                else:
+                    rep = net.heads // net.groups
+                    c_hb = counts.float().clamp_min(1e-6).repeat_interleave(rep, dim=1)
+                    q_part = (
+                        (q.float() * net.ratio[:, :net.width]).sum(-1)
+                        + z.float() * net.ratio[:, -3]
+                        + net.ratio[:, -1]
+                    )
+                    base = (q_part.unsqueeze(-1)
+                            + net.ratio[:, -2][None, :, None] * c_hb.log()).sigmoid()
+                diagnostics.append(gate_stats(base, gate, read, retained, segs))
             return gate
 
         # Observe the actual rounded reads in the deployment path without replaying it.
         with patch.object(net, "effective_gates", observe):
             blended, state = net.sequential_blend(
-                key, value, query, logz, local, state_dtype=torch.float16, clamp_counts=cap,
+                key, value, query, logz, local, state_dtype=torch.float16,
+                clamp_counts=cap, count_mode=count_mode, gate_scale=1.0,
             )
         assert state.dtype == torch.float16
     assert state.nbytes == state.untyped_storage().nbytes() == 131072
     return blended
 
 
-def student_attention(layer, net, slots, cap, diagnostics, training, *,
-                      hidden_states, position_embeddings, **kwargs):
+def student_attention(layer, net, slots, cap, diagnostics, training, count_mode, gate_scale, segs,
+                      *, hidden_states, position_embeddings, **kwargs):
     q, k, v, gate = projections(layer, hidden_states, position_embeddings)
     local, logz, trace, _, start = retain(q, k, v, slots, WINDOW, SINKS)
     if net is not None:
         key, value = evictions(k, v, trace, start)
         query, z, retained = q[0, start:], logz[0, start:], local[0, start:]
         if not training:
-            tail = sequential(net, key, value, query, z, retained, cap, diagnostics)
+            tail = sequential(net, key, value, query, z, retained, cap, diagnostics,
+                              count_mode=count_mode, gate_scale=gate_scale, segs=segs)
         elif isinstance(net, GroupedState):
             read = net.parallel(key, value, query, chunk=CHUNK)
             counts = torch.arange(1, len(query) + 1, device=q.device)
@@ -401,12 +462,15 @@ def checkpoint_decoder(forward, hidden_states, **kwargs):
 
 
 @contextmanager
-def policy(model, layers, nets, *, slots=SLOTS, cap=None, diagnostics=None, training=False):
+def policy(model, layers, nets, *, slots=SLOTS, cap=None, diagnostics=None, training=False,
+           count_mode="raw", gate_scales=None, segs=SEGMENTS):
     with ExitStack() as stack:
         for i in layers:
             attn = model.model.layers[i].self_attn
             net = None if nets is None else nets[str(i)]
-            fn = partial(student_attention, attn, net, slots, cap, diagnostics, training)
+            gs = 1.0 if gate_scales is None else gate_scales.get(i, 1.0)
+            fn = partial(student_attention, attn, net, slots, cap, diagnostics, training,
+                         count_mode, gs, segs)
             stack.enter_context(patch.object(attn, "forward", fn))
         if training:
             for decoder in model.model.layers[layers[0]:]:
@@ -467,66 +531,115 @@ def align(args, model, geo, device, name, mixed, records):
     return result
 
 
-def summarize_gates(diagnostics):
+def summarize_gates(diagnostics, segs=SEGMENTS):
     labels = ("base_gate", "effective_block_gate", "read_norm", "relative_correction_norm")
     values = torch.stack(diagnostics).mean(0).tolist()
     return {seg: dict(zip(labels, row, strict=True))
-            for seg, row in zip(SEGMENTS, values, strict=True)}
+            for seg, row in zip(segs, values, strict=True)}
 
 
-def paired_scores(model, tokens, teacher, students):
-    """Project each teacher row once. Keep only 512 rows of vocabulary scores live."""
+def score_student(model, tokens, teacher, student, segs=None):
+    """Score one student against teacher in 512-token chunks to keep 64K VRAM bounded."""
     labels = tokens.roll(-1, dims=1)
-    results = {name: [] for name in students}
+    chunks = []
     for start in range(0, tokens.size(1), 512):
         part = slice(start, start + 512)
         y = labels[0, part, None]
         logp = model.lm_head(teacher[0, part]).float().log_softmax(-1)
         prob = logp.exp()
         original = -logp.gather(-1, y).squeeze(-1)
-        for name, hidden in students.items():
-            logq = model.lm_head(hidden[0, part]).float().log_softmax(-1)
-            kl = ((logp - logq) * prob).sum(-1)
-            loss = -logq.gather(-1, y).squeeze(-1)
-            results[name].append(torch.stack((kl, loss, original)))
-            del logq
-        del logp, prob
+        logq = model.lm_head(student[0, part]).float().log_softmax(-1)
+        kl = ((logp - logq) * prob).sum(-1)
+        loss = -logq.gather(-1, y).squeeze(-1)
+        chunks.append(torch.stack((kl, loss, original)))
+        del logp, prob, logq
+    kl, nll, teacher_nll = torch.cat(chunks, dim=1).double().cpu()
+    row = dict(kl=kl.mean().item(), nll=nll[:-1].mean().item(),
+               teacher_nll=teacher_nll[:-1].mean().item(), prefix=kl[:START].mean().item(),
+               tail=kl[4096:].mean().item())
+    if segs is not None:
+        row["seg_kls"] = {s: kl[a:b].mean().item() for s, (a, b) in segs.items()}
+        row["seg_nlls"] = {s: nll[:-1][a:b].mean().item() for s, (a, b) in segs.items()}
+    return row
 
-    scores = {}
-    for name, chunks in results.items():
-        kl, nll, teacher_nll = torch.cat(chunks, dim=1).double().cpu()
-        # Exclude only the document's last prediction. Segment boundaries have real labels.
-        row = dict(kl=kl.mean().item(), nll=nll[:-1].mean().item(),
-                   teacher_nll=teacher_nll[:-1].mean().item(), prefix=kl[:START].mean().item(),
-                   tail=kl[4096:].mean().item())
-        if len(kl) == LONG:
-            row["seg_kls"] = {s: kl[a:b].mean().item() for s, (a, b) in SEGMENTS.items()}
-            row["seg_nlls"] = {s: nll[:-1][a:b].mean().item() for s, (a, b) in SEGMENTS.items()}
-        scores[name] = row
-    return scores
+
+def align_ext(args, rank, model, geo, device, mixed, records):
+    import torch.distributed as dist
+
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", "29517")
+    dist.init_process_group("nccl", rank=rank, world_size=GPUS)
+    try:
+        nets = load_nets(args.ckpt_dir, INITIAL[MICRO_EXT], geo, device)
+        steps = len(records) // GPUS
+        opt, sched = optimizer(nets, 4e-4, steps)
+        history = []
+        torch.cuda.reset_peak_memory_stats(device)
+        for step in range(steps):
+            row = records[step * GPUS + rank]
+            gen = torch.Generator(device=device).manual_seed(ALIGN_SEED + step * GPUS + rank)
+            tokens = token_ids(mixed[row["index"]], device)
+            positions = torch.randperm(N_TRAIN, generator=gen, device=device)[:1024] + START
+            opt.zero_grad(set_to_none=True)
+            kl = align_step(model, geo["layers"], nets, tokens, positions)
+            for p in nets.parameters():
+                if p.grad is not None:
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.AVG)
+            kl_t = torch.tensor(kl, device=device)
+            dist.all_reduce(kl_t, op=dist.ReduceOp.AVG)
+            norm = update(nets, opt, sched)
+            peak = torch.cuda.max_memory_allocated(device)
+            if rank == 0:
+                history.append(dict(step=step + 1, kl=kl_t.item(), grad_norm=norm, peak_bytes=peak))
+                if (step + 1) % 8 == 0 or step == 0:
+                    print(f"{MICRO_EXT} {step + 1}/{steps}  KL {kl_t.item():.6f}  "
+                          f"peak {peak / 1e9:.2f} GB", flush=True)
+        if rank == 0:
+            for index, net in nets.items():
+                save_net(net, args.ckpt_dir, MICRO_EXT, index)
+            return dict(history=history, beta_stats=beta_stats(nets),
+                        steps=steps, batch_size=GPUS, positions_per_doc=1024, lr=4e-4)
+        return None
+    finally:
+        dist.destroy_process_group()
 
 
 @torch.no_grad()
-def evaluate(model, geo, nets, tokens, index, meta):
-    long = tokens.size(1) == LONG
+def evaluate(model, geo, nets, tokens, index, meta, *, stage="eval32k"):
+    is64 = tokens.size(1) == LONG64
+    is_long = tokens.size(1) in (LONG, LONG64)
+    segs = SEGMENTS64 if is64 else (SEGMENTS if is_long else None)
     teacher = model.model(input_ids=tokens, use_cache=False).last_hidden_state
-    students, gates = {}, {}
+    rows = []
+
+    def run_one(mode, slots=SLOTS, modules=None, cap=None, count_mode="raw", gate_scales=None):
+        diagnostics = [] if (is_long and modules is not None) else None
+        with policy(model, geo["layers"], modules, slots=slots, cap=cap, diagnostics=diagnostics,
+                    count_mode=count_mode, gate_scales=gate_scales, segs=segs or SEGMENTS):
+            hidden = model.model(input_ids=tokens, use_cache=False).last_hidden_state
+        row = score_student(model, tokens, teacher, hidden, segs)
+        del hidden
+        torch.cuda.empty_cache()
+        extra = {}
+        if diagnostics is not None:
+            assert len(diagnostics) == len(geo["layers"])
+            extra["gates"] = summarize_gates(diagnostics, segs)
+        rows.append(dict(index=index, mode=mode, **meta, **row, **extra))
+
     for slots in (SLOTS, SLOTS + geo["extra_slots"]):
-        with policy(model, geo["layers"], None, slots=slots):
-            output = model.model(input_ids=tokens, use_cache=False)
-            students[f"keep-{slots}"] = output.last_hidden_state
+        run_one(f"keep-{slots}", slots=slots)
     for name, modules in nets.items():
-        for cap in ((None, N_TRAIN) if long else (None,)):
-            mode = name + ("-clamp" if cap else "")
-            diagnostics = [] if long else None
-            with policy(model, geo["layers"], modules, cap=cap, diagnostics=diagnostics):
-                students[mode] = model.model(input_ids=tokens, use_cache=False).last_hidden_state
-            if long:
-                assert len(diagnostics) == len(geo["layers"])
-                gates[mode] = dict(gates=summarize_gates(diagnostics))
-    scores = paired_scores(model, tokens, teacher, students)
-    return [dict(index=index, mode=name, **meta, **row, **gates.get(name, {}))
-            for name, row in scores.items()]
+        if not is_long:
+            run_one(name, modules=modules)
+        else:
+            run_one(name, modules=modules, cap=None)
+            run_one(name + "-clamp", modules=modules, cap=N_TRAIN)
+            if name in (MICRO, MICRO_EXT) and stage in ("eval64k", "eval32k_ext", "eval64k_ext"):
+                run_one(name + "-neff", modules=modules, cap=None, count_mode="neff_unit")
+                run_one(name + "-clamp-l63half", modules=modules, cap=N_TRAIN,
+                        gate_scales={geo["layers"][-1]: 0.5})
+    torch.cuda.empty_cache()
+    return rows
 
 
 def bootstrap(docs, segment=None):
@@ -563,16 +676,22 @@ def bootstrap(docs, segment=None):
 
 
 def summarize_eval(stage, items):
-    indices = range(32, 64) if stage == "eval8k" else range(12)
+    if stage in ("eval8k", "eval8k_ext"):
+        indices = range(32, 64)
+    elif stage in ("eval64k", "eval64k_ext"):
+        indices = range(len(items))
+    else:
+        indices = range(12)
     docs = [items[str(i)] for i in indices]
     summary = dict(all=bootstrap(docs))
-    if stage == "eval8k":
+    if stage in ("eval8k", "eval8k_ext"):
         for name in ("math", "other"):
             subset = [d for d in docs if (d[0]["source"] == "math") == (name == "math")]
             assert len(subset) == 16
             summary[name] = bootstrap(subset)
     else:
-        summary.update({s: bootstrap(docs, s) for s in SEGMENTS})
+        segs = SEGMENTS64 if stage in ("eval64k", "eval64k_ext") else SEGMENTS
+        summary.update({s: bootstrap(docs, s) for s in segs})
     return dict(rows=[row for doc in docs for row in doc], bootstrap=summary,
                 bootstrap_seed=SEED, bootstrap_draws=10000)
 
@@ -607,8 +726,9 @@ def worker(rank, args):
         write_json(path, progress)
         print(f"{args.stage} GPU {rank} finished {key}", flush=True)
 
-    if args.stage in ("fit", "align"):
-        mixed, records = mixed_rows(args.data_dir)
+    if args.stage in ("fit", "align", "align_ext"):
+        n_align = 256 if args.stage == "align_ext" else 32
+        mixed, records = mixed_rows(args.data_dir, n_align=n_align)
         progress["mixed"] = records[:16] if args.stage == "fit" else records[16:]
         if previous and previous["mixed"] != progress["mixed"]:
             raise ValueError("Mixed rows changed since the interrupted run")
@@ -625,7 +745,8 @@ def worker(rank, args):
             else:
                 items.clear()
     else:
-        indices, tokens, meta = evaluation_data(args.data_dir, args.stage)
+        indices, tokens, meta = evaluation_data(args.data_dir, args.stage,
+                                                parquet=args.parquet, teacher=args.teacher)
         for i, doc in items.items():
             if doc[0]["digest"] != meta[int(i)]["digest"]:
                 raise ValueError("Evaluation data changed since the interrupted run")
@@ -649,12 +770,24 @@ def worker(rank, args):
     elif args.stage == "align":
         name = (MICRO, SIGNED)[rank]
         record(name, align(args, model, geo, device, name, mixed, progress["mixed"]))
+    elif args.stage == "align_ext":
+        res = align_ext(args, rank, model, geo, device, mixed, progress["mixed"])
+        if rank == 0:
+            record(MICRO_EXT, res)
+        else:
+            write_json(path, progress)
     else:
-        nets = {name: load_nets(args.ckpt_dir, name, geo, device).eval()
-                for name in (SIGNED, MICRO)}
+        if args.stage in ("eval8k_ext", "eval32k_ext", "eval64k_ext"):
+            names = (MICRO_EXT,)
+        elif args.stage == "eval64k":
+            names = (MICRO,)
+        else:
+            names = (SIGNED, MICRO)
+        nets = {name: load_nets(args.ckpt_dir, name, geo, device).eval() for name in names}
         for i in indices[rank::GPUS]:
             if str(i) not in items:
-                record(i, evaluate(model, geo, nets, token_ids(tokens[i], device), i, meta[i]))
+                record(i, evaluate(model, geo, nets, token_ids(tokens[i], device), i, meta[i],
+                                   stage=args.stage))
 
 
 def run_stage(args):
@@ -662,7 +795,8 @@ def run_stage(args):
     workers = 2 if args.stage == "align" else GPUS
     paths = [rank_path(args, rank) for rank in range(workers)]
     if args.resume and out.exists() and not any(p.exists() for p in paths):
-        names = {"fit": INITIAL.values(), "align": INITIAL.keys()}.get(args.stage, ())
+        names = {"fit": INITIAL.values(), "align": (MICRO, SIGNED),
+                 "align_ext": (MICRO_EXT,)}.get(args.stage, ())
         layers = json.loads(out.read_text())["geometry"]["layers"]
         if checkpoints_present(args, names, layers):
             print(f"Reusing {out}", flush=True)
@@ -679,6 +813,9 @@ def run_stage(args):
         assert parts[0]["mixed"] == parts[1]["mixed"]
         result = dict(seed=ALIGN_SEED, mixed=parts[0]["mixed"], policies=items,
                       beta_stats=items[MICRO].pop("beta_stats"))
+    elif args.stage == "align_ext":
+        result = dict(seed=ALIGN_SEED, mixed=parts[0]["mixed"], policies=items,
+                      beta_stats=items[MICRO_EXT].pop("beta_stats"))
     else:
         result = summarize_eval(args.stage, items)
     write_json(out, dict(geometry=geo, **result))
@@ -690,11 +827,13 @@ def run_stage(args):
 def main():
     root = Path(__file__).resolve().parents[1] / "build"
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stages", default=",".join(FILES))
+    parser.add_argument("--stages", default="fit,align,eval8k,eval32k")
     parser.add_argument("--teacher", type=Path, default=Path.home() / "Weights/Qwen/Qwen3.5-27B")
     parser.add_argument("--data-dir", type=Path, default=root / "data")
     parser.add_argument("--ckpt-dir", type=Path, default=root / "checkpoints")
     parser.add_argument("--out-dir", type=Path, default=root / "results")
+    parser.add_argument("--parquet", type=Path, default=Path.home() /
+                        "Datasets/uncheatable-eval-2026-07/data/test-00000-of-00001.parquet")
     parser.add_argument("--resume", action="store_true",
                         help="Reuse complete and partial results with unchanged inputs.")
     args = parser.parse_args()

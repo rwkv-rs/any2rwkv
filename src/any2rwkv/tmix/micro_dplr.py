@@ -405,8 +405,25 @@ class MicroHeadDPLR(nn.Module):
         read_hbd: torch.Tensor,
         local_hbd: torch.Tensor,
     ) -> torch.Tensor:
-        base_p = (_mass_features(q, logz, counts) * self.ratio).sum(-1).sigmoid()
-        gate = base_p.unsqueeze(-1) * self.gain[None, :, :]
+        if counts.ndim == 1:
+            base_p = (_mass_features(q, logz, counts) * self.ratio).sum(-1).sigmoid()
+            gate = base_p.unsqueeze(-1) * self.gain[None, :, :]
+            log_c = counts.float().clamp_min(1e-6).log()[:, None, None, None].expand(
+                q.size(0), self.heads, self.blocks, 1,
+            )
+        else:
+            # Per-block effective counts [N, groups, blocks] -> [N, heads, blocks]
+            rep = self.heads // self.groups
+            c_hb = counts.float().clamp_min(1e-6).repeat_interleave(rep, dim=1)
+            log_c_hb = c_hb.log()
+            q_part = (
+                (q.float() * self.ratio[:, : self.width]).sum(-1)
+                + logz.float() * self.ratio[:, -3]
+                + self.ratio[:, -1]
+            )
+            base_p = (q_part.unsqueeze(-1) + self.ratio[:, -2][None, :, None] * log_c_hb).sigmoid()
+            gate = base_p * self.gain[None, :, :]
+            log_c = log_c_hb.unsqueeze(-1)
         if not self.dynamic_gate:
             return gate
         q_low = (
@@ -419,10 +436,7 @@ class MicroHeadDPLR(nn.Module):
         dn = torch.log1p((read_hbd - local_hbd).norm(dim=-1, keepdim=True))
         cos = F.cosine_similarity(read_hbd, local_hbd, dim=-1).unsqueeze(-1)
         lz = logz.float()[:, :, None, None].expand(-1, -1, self.blocks, 1)
-        lc = (
-            torch.tanh(counts.float().log() / 10.0)[:, None, None, None]
-            .expand(q.size(0), self.heads, self.blocks, 1)
-        )
+        lc = torch.tanh(log_c / 10.0)
         ones = torch.ones_like(fn)
         x = torch.cat([q_low, fn, ln, dn, cos, lz, lc, ones], dim=-1)
         delta_logit = (x * self.rel_w[None]).sum(-1)
@@ -470,6 +484,8 @@ class MicroHeadDPLR(nn.Module):
         *,
         state_dtype: torch.dtype = torch.float16,
         clamp_counts: int | None = None,
+        count_mode: str = "raw",
+        gate_scale: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Token-by-token deployment path with exact persistent state dtype rounding."""
         u, eta, log_w, delta = self.writes(key)
@@ -481,6 +497,16 @@ class MicroHeadDPLR(nn.Module):
         reads_out = torch.empty(
             length, self.heads, self.blocks, dv, dtype=torch.float32, device=u.device,
         )
+        track_neff = count_mode != "raw"
+        if track_neff:
+            w_bar = (u.square() * log_w.exp()).sum(dim=-1)  # [h_tot, length]
+            inc = (
+                eta.squeeze(-1)
+                if count_mode == "neff_eta"
+                else torch.ones_like(w_bar)
+            )
+            n_cur = torch.zeros(h_tot, dtype=torch.float32, device=u.device)
+            n_eff = torch.empty(length, h_tot, dtype=torch.float32, device=u.device)
         for t in range(length):
             w_t = log_w[:, t].exp().unsqueeze(-1)
             decayed = w_t * state.float()
@@ -496,11 +522,21 @@ class MicroHeadDPLR(nn.Module):
             state = nxt.to(state_dtype)
             st_gb = state.float().unflatten(0, (self.groups, self.blocks))
             reads_out[t] = (r[:, :, t] @ st_gb).transpose(1, 2).flatten(0, 1)
+            if track_neff:
+                n_cur = w_bar[:, t] * n_cur + inc[:, t]
+                n_eff[t] = n_cur
         local_hbd = local.float().unflatten(-1, (self.blocks, dv))
-        counts = torch.arange(1, length + 1, device=u.device)
+        if track_neff:
+            counts = n_eff.unflatten(1, (self.groups, self.blocks))
+            if count_mode == "neff_unit_groupmean":
+                counts = counts.mean(dim=-1, keepdim=True).expand_as(counts)
+        else:
+            counts = torch.arange(1, length + 1, device=u.device)
         if clamp_counts is not None:
             counts = counts.clamp_max(clamp_counts)
         gate = self.effective_gates(query, logz, counts, reads_out, local_hbd)
+        if gate_scale != 1.0:
+            gate = gate * gate_scale
         blended = (local_hbd + gate.unsqueeze(-1) * (reads_out - local_hbd)).flatten(2)
         return blended, state
 

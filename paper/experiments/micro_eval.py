@@ -299,6 +299,7 @@ def fit_and_align(args):
         )
     chronological = args.stage == "fit_m0"
     positive = args.stage == "fit_less"
+    kda_only = args.stage == "fit_kda"
     nets = torch.nn.ModuleDict()
     layer_stats = {}
     for layer_idx in ALL_LAYERS:
@@ -311,7 +312,10 @@ def fit_and_align(args):
             src = GroupedState(erase=True)
             src.load_state_dict(load_file(args.orig_dir / f"{layer_idx}.safetensors"))
             torch.manual_seed(20270104 + layer_idx)
-            net = MicroHeadDPLR.from_grouped_state(src, gamma_cap=ARCHIVE_GAMMA).to(device)
+            mode = "kda" if kda_only else "ortho_dplr"
+            net = MicroHeadDPLR.from_grouped_state(
+                src, mode=mode, gamma_cap=ARCHIVE_GAMMA
+            ).to(device)
 
         def cases(split):
             return [
@@ -667,7 +671,7 @@ def eval_96_and_32k(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--stage", choices=("fit_less", "fit_micro", "fit_m0", "eval"), required=True
+        "--stage", choices=("fit_less", "fit_micro", "fit_kda", "fit_m0", "eval"), required=True
     )
     parser.add_argument("--teacher", type=Path, required=True)
     parser.add_argument("--device", default="cuda")

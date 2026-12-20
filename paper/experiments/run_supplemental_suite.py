@@ -63,8 +63,15 @@ OUTPUTS = {
     "systems": "v2_systems_concurrency.json",
     "mass": "v2_2b_mass_control.json",
     "mechanism": "v2_2b_mechanism_64k.json",
+    "adaptive": "v2_2b_adaptive_cal.json",
+    "diag_ablation": "v2_2b_diag_ablation.json",
 }
-DEVICES = {"64k": (0, 1, 2, 3), "systems": (4,), "mass": (5, 6, 7), "mechanism": tuple(range(8))}
+DEVICES = {
+    "64k": (0, 1, 2, 3), "systems": (4,), "mass": (5, 6, 7),
+    "mechanism": tuple(range(8)),
+    "adaptive": (0, 1, 2, 3),
+    "diag_ablation": (0, 1, 2, 3),
+}
 
 
 def papers(args):
@@ -117,15 +124,294 @@ def heldout_documents(data_dir):
     return docs
 
 
-def load_micro(directory, config, device):
+def load_micro(directory, config, device, *, mode="ortho_dplr"):
     nets = {}
     for i, kind in enumerate(config.layer_types):
         if kind == "full_attention":
             net = MicroHeadDPLR(groups=config.num_key_value_heads, heads=config.num_attention_heads,
-                                width=config.head_dim, gamma_cap=1.0)
+                                width=config.head_dim, mode=mode, gamma_cap=1.0)
             net.load_state_dict(load_file(directory / f"{i}.safetensors"))
             nets[RAW, i] = net.requires_grad_(False).eval().to(device)
     return nets
+
+
+def custom_forward(model, nets, tokens, *, slots=SLOTS, caps=None, count_mode="raw",
+                   gate_scales=None):
+    """Run 2B model with flexible per-layer cap, count_mode (raw/neff_*), and gate_scale."""
+    neff_means = {}
+
+    def make_attn(layer, net, layer_idx):
+        def fwd(*, hidden_states, position_embeddings, **kwargs):
+            q, k, v, gate = projections(layer, hidden_states, position_embeddings)
+            local, logz, trace, _, start = retain(q, k, v, slots, WINDOW, SINKS)
+            if net is not None:
+                key, value = evictions(k, v, trace, start)
+                query, z, retained = q[0, start:], logz[0, start:], local[0, start:]
+                cap = None if caps is None else caps.get(layer_idx, caps.get("default"))
+                gs = 1.0 if gate_scales is None else gate_scales.get(layer_idx, 1.0)
+                if count_mode != "raw":
+                    eff_orig = net.effective_gates
+
+                    def record_counts(q_in, z_in, counts_in, read_in, loc_in):
+                        g_out = eff_orig(q_in, z_in, counts_in, read_in, loc_in)
+                        neff_means[str(layer_idx)] = dict(
+                            n_eff_mean=float(counts_in.float().mean().item()),
+                            n_eff_tail=float(counts_in[-4096:].float().mean().item()),
+                            gate_mean=float((g_out * gs).mean().item()),
+                            gate_tail=float((g_out[-4096:] * gs).mean().item()),
+                        )
+                        return g_out
+
+                    with patch.object(net, "effective_gates", record_counts):
+                        tail, state = net.sequential_blend(
+                            key, value, query, z, retained, state_dtype=torch.float16,
+                            clamp_counts=cap, count_mode=count_mode, gate_scale=gs,
+                        )
+                else:
+                    tail, state = net.sequential_blend(
+                        key, value, query, z, retained, state_dtype=torch.float16,
+                        clamp_counts=cap, count_mode="raw", gate_scale=gs,
+                    )
+                assert state.dtype == torch.float16 and state.nbytes == 65_536
+                assert torch.isfinite(state).all().item() and torch.isfinite(tail).all().item()
+                local[0, start:] = tail
+            return layer.o_proj((local * gate.float()).flatten(2).to(hidden_states)), None
+        return fwd
+
+    with ExitStack() as stack:
+        for i in fp16.ALL_LAYERS:
+            layer = model.model.layers[i].self_attn
+            net = None if nets is None else nets[RAW, i]
+            stack.enter_context(patch.object(layer, "forward", make_attn(layer, net, i)))
+        hidden = model.model(input_ids=tokens, use_cache=False).last_hidden_state
+    return hidden, neff_means
+
+
+def score_hidden(model, teacher_hidden, student_hidden, tokens, segs):
+    labels = tokens.roll(-1, dims=1)
+    chunks = []
+    for s0 in range(0, tokens.size(1), 512):
+        sl = slice(s0, s0 + 512)
+        y = labels[0, sl, None]
+        logp = model.lm_head(teacher_hidden[0, sl]).float().log_softmax(-1)
+        prob = logp.exp()
+        t_nll = -logp.gather(-1, y).squeeze(-1)
+        logq = model.lm_head(student_hidden[0, sl]).float().log_softmax(-1)
+        kl = ((logp - logq) * prob).sum(-1)
+        nll = -logq.gather(-1, y).squeeze(-1)
+        chunks.append(torch.stack((kl, nll, t_nll)))
+        del logp, prob, logq
+    kl, nll, t_nll = torch.cat(chunks, dim=1).double().cpu()
+    return dict(
+        kl=kl.mean().item(),
+        nll=nll[:-1].mean().item(),
+        teacher_nll=t_nll[:-1].mean().item(),
+        seg_kls={k: kl[a:b].mean().item() for k, (a, b) in segs.items()},
+    )
+
+
+def summarize_flexible(rows, modes, pairs, segs):
+    draws = {}
+    indices = sorted({r["index"] for r in rows})
+    by_key = {(r["index"], r["mode"]): r for r in rows}
+
+    def block(seg=None):
+        vals, means, paired = {}, {}, {}
+        metrics = ("kl",) if seg else ("kl", "nll")
+        for m in modes:
+            means[m] = {}
+            for met in metrics:
+                arr = np.array([by_key[i, m]["seg_kls"][seg] if seg else by_key[i, m][met]
+                                for i in indices], dtype=float)
+                vals[m, met] = arr
+                means[m][met] = fp16.bootstrap(arr, draws)
+        for a, b in pairs:
+            p = {}
+            for met in metrics:
+                d = vals[a, met] - vals[b, met]
+                p[met] = dict(**fp16.bootstrap(d, draws), wins=int((d < 0).sum()),
+                              losses=int((d > 0).sum()), ties=int((d == 0).sum()))
+            paired.setdefault(a, {})[b] = p
+        return dict(n=len(indices), means=means, paired=paired)
+
+    return dict(full=block(), segments={s: block(s) for s in segs})
+
+
+def load_long32k_docs(data_dir, idx_range):
+    arr = np.load(data_dir / "long.npy", mmap_mode="r")
+    meta = json.loads((data_dir / "long.json").read_text())
+    return [(dict(index=i, **meta[i]), np.asarray(arr[i], dtype="<u4")) for i in idx_range]
+
+
+@torch.no_grad()
+def _eval_configs_worker(rank, devices, model_path, ckpt_paths, docs, configs, segs, shards):
+    device = torch.device("cuda", devices[rank])
+    torch.cuda.set_device(device)
+    torch.manual_seed(SEED)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model = load_teacher(model_path, device).requires_grad_(False).eval()
+    cfg = model.config.get_text_config()
+    loaded = {k: load_micro(p, cfg, device, mode=m) for k, (p, m) in ckpt_paths.items()}
+    rows = []
+    for meta, ids in docs[rank::len(devices)]:
+        tokens = torch.tensor(ids.astype(np.int64)[None], device=device)
+        teacher_h = model.model(input_ids=tokens, use_cache=False).last_hidden_state
+        for name, spec in configs.items():
+            nets = loaded[spec["ckpt"]] if spec.get("ckpt") else None
+            stu_h, neff = custom_forward(
+                model, nets, tokens,
+                slots=spec.get("slots", SLOTS),
+                caps=spec.get("caps"),
+                count_mode=spec.get("count_mode", "raw"),
+                gate_scales=spec.get("gate_scales"),
+            )
+            sc = score_hidden(model, teacher_h, stu_h, tokens, segs)
+            del stu_h
+            row = dict(**meta, mode=name, **sc)
+            if neff:
+                row["neff_diag"] = neff
+            rows.append(row)
+        del teacher_h
+        torch.cuda.empty_cache()
+        print(f"[rank {rank}] doc {meta['index']} done ({len(configs)} modes)", flush=True)
+    shards[rank] = rows
+
+
+def run_parallel_configs(devices, model_path, ckpt_paths, docs, configs, segs):
+    n = min(len(devices), len(docs))
+    with mp.get_context("spawn").Manager() as mgr:
+        shards = mgr.dict()
+        mp.spawn(_eval_configs_worker,
+                 args=(devices[:n], model_path, ckpt_paths, docs, configs, segs, shards),
+                 nprocs=n)
+        return [r for rank in range(n) for r in shards[rank]]
+
+
+def run_adaptive_study(args):
+    """Strict dev/test adaptive calibration study on 2B (32K dev -> 32K & 64K blind test)."""
+    ckpts = {"ortho": (args.ckpt_dir / RAW, "ortho_dplr")}
+    dev_docs = load_long32k_docs(args.data_dir, range(6))
+    test32_docs = load_long32k_docs(args.data_dir, range(6, 24))
+    test64_docs = papers(args)
+
+    # Phase 1: Dev sweep on 6 dev 32K papers (disjoint from all 18 32K and 16 64K test papers)
+    dev_cfgs = {
+        "keep-415": dict(slots=415),
+        "raw": dict(ckpt="ortho"),
+        "cap": dict(ckpt="ortho", caps={"default": fp16.CAP}),
+        "neff_unit": dict(ckpt="ortho", count_mode="neff_unit"),
+        "neff_unit_gm": dict(ckpt="ortho", count_mode="neff_unit_groupmean"),
+        "neff_eta": dict(ckpt="ortho", count_mode="neff_eta"),
+        "cap_l23_0.0": dict(ckpt="ortho", caps={"default": fp16.CAP}, gate_scales={23: 0.0}),
+        "cap_l23_0.25": dict(ckpt="ortho", caps={"default": fp16.CAP}, gate_scales={23: 0.25}),
+        "cap_l23_0.5": dict(ckpt="ortho", caps={"default": fp16.CAP}, gate_scales={23: 0.5}),
+        "cap_l23_0.75": dict(ckpt="ortho", caps={"default": fp16.CAP}, gate_scales={23: 0.75}),
+    }
+    print("=== Adaptive Phase 1a: Dev sweep (6 dev 32K papers) ===", flush=True)
+    dev_rows = run_parallel_configs(args.devices, args.model, ckpts, dev_docs, dev_cfgs,
+                                    fp16.SEGMENTS)
+    dev_means = {m: float(np.mean([r["kl"] for r in dev_rows if r["mode"] == m]))
+                 for m in dev_cfgs}
+    print("Dev KL means:", {k: round(v, 5) for k, v in dev_means.items()}, flush=True)
+    alpha_cands = [(0.0, "cap_l23_0.0"), (0.25, "cap_l23_0.25"),
+                   (0.5, "cap_l23_0.5"), (0.75, "cap_l23_0.75"), (1.0, "cap")]
+    best_alpha, _ = min(alpha_cands, key=lambda x: dev_means[x[1]])
+    print(f"Dev-selected last-layer scale alpha = {best_alpha}", flush=True)
+
+    # Phase 1b: Greedy layer-wise cap coordinate sweep on the 6 dev 32K papers
+    print("=== Adaptive Phase 1b: Dev layer-wise cap coordinate sweep ===", flush=True)
+    layer_caps = {i: fp16.CAP for i in fp16.ALL_LAYERS}
+    best_kl = dev_means["cap"]
+    sweep_trace = []
+    for layer_idx in (23, 3, 19, 7, 15, 11):
+        cand_cfgs = {}
+        for val in (1500, 3000, 6780, 12000, None):
+            if val == layer_caps[layer_idx]:
+                continue
+            trial = dict(layer_caps)
+            trial[layer_idx] = val
+            cand_cfgs[f"l{layer_idx}_{val}"] = dict(ckpt="ortho", caps=trial)
+        cand_rows = run_parallel_configs(args.devices, args.model, ckpts, dev_docs, cand_cfgs,
+                                         fp16.SEGMENTS)
+        cand_scores = {m: float(np.mean([r["kl"] for r in cand_rows if r["mode"] == m]))
+                       for m in cand_cfgs}
+        best_m, best_v = min(cand_scores.items(), key=lambda x: x[1])
+        chosen = layer_caps[layer_idx]
+        if best_v < best_kl - 1e-6:
+            raw_v = best_m.split("_", 1)[1]
+            chosen = None if raw_v == "None" else int(raw_v)
+            layer_caps[layer_idx] = chosen
+            best_kl = best_v
+        sweep_trace.append(dict(layer=layer_idx, chosen_cap=chosen, dev_kl=best_kl,
+                                candidates=cand_scores))
+        print(f"  Layer {layer_idx}: chosen={chosen}, dev_kl={best_kl:.5f}", flush=True)
+
+    # Phase 2: Blind held-out evaluation on 18 32K papers & 16 64K papers
+    test_cfgs = {
+        "keep-415": dict(slots=415),
+        "raw": dict(ckpt="ortho"),
+        "cap": dict(ckpt="ortho", caps={"default": fp16.CAP}),
+        "neff_unit": dict(ckpt="ortho", count_mode="neff_unit"),
+        "neff_unit_gm": dict(ckpt="ortho", count_mode="neff_unit_groupmean"),
+        "neff_eta": dict(ckpt="ortho", count_mode="neff_eta"),
+        "cap_l23": dict(ckpt="ortho", caps={"default": fp16.CAP}, gate_scales={23: best_alpha}),
+        "layer_cap": dict(ckpt="ortho", caps=layer_caps),
+    }
+    modes = list(test_cfgs.keys())
+    pairs = [(m, "keep-415") for m in modes if m != "keep-415"] + [
+        (m, "cap") for m in modes if m not in ("keep-415", "cap")
+    ]
+    print("=== Adaptive Phase 2a: Blind 32K test (18 papers) ===", flush=True)
+    rows32 = run_parallel_configs(args.devices, args.model, ckpts, test32_docs, test_cfgs,
+                                  fp16.SEGMENTS)
+    print("=== Adaptive Phase 2b: Blind 64K test (16 papers) ===", flush=True)
+    rows64 = run_parallel_configs(args.devices, args.model, ckpts, test64_docs, test_cfgs,
+                                  SEGMENTS)
+    return dict(
+        task="adaptive", model=args.model.name, seed=SEED,
+        dev_docs=[m["index"] for m, _ in dev_docs],
+        dev_means=dev_means, dev_selected_alpha=best_alpha,
+        dev_selected_layer_caps={str(k): v for k, v in layer_caps.items()},
+        dev_sweep_trace=sweep_trace,
+        test32=dict(rows=rows32, summary=summarize_flexible(rows32, modes, pairs, fp16.SEGMENTS)),
+        test64=dict(rows=rows64, summary=summarize_flexible(rows64, modes, pairs, SEGMENTS)),
+    )
+
+
+def run_diag_ablation(args):
+    """Fair end-to-end 32K & 64K comparison of Diagonal-only (KDA) vs Orthogonal-erase DPLR."""
+    kda_dir = args.ckpt_dir / "micro-kda"
+    if not (kda_dir / "3.safetensors").exists():
+        raise FileNotFoundError(f"Missing micro-kda checkpoints in {kda_dir}")
+    ckpts = {
+        "ortho": (args.ckpt_dir / RAW, "ortho_dplr"),
+        "kda": (kda_dir, "kda"),
+    }
+    cfgs = {
+        "keep-384": dict(slots=384),
+        "keep-415": dict(slots=415),
+        "kda-raw": dict(ckpt="kda"),
+        "kda-cap": dict(ckpt="kda", caps={"default": fp16.CAP}),
+        "ortho-raw": dict(ckpt="ortho"),
+        "ortho-cap": dict(ckpt="ortho", caps={"default": fp16.CAP}),
+    }
+    modes = list(cfgs.keys())
+    pairs = [
+        ("ortho-cap", "kda-cap"), ("ortho-raw", "kda-raw"),
+        ("kda-cap", "keep-415"), ("ortho-cap", "keep-415"),
+        ("kda-cap", "kda-raw"), ("ortho-cap", "ortho-raw"),
+    ]
+    test32_docs = load_long32k_docs(args.data_dir, range(6, 24))
+    test64_docs = papers(args)
+    print("=== Diag Ablation: 32K (18 held-out papers) ===", flush=True)
+    rows32 = run_parallel_configs(args.devices, args.model, ckpts, test32_docs, cfgs, fp16.SEGMENTS)
+    print("=== Diag Ablation: 64K (16 papers) ===", flush=True)
+    rows64 = run_parallel_configs(args.devices, args.model, ckpts, test64_docs, cfgs, SEGMENTS)
+    return dict(
+        task="diag_ablation", model=args.model.name, seed=SEED, clamp_counts=fp16.CAP,
+        test32=dict(rows=rows32, summary=summarize_flexible(rows32, modes, pairs, fp16.SEGMENTS)),
+        test64=dict(rows=rows64, summary=summarize_flexible(rows64, modes, pairs, SEGMENTS)),
+    )
 
 
 def mass_attention(layer, net, mode, *, hidden_states, position_embeddings, **kwargs):
@@ -352,7 +638,7 @@ def mechanism_result(docs, rows):
             "Exact teacher attention mass m, Proposition 2 optimal gate g* = "
             "clip_[0,1](<Y*-L, R-L>/||R-L||^2), uncapped learned gate g, and capped gate "
             "g_cap evaluated on exact teacher layer activations with genuine sequential "
-            "FP16 Blockwise RWKV-7 states across all post-eviction tokens of 16 unseen 64K papers."
+            "FP16 Blockwise RWKV-7 states across all post-eviction tokens of 16 64K papers."
         ),
         bootstrap=dict(draws=DRAWS, seed=SEED, unit="document", interval="percentile 95%"),
         segments=segments,
@@ -589,7 +875,8 @@ def blockwise_step(net, cache, q, k, v):
     hi, lo = torch.bmm(pair, values.flatten(0, 1), out_dtype=torch.float32).chunk(2, dim=1)
     local = (hi + lo).reshape(len(q), net.heads, net.width)
     logz = scores.logsumexp(-1).view(len(q), net.heads)
-    return update_micro(net, cache["state"], *outgoing, q[:, 0], logz, local, cursor - START)
+    return update_micro(net, cache["state"], *outgoing, q[:, 0], logz, local,
+                        (cursor - START).clamp(max=fp16.CAP))
 
 
 def decode_step(layer, net, cache, hidden, rotary):
@@ -813,6 +1100,10 @@ def main():
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.task == "systems":
         result = systems(args)
+    elif args.task == "adaptive":
+        result = run_adaptive_study(args)
+    elif args.task == "diag_ablation":
+        result = run_diag_ablation(args)
     else:
         docs = (papers(args) if args.task in ("64k", "mechanism")
                 else heldout_documents(args.data_dir))
