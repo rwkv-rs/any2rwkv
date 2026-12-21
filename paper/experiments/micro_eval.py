@@ -7,8 +7,11 @@ import copy
 import gc
 import hashlib
 import json
+import math
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -20,17 +23,357 @@ from safetensors.torch import load_file, save_file
 
 from any2rwkv.tmix.micro_dplr import LESSPositiveState, MicroHeadDPLR, chunk_dplr_scan
 
-from .analyze import micro_results
+from .analyze import micro_results, p0_decomposition_metrics, p0_token_metrics
 from .check_read import load_teacher
-from .group_data import evictions, projections, retain
+from .group_data import (
+    evictions,
+    global_attention_layers,
+    load_p0_teacher,
+    p0_byte_budget,
+    projections,
+    retain,
+    rotary_embeddings,
+)
 from .grouped import GroupedState
 from .interventions import dense_far
+from .sample import (
+    P0_NATURAL_MANIFEST,
+    build_p0_natural_split,
+    dataset_fingerprint,
+    paired_lookup_prompts,
+    verify_p0_fingerprint,
+)
 from .study import divergences
 
 ALL_LAYERS = [3, 7, 11, 15, 19, 23]
 CHUNK = 32
 # Keep the exact cap used when fitting and scoring the archived checkpoints.
 ARCHIVE_GAMMA = 1.0 - 1e-6
+
+
+P0_SEEDS = (20270104, 20270105, 20270106)
+P0_SHARED_START = 4 + 1024 + 415
+P0_DEV_LAYER_INDICES = tuple(range(0, 8))
+P0_DEV_READOUT_INDICES = tuple(range(8, 16))
+P0_LOCKED_TEST_SPLITS = frozenset({
+    "8k_32", "32k_24", "64k_12", "musique_32", "multifieldqa_32", "id_64_pairs",
+})
+P0_ARMS = (
+    "teacher", "kv384", "kv415", "scale415_transfer", "scale415_fit",
+    "kda384", "rwkv384", "zero_read_384",
+)
+P0_FIT_ARMS = ("scale415_fit", "kda384", "rwkv384")
+
+
+def shared_alignment_positions(seq_len, count=512, *, seed, step, start=P0_SHARED_START):
+    """Use a private, device-independent stream regardless of model initialization."""
+    if seq_len - start < count:
+        raise ValueError("Too few shared eviction positions")
+    # CPU randperm uses the low seed bits. Keep all 32 KL steps distinct across seeds.
+    rng = torch.Generator().manual_seed(seed * 32 + step)
+    return torch.randperm(seq_len - start, generator=rng)[:count] + start
+
+
+@dataclass(frozen=True)
+class P0DeploymentSpec:
+    model_family: str
+    arm: str
+    mode: str = "ortho_dplr"
+    readout_mode: str = "learned"
+    count_mode: str = "raw"
+    cap: int | None = None
+    linear_scale: float = 0.4
+    decoupled_gate: bool = False
+    count_free: bool = False
+    slots: int = 384
+    seed: int = P0_SEEDS[0]
+
+    @classmethod
+    def for_arm(cls, family, arm, **options):
+        defaults = dict(slots=415 if "415" in arm else 384)
+        if arm == "kda384":
+            defaults.update(mode="kda")
+        if arm == "scale415_transfer":
+            defaults.update(readout_mode="linear")
+        elif arm == "scale415_fit":
+            defaults.update(readout_mode="zero_read", cap=8192 - P0_SHARED_START)
+        return cls(family, arm, **(defaults | options))
+
+    @property
+    def local_only(self):
+        return self.arm in ("scale415_transfer", "scale415_fit", "zero_read_384")
+
+
+def require_frozen_deployment(spec, split):
+    if split in P0_LOCKED_TEST_SPLITS:
+        if not isinstance(spec, P0DeploymentSpec):
+            raise ValueError(f"{split} requires a frozen P0DeploymentSpec")
+        if (spec.model_family not in ("qwen", "lfm3") or spec.arm not in P0_ARMS
+                or spec.slots != (415 if "415" in spec.arm else 384)
+                or spec.readout_mode not in ("learned", "linear", "zero_read")
+                or spec.count_mode not in ("raw", "neff_unit", "neff_unit_groupmean", "neff_eta")
+                or spec.mode != ("kda" if spec.arm == "kda384" else "ortho_dplr")
+                or (spec.arm == "scale415_transfer"
+                    and (spec.readout_mode != "linear" or spec.cap is not None))
+                or (spec.arm in ("scale415_fit", "scale415_transfer") and spec.decoupled_gate)
+                or (spec.local_only and spec.count_mode != "raw")
+                or (spec.cap is not None and (not isinstance(spec.cap, int) or spec.cap <= 0))
+                or not isinstance(spec.decoupled_gate, bool)
+                or not isinstance(spec.count_free, bool)
+                or not isinstance(spec.linear_scale, (float, int))
+                or not 0 <= spec.linear_scale <= 1
+                or spec.seed not in P0_SEEDS):
+            raise ValueError(f"Invalid deployment for {split}: {spec}")
+    return spec
+
+
+@dataclass(frozen=True)
+class P0CostRecord:
+    stage: str
+    data_source: str
+    unique_tokens: int
+    kl_positions: int
+    steps: int
+    trainable_params: int
+    gpu_count: int
+    wall_seconds: float
+    gpu_minutes: float
+    peak_vram_bytes: int
+    arm: str | None = None
+
+    @property
+    def within_30min_budget(self):
+        return self.wall_seconds <= 1800.0
+
+
+def p0_tail(net, spec, key, value, query, logz, local, *, cache=None, train=False,
+            diagnostics=None):
+    """One readout for layer prefill, compact decode and differentiable KL alignment."""
+    options = dict(readout_mode=spec.readout_mode, linear_scale=spec.linear_scale)
+    if isinstance(net, LESSPositiveState):
+        return net.parallel_blend(key, value, query, logz, local)[0]
+    if train and not spec.local_only:
+        return net.parallel_blend(key, value, query, logz, local, clamp_counts=spec.cap,
+                                  **options)[0]
+    blocks = local.float().unflatten(-1, (net.blocks, net.dv))
+    if cache is None:
+        cache = {}
+    if spec.local_only:
+        reads = torch.zeros_like(blocks)
+        counts = torch.arange(1, len(query) + 1, device=query.device) + cache.get("count", 0)
+    else:
+        reads, state, counts = net.sequential_reads(
+            key, value, query, count_mode=spec.count_mode, initial_state=cache.get("state"),
+            initial_count=cache.get("count"),
+        )
+        cache["state"] = state
+        if diagnostics is not None:
+            writes = net.write_diagnostics(key, state=state)
+            diagnostics.update({k: v if math.isfinite(v) else None for k, v in writes.items()})
+            diagnostics["state_bytes"] = state.numel() * state.element_size()
+    cache["count"] = counts[-1:].clone()
+    counts = net.format_counts(counts, count_mode=spec.count_mode, clamp_counts=spec.cap)
+    return net.blend_reads(query, logz, counts, reads, blocks, **options)
+
+
+@torch.no_grad()
+def evaluate_p0_read_interventions(model, tokens, spec, nets, *, doc_ids=None):
+    """Replay adjacent pairs of development documents on teacher inputs at chunk ends."""
+    if len(tokens) % 2:
+        raise ValueError("Read interventions require pairs of development documents")
+    if doc_ids is None:
+        doc_ids = range(len(tokens))
+    hidden = capture(model, tokens, model.device)
+    rows = []
+    for idx, net in nets.items():
+        layer = model.model.layers[idx].self_attn
+
+        def inputs(x, shared_length):
+            x = x.to(model.device)
+            pos = torch.arange(x.size(1), device=x.device)[None]
+            q, k, v, out_gate = projections(layer, x, rotary_embeddings(model, x, pos))
+            local, logz, trace, geom, start = retain(q, k, v, slots=spec.slots)
+            key, value = evictions(k, v, trace, start)
+            reads, state, counts = net.sequential_reads(
+                key, value, q[0, start:], count_mode=spec.count_mode,
+            )
+            at = torch.arange(start + CHUNK - 1, shared_length, CHUNK, device=x.device)
+            info = SimpleNamespace(log_z=logz, trace=trace)
+            mass, far = dense_far(geom, (None, None, None, q, k, v, info), at)
+            reads = reads[at - start]
+            local = local[0, at].reshape_as(reads)
+            counts = net.format_counts(
+                counts[at - start], count_mode=spec.count_mode, clamp_counts=spec.cap,
+            )
+            gates = net.effective_gates(q[0, at], logz[0, at], counts, reads, local,
+                                        readout_mode=spec.readout_mode,
+                                        linear_scale=spec.linear_scale)
+            alpha, beta = gates if isinstance(gates, tuple) else (gates, gates)
+            return dict(local=local, far=far[0].reshape_as(reads), mass=mass[0], read=reads,
+                        gate_alpha=alpha, gate_beta=beta, out_gate=out_gate[0, at],
+                        o_proj=layer.o_proj, writes=net.write_diagnostics(key, state=state))
+
+        for i in range(0, len(tokens), 2):
+            # Compare all four interventions at exactly the same complete chunk ends.
+            documents = hidden[idx][i:i + 2]
+            shared_length = min(x.size(1) for x in documents)
+            if shared_length < 4 + 1024 + spec.slots + CHUNK:
+                continue
+            pair = [inputs(x, shared_length) for x in documents]
+            for j, case in enumerate(pair):
+                donor = pair[1 - j]["read"]
+                writes = case.pop("writes")
+                results = {}
+                for action in ("none", "zero", "permute", "ortho"):
+                    read = net.intervene_reads(case["read"], case["local"], action, donor)
+                    results[action] = p0_decomposition_metrics(**(case | {"read": read}))
+                rows.append(dict(layer=idx, arm=spec.arm, seed=spec.seed, doc_id=doc_ids[i + j],
+                                 donor=doc_ids[i + 1 - j], writes=writes, interventions=results))
+    return rows
+
+
+def _p0_forward(layer, spec, net, traces, diagnostics, train, *,
+                hidden_states, position_embeddings, **kwargs):
+    q, k, v, gate = projections(layer, hidden_states, position_embeddings)
+    local, logz, trace, _, start = retain(q, k, v, slots=spec.slots)
+    if traces is not None:
+        traces[layer.layer_idx] = SimpleNamespace(final=trace.final, win_sal=trace.win_sal)
+    if net is not None and q.size(1) > start:
+        key, value = (None, None) if spec.local_only else evictions(k, v, trace, start)
+        stats = {} if diagnostics is not None else None
+        tail = p0_tail(net, spec, key, value, q[0, start:], logz[0, start:], local[0, start:],
+                       train=train, diagnostics=stats)
+        if diagnostics is not None and stats:
+            diagnostics[layer.layer_idx] = stats
+        local = torch.cat((local[:, :start], tail[None]), dim=1)
+    return layer.o_proj((local * gate.float()).flatten(2).to(hidden_states)), None
+
+
+@contextmanager
+def p0_policy(model, spec, nets, *, traces=None, diagnostics=None, train=False):
+    """Patch only global attention. All other operators retain the teacher implementation."""
+    with ExitStack() as stack:
+        if spec.arm != "teacher":
+            for idx in global_attention_layers(model):
+                layer = model.model.layers[idx].self_attn
+                net = None if spec.arm in ("kv384", "kv415") else nets[idx]
+                fn = partial(_p0_forward, layer, spec, net, traces, diagnostics, train)
+                stack.enter_context(patch.object(layer, "forward", fn))
+        yield
+
+
+def classify_swapped_positions(traces_by_layer, prompt_len, swapped_positions):
+    """Decode the final salient bank's padded indices plus sinks and the live window."""
+    by_layer = {}
+    for idx, trace in traces_by_layer.items():
+        window = trace.win_sal.size(-1)
+        bank = trace.final[0] - trace.final.size(-1) - window
+        by_layer[idx] = [
+            [p < 4 or p >= prompt_len - window or p in group for p in swapped_positions]
+            for group in bank.tolist()
+        ]
+    retained = [any(group[i] for layer in by_layer.values() for group in layer)
+                for i in range(len(swapped_positions))]
+    return dict(retained_by_layer=by_layer, retained_any_layer=retained,
+                target_retained_any_layer=retained[0], target_evicted_all_layers=not retained[0])
+
+
+@torch.no_grad()
+def evaluate_p0_id_pairs(model, prompts, spec, nets=None):
+    """Score eight-way choices and retain each original question as a bootstrap cluster."""
+    require_frozen_deployment(spec, "id_64_pairs")
+    rows, clusters = [], []
+    for item in prompts:
+        traces = {}
+        ids = torch.tensor([item["prompt"]], device=model.device)
+        with p0_policy(model, spec, nets, traces=traces):
+            logits = model(input_ids=ids, use_cache=False, logits_to_keep=1).logits
+        logp = logits[0, -1, item["options"]].float().log_softmax(-1)
+        swapped = item["swapped_positions"]
+        if spec.arm == "teacher":
+            groups = model.config.get_text_config().num_key_value_heads
+            retention = dict(
+                retained_by_layer={i: [[True, True] for _ in range(groups)]
+                                   for i in global_attention_layers(model)},
+                retained_any_layer=[True, True], target_retained_any_layer=True,
+                target_evicted_all_layers=False,
+            )
+        else:
+            retention = classify_swapped_positions(traces, ids.size(1), swapped)
+        label, prediction = item["label"], logp.argmax().item()
+        rows.append(dict(cluster_id=item["cluster_id"], sample=item["sample"], depth=item["depth"],
+                         variant=item["variant"], swapped_positions=swapped, arm=spec.arm,
+                         seed=spec.seed, label=label, prediction=prediction,
+                         correct=prediction == label, target_nll=-logp[label].item(), **retention))
+    for orig, swap in zip(rows[::2], rows[1::2], strict=True):
+        assert orig["cluster_id"] == swap["cluster_id"]
+        assert (orig["variant"], swap["variant"]) == ("orig", "swap")
+        clusters.append(dict(
+            cluster_id=orig["cluster_id"], arm=spec.arm, seed=spec.seed,
+            orig_correct=orig["correct"], swap_correct=swap["correct"],
+            both_correct=orig["correct"] and swap["correct"],
+            correct=(orig["correct"] + swap["correct"]) / 2,
+            target_nll=(orig["target_nll"] + swap["target_nll"]) / 2,
+            target_retained_any_layer=orig["target_retained_any_layer"]
+            or swap["target_retained_any_layer"],
+            target_evicted_all_layers=orig["target_evicted_all_layers"]
+            and swap["target_evicted_all_layers"],
+        ))
+    return dict(id_rows=rows, clusters=clusters,
+                accuracy=float(np.mean([r["correct"] for r in rows])),
+                both_correct=float(np.mean([c["both_correct"] for c in clusters])),
+                target_nll=float(np.mean([r["target_nll"] for r in rows])))
+
+
+def _document_metrics(model, reference, hidden, ids):
+    values = []
+    for x, y, target in zip(reference.split(256, 1), hidden.split(256, 1),
+                            ids.roll(-1, dims=1).split(256, 1), strict=True):
+        p = model.lm_head(x).float().log_softmax(-1)
+        q = p if reference is hidden else model.lm_head(y).float().log_softmax(-1)
+        kl = (p.exp() * (p - q)).sum(-1)
+        nll, teacher = (-z.gather(-1, target[..., None]).squeeze(-1) for z in (q, p))
+        values.append(torch.stack((kl, nll, teacher)))
+    scores = torch.cat(values, -1)
+    bad = (~scores.isfinite()).sum().item()
+    if bad:
+        return dict(kl=None, nll=None, teacher_nll=None, segments={}, nonfinite_count=bad)
+    return dict(**p0_token_metrics(*scores.cpu().numpy()), nonfinite_count=0)
+
+
+@torch.no_grad()
+def evaluate_p0_natural(model, documents, deployments):
+    """Evaluate a mapping of frozen specs to per-layer nets, sharing each teacher forward."""
+    cfg = model.config.get_text_config()
+    stability = dict(**p0_byte_budget(cfg), nonfinite_count=0)
+    stability["budget_bytes"] = stability["state_bytes"]
+    recurrent = (
+        net for spec, nets in deployments.items() if nets and not spec.local_only
+        for net in nets.values() if isinstance(net, MicroHeadDPLR)
+    )
+    stability["state_bytes"] = max((net.persistent_bytes() for net in recurrent), default=0)
+    rows = []
+    for doc in documents:
+        for spec in deployments:
+            require_frozen_deployment(spec, doc["split"])
+        ids = torch.tensor([doc["ids"]], device=model.device)
+        reference = model.model(input_ids=ids, use_cache=False).last_hidden_state
+        for spec, nets in deployments.items():
+            diagnostics = {}
+            if spec.arm == "teacher":
+                hidden = reference
+            else:
+                with p0_policy(model, spec, nets, diagnostics=diagnostics):
+                    hidden = model.model(input_ids=ids, use_cache=False).last_hidden_state
+            stats = _document_metrics(model, reference, hidden, ids)
+            stability["nonfinite_count"] += stats["nonfinite_count"]
+            for d in diagnostics.values():
+                stability["nonfinite_count"] += d.get("nonfinite_count", 0)
+                stability["state_bytes"] = max(stability["state_bytes"], d.get("state_bytes", 0))
+            rows.append(dict(doc_id=doc["doc_id"], domain=doc["domain"], split=doc["split"],
+                             source=doc["source"], length=ids.size(1), seed=spec.seed,
+                             arm=spec.arm, diagnostics=diagnostics, **stats))
+    return dict(rows=rows, stability=stability)
 
 
 def exact_swa_full(
@@ -89,117 +432,49 @@ def make_eval_patch(
 ):
     def forward_fn(*, hidden_states, position_embeddings, **kwargs):
         q, k, v, gate = projections(layer, hidden_states, position_embeddings)
-        if mode == "m0_kv":
-            read, _ = exact_swa_full(q, k, v, window=window, sinks=sinks)
-        elif mode == "m0_micro":
+        if mode in ("m0_kv", "m0_micro"):
             local, logz = exact_swa_full(q, k, v, window=window, sinks=sinks)
-            start0 = window + sinks
-            if q.size(1) > start0:
-                key0 = k[0, sinks : q.size(1) - window].transpose(0, 1).contiguous()
-                val0 = v[0, sinks : q.size(1) - window].transpose(0, 1).contiguous()
-                if use_fp16_seq:
-                    tail, _ = net.sequential_blend(
-                        key0,
-                        val0,
-                        q[0, start0:],
-                        logz[0, start0:],
-                        local[0, start0:],
-                        state_dtype=torch.float16,
-                        clamp_counts=clamp_counts,
-                    )
-                else:
-                    tail, _ = net.parallel_blend(
-                        key0,
-                        val0,
-                        q[0, start0:],
-                        logz[0, start0:],
-                        local[0, start0:],
-                        chunk=32,
-                        s_batch=32,
-                        clamp_counts=clamp_counts,
-                    )
-                local[0, start0:] = tail
-            read = local
-        elif mode == "salience_kv":
-            read, _, _, _, _ = retain(q, k, v, slots=slots, window=window, sinks=sinks)
-        elif mode == "salience_orig_grouped":
+            start = window + sinks
+            if mode == "m0_micro" and q.size(1) > start:
+                key_ev = k[0, sinks : q.size(1) - window].transpose(0, 1).contiguous()
+                val_ev = v[0, sinks : q.size(1) - window].transpose(0, 1).contiguous()
+        elif mode in ("salience_kv", "salience_orig_grouped", "salience_micro", "salience_less"):
             local, logz, trace, _, start = retain(q, k, v, slots=slots, window=window, sinks=sinks)
-            if q.size(1) > start:
+            if mode != "salience_kv" and q.size(1) > start:
                 key_ev, val_ev = evictions(k, v, trace, start)
-                q_ev = q[0, start:]
-                out_r = net.parallel(key_ev, val_ev, q_ev)
-                counts = torch.arange(1, len(q_ev) + 1, device=q.device)
-                if clamp_counts is not None:
-                    counts = counts.clamp_max(clamp_counts)
-                mass = net.gain * net.logits(q_ev, logz[0, start:], counts).sigmoid()
-                local[0, start:] = torch.lerp(local[0, start:], out_r, mass[..., None])
-            read = local
-        elif mode == "salience_micro":
-            local, logz, trace, _, start = retain(q, k, v, slots=slots, window=window, sinks=sinks)
-            if q.size(1) > start:
-                key_ev, val_ev = evictions(k, v, trace, start)
-                q_ev = q[0, start:]
-                if use_fp16_seq:
-                    tail, _ = net.sequential_blend(
-                        key_ev,
-                        val_ev,
-                        q_ev,
-                        logz[0, start:],
-                        local[0, start:],
-                        state_dtype=torch.float16,
-                        clamp_counts=clamp_counts,
-                    )
-                else:
-                    tail, _ = net.parallel_blend(
-                        key_ev,
-                        val_ev,
-                        q_ev,
-                        logz[0, start:],
-                        local[0, start:],
-                        chunk=32,
-                        s_batch=32,
-                        clamp_counts=clamp_counts,
-                    )
-                local[0, start:] = tail
-            read = local
-        elif mode == "salience_less":
-            local, logz, trace, _, start = retain(q, k, v, slots=slots, window=window, sinks=sinks)
-            if q.size(1) > start:
-                key_ev, val_ev = evictions(k, v, trace, start)
-                q_ev = q[0, start:]
-                if use_fp16_seq:
-                    tail, _ = net.sequential_blend(
-                        key_ev,
-                        val_ev,
-                        q_ev,
-                        logz[0, start:],
-                        local[0, start:],
-                        state_dtype=torch.float16,
-                        clamp_counts=clamp_counts,
-                    )
-                else:
-                    tail, _ = net.parallel_blend(
-                        key_ev,
-                        val_ev,
-                        q_ev,
-                        logz[0, start:],
-                        local[0, start:],
-                        clamp_counts=clamp_counts,
-                    )
-                local[0, start:] = tail
-            read = local
         else:
             raise ValueError(mode)
-        return layer.o_proj((read * gate.float()).flatten(2).to(hidden_states)), None
+
+        if mode in ("m0_micro", "salience_micro", "salience_less") and q.size(1) > start:
+            args = (key_ev, val_ev, q[0, start:], logz[0, start:], local[0, start:])
+            if use_fp16_seq:
+                tail, _ = net.sequential_blend(
+                    *args, state_dtype=torch.float16, clamp_counts=clamp_counts,
+                )
+            elif mode == "salience_less":
+                tail, _ = net.parallel_blend(*args, clamp_counts=clamp_counts)
+            else:
+                tail, _ = net.parallel_blend(*args, chunk=32, s_batch=32, clamp_counts=clamp_counts)
+            local[0, start:] = tail
+        elif mode == "salience_orig_grouped" and q.size(1) > start:
+            q_ev = q[0, start:]
+            out_r = net.parallel(key_ev, val_ev, q_ev)
+            counts = torch.arange(1, len(q_ev) + 1, device=q.device)
+            if clamp_counts is not None:
+                counts = counts.clamp_max(clamp_counts)
+            mass = net.gain * net.logits(q_ev, logz[0, start:], counts).sigmoid()
+            local[0, start:] = torch.lerp(local[0, start:], out_r, mass[..., None])
+        return layer.o_proj((local * gate.float()).flatten(2).to(hidden_states)), None
 
     return forward_fn
 
 
 @torch.no_grad()
 def capture(model, tokens, device):
-    hidden = {idx: [] for idx in ALL_LAYERS}
+    layers = global_attention_layers(model)
+    hidden = {idx: [] for idx in layers}
     with ExitStack() as stack:
-        for idx in ALL_LAYERS:
+        for idx in layers:
 
             def hook(module, args, kwargs, index=idx):
                 x = args[0] if args else kwargs["hidden_states"]
@@ -209,7 +484,7 @@ def capture(model, tokens, device):
             stack.enter_context(layer.register_forward_pre_hook(hook, with_kwargs=True))
         for row in tokens:
             model.model(
-                input_ids=torch.tensor(row[None].astype(np.int64), device=device), use_cache=False
+                input_ids=torch.tensor(row, dtype=torch.long, device=device)[None], use_cache=False
             )
     return hidden
 
@@ -233,16 +508,16 @@ def window_targets(q, k, v, idx, window=1024, sinks=4):
 
 
 @torch.no_grad()
-def build_case(layer, rotary, hidden, o_proj, chronological):
+def build_case(layer, rotary, hidden, o_proj, chronological, *, slots=384):
     pos = torch.arange(hidden.size(1), device=hidden.device)[None]
     q, k, v, gate = projections(layer, hidden, rotary(hidden, pos))
-    start = 1028 if chronological else 1412
+    start = 1028 if chronological else 1028 + slots
     idx = torch.arange(start + CHUNK - 1, q.size(1), CHUNK, device=q.device)
     if chronological:
         key, value = (x[0, 4:-1024].transpose(0, 1).contiguous() for x in (k, v))
         local, logz, mass, far = window_targets(q, k, v, idx)
     else:
-        local, logz, trace, geom, start = retain(q, k, v)
+        local, logz, trace, geom, start = retain(q, k, v, slots=slots)
         key, value = evictions(k, v, trace, start)
         info = SimpleNamespace(log_z=logz, trace=trace)
         mass, far = dense_far(geom, (None, None, None, q, k, v, info), idx)
@@ -256,13 +531,19 @@ def build_case(layer, rotary, hidden, o_proj, chronological):
         gate=gate[0, idx].float(),
         logz=logz.float(),
         local=local.float(),
+        mass=mass,
         q_ev_idx=idx - start,
         target_proj=target,
         target_energy=target.square().sum().item(),
     )
 
 
-def boundary_blend(net, c):
+def boundary_blend(net, c, spec=None):
+    if spec is not None and spec.local_only:
+        blocks = c["local"].unflatten(-1, (net.blocks, net.dv))
+        return net.blend_reads(c["query"], c["logz"], c["q_ev_idx"] + 1,
+                               torch.zeros_like(blocks), blocks, readout_mode=spec.readout_mode,
+                               linear_scale=spec.linear_scale)
     if isinstance(net, LESSPositiveState):
         return net.parallel_blend(
             c["key"], c["value"], c["query"], c["logz"], c["local"], q_indices=c["q_ev_idx"]
@@ -273,63 +554,100 @@ def boundary_blend(net, c):
     raw = net.reads(c["query"]) @ states.unflatten(0, (net.groups, net.blocks))
     read = raw.permute(2, 0, 3, 1, 4).flatten(1, 2)
     local = c["local"].unflatten(-1, (net.blocks, net.dv))
-    gate = net.effective_gates(c["query"], c["logz"], c["q_ev_idx"] + 1, read, local)
-    return (local + gate[..., None] * (read - local)).flatten(2)
+    options = (dict(readout_mode=spec.readout_mode, linear_scale=spec.linear_scale)
+               if spec else {})
+    return net.blend_reads(c["query"], c["logz"], c["q_ev_idx"] + 1, read, local, **options)
 
 
 def fit_and_align(args):
+    started = time.monotonic()
     device = torch.device(args.device)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     torch.backends.cuda.matmul.allow_tf32 = False
-    model = load_teacher(args.teacher, device).requires_grad_(False).eval()
+    p0 = args.stage in P0_FIT_ARMS
+    model = load_p0_teacher(args.teacher, device)
+    cfg = model.config.get_text_config()
+    family = "lfm3" if cfg.model_type == "lfm3" else "qwen"
+    seed = args.seed if p0 else P0_SEEDS[0]
+    spec = P0DeploymentSpec.for_arm(
+        family, args.stage, seed=seed, count_free=args.count_free,
+        decoupled_gate=args.decoupled_gate and args.stage != "scale415_fit",
+    ) if p0 else None
     out_dir = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
-    mixed = json.loads(args.observations.read_text())["development"]["mixed"]
     mixed_arr = np.memmap(args.mixed_bin, mode="r", dtype="<u4").reshape(-1, 8192)
-    for row in mixed:
-        if hashlib.sha256(mixed_arr[row["index"]]).hexdigest() != row["sha256"]:
-            raise ValueError(f"Mixed input mismatch at index {row['index']}")
-    train_idx = [r["index"] for r in mixed]
     heldout = np.load(args.heldout)
-    if args.cached_6layers:
+    if family == "lfm3":
+        if not p0:
+            raise ValueError("Use a P0 fitting stage for LFM3")
+        # LFM3 uses its own re-tokenized rows in protocol order.
+        if len(mixed_arr) != 48 or len(heldout) < 16:
+            raise ValueError("Supply 48 LFM3 mixed rows and at least 16 LFM3 development rows")
+        train_idx = list(range(48))
+    else:
+        mixed = json.loads(args.observations.read_text())["development"]["mixed"]
+        train_idx = [r["index"] for r in mixed]
+        for row in mixed:
+            if hashlib.sha256(mixed_arr[row["index"]]).hexdigest() != row["sha256"]:
+                raise ValueError(f"Mixed input mismatch at index {row['index']}")
+    if p0:
+        calibration = {"mixed_48": mixed_arr[train_idx], "heldout_0_16": heldout[:16]}
+        fingerprints = {
+            name: (verify_p0_fingerprint(family, name, rows) if family == "qwen"
+                   else dataset_fingerprint(rows)) for name, rows in calibration.items()
+        }
+    if args.cached_6layers and not p0:
         blob = torch.load(args.cached_6layers, map_location="cpu", weights_only=True)
     else:
         blob = dict(
             train=capture(model, mixed_arr[train_idx[:16]], device),
-            dev=capture(model, heldout[[0, 2, 4, 6, 1, 3, 5, 7]], device),
+            dev=capture(model, heldout[list(P0_DEV_LAYER_INDICES) if p0
+                                       else [0, 2, 4, 6, 1, 3, 5, 7]], device),
         )
     chronological = args.stage == "fit_m0"
     positive = args.stage == "fit_less"
     kda_only = args.stage == "fit_kda"
     nets = torch.nn.ModuleDict()
     layer_stats = {}
-    for layer_idx in ALL_LAYERS:
-        torch.manual_seed(20270104 + layer_idx)
+    for layer_idx in global_attention_layers(model):
+        torch.manual_seed(seed + layer_idx)
         layer_mod = model.model.layers[layer_idx].self_attn
         o_proj = layer_mod.o_proj.weight.detach().float().to(device)
-        if positive:
-            net = LESSPositiveState().to(device)
-        else:
-            src = GroupedState(erase=True)
-            src.load_state_dict(load_file(args.orig_dir / f"{layer_idx}.safetensors"))
-            torch.manual_seed(20270104 + layer_idx)
-            mode = "kda" if kda_only else "ortho_dplr"
-            net = MicroHeadDPLR.from_grouped_state(
-                src, mode=mode, gamma_cap=ARCHIVE_GAMMA
-            ).to(device)
 
         def cases(split):
             return [
-                build_case(layer_mod, model.model.rotary_emb, h.to(device), o_proj, chronological)
-                for h in blob[split][layer_idx]
+                build_case(layer_mod, partial(rotary_embeddings, model), h.to(device), o_proj,
+                           chronological, slots=spec.slots if p0 else 384)
+                for h in blob[split].pop(layer_idx)
             ]
 
         tr_cases, dv_cases = cases("train"), cases("dev")
+        if positive:
+            net = LESSPositiveState().to(device)
+        else:
+            src = GroupedState(cfg.num_key_value_heads, cfg.num_attention_heads, cfg.head_dim)
+            if family == "lfm3":
+                if not spec.count_free:
+                    src.initialize_mass(tr_cases, CHUNK)
+            else:
+                src.load_state_dict(load_file(args.orig_dir / f"{layer_idx}.safetensors"))
+            torch.manual_seed(seed + layer_idx)
+            mode = spec.mode if p0 else ("kda" if kda_only else "ortho_dplr")
+            net = MicroHeadDPLR.from_grouped_state(
+                src, mode=mode, gamma_cap=1.0 if p0 else ARCHIVE_GAMMA,
+                blocks=cfg.head_dim // 64, decoupled_gate=p0 and spec.decoupled_gate,
+                count_free=p0 and spec.count_free,
+            ).to(device)
+            if p0 and spec.local_only:
+                for name, param in net.named_parameters():
+                    param.requires_grad_(name in ("ratio", "rel_q_proj", "rel_w"))
 
         def eval_nmse(cases):
             vals = []
             with torch.no_grad():
                 for c in cases:
-                    out = boundary_blend(net, c)
+                    out = boundary_blend(net, c, spec)
                     pred = F.linear(((out - c["local"]) * c["gate"]).flatten(1), o_proj)
                     vals.append(
                         (pred - c["target_proj"]).square().sum().item()
@@ -338,18 +656,19 @@ def fit_and_align(args):
             return float(np.mean(vals))
 
         lr = 3e-3 if positive else 1.5e-3
-        opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=0.1)
+        trainable = [p for p in net.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.1)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, 64, eta_min=lr * 0.1)
         best_dev = eval_nmse(dv_cases)
         best_sd = copy.deepcopy(net.state_dict())
         for step in range(64):
             c = tr_cases[step % len(tr_cases)]
-            out = boundary_blend(net, c)
+            out = boundary_blend(net, c, spec)
             pred = F.linear(((out - c["local"]) * c["gate"]).flatten(1), o_proj)
             loss = (pred - c["target_proj"]).square().sum() / (c["target_energy"] + 1e-12)
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(trainable, 1.0)
             opt.step()
             sched.step()
             if (step + 1) % 16 == 0:
@@ -368,69 +687,66 @@ def fit_and_align(args):
     def save_fit():
         for name, net in nets.items():
             save_file(net.state_dict(), out_dir / f"{name}.safetensors")
-        (out_dir / "summary.json").write_text(
-            json.dumps(dict(layerwise_dev_nmse=layer_stats), indent=2)
-        )
+        summary = dict(layerwise_dev_nmse=layer_stats)
+        if p0:
+            gpu_count = int(device.type == "cuda")
+            elapsed = time.monotonic() - started
+            cost = P0CostRecord(
+                arm=spec.arm, stage=args.stage, data_source="mixed_48", unique_tokens=48 * 8192,
+                kl_positions=32 * 512, steps=64 * len(nets) + 32,
+                trainable_params=sum(p.numel() for p in nets.parameters() if p.requires_grad),
+                gpu_count=gpu_count, wall_seconds=elapsed, gpu_minutes=elapsed * gpu_count / 60,
+                peak_vram_bytes=torch.cuda.max_memory_allocated(device) if gpu_count else 0,
+            )
+            summary.update(spec=asdict(spec), costs=[asdict(cost)], fingerprints=fingerprints)
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
 
     if chronological:
         save_fit()
         return
 
-    torch.manual_seed(20270105)
+    torch.manual_seed(seed + 1)
     train_idx = train_idx[16:]
 
-    def train_forward(layer_mod, net_mod, *, hidden_states, position_embeddings, **kwargs):
-        q, k, v, gate = projections(layer_mod, hidden_states, position_embeddings)
-        local, logz, trace, _, start = retain(q, k, v, slots=384, window=1024, sinks=4)
-        key_ev, val_ev = evictions(k, v, trace, start)
-        tail, _ = net_mod.parallel_blend(
-            key_ev, val_ev, q[0, start:], logz[0, start:], local[0, start:]
-        )
-        combined = torch.cat((local[0, :start], tail), dim=0)
-        return layer_mod.o_proj(
-            (combined * gate[0].float()).flatten(1).to(hidden_states)
-        ).unsqueeze(0), None
+    training_nets = {int(i): net for i, net in nets.items()}
+    policy = spec or P0DeploymentSpec("qwen", "rwkv384")
 
     def kl_step(tokens, positions):
         with torch.no_grad():
             x = model.model(input_ids=tokens, use_cache=False).last_hidden_state[0, positions]
             p = model.lm_head(x).float().log_softmax(-1)
-        with ExitStack() as stack:
-            for l_str, net_mod in nets.items():
-                layer_mod = model.model.layers[int(l_str)].self_attn
-                stack.enter_context(
-                    patch.object(
-                        layer_mod,
-                        "forward",
-                        lambda *a, _l=layer_mod, _n=net_mod, **kw: train_forward(_l, _n, **kw),
-                    ),
-                )
+        with p0_policy(model, policy, training_nets, train=True):
             y = model.model(input_ids=tokens, use_cache=False).last_hidden_state[0, positions]
         q_lp = model.lm_head(y).float().log_softmax(-1)
         return (p.exp() * (p - q_lp)).sum(-1).mean()
 
-    opt = torch.optim.AdamW(nets.parameters(), lr=5e-4, weight_decay=0.1)
+    trainable = [p for p in nets.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable, lr=5e-4, weight_decay=0.1)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, 32, eta_min=5e-5)
-    heldout = np.load(args.heldout)
-    val_ids = [torch.tensor(heldout[i : i + 1].astype(np.int64), device=device) for i in (0, 1)]
-    val_pos = torch.arange(1412, 8192, 12, device=device)
+    indices = P0_DEV_READOUT_INDICES if p0 else (0, 1)
+    val_ids = [torch.tensor(heldout[i : i + 1].astype(np.int64), device=device) for i in indices]
+    val_pos = torch.arange(P0_SHARED_START if p0 else 1412, 8192, 12, device=device)
 
     with torch.no_grad():
         v0 = [kl_step(vid, val_pos).item() for vid in val_ids]
-    print(
-        f"  [{args.stage} Step  0] val_math={v0[0]:.5f} | val_other={v0[1]:.5f}",
-        flush=True,
-    )
+
+    def validation_summary(values):
+        if p0:
+            return f"dev_kl={np.mean(values):.5f}"
+        return f"val_math={values[0]:.5f} | val_other={values[1]:.5f}"
+
+    print(f"  [{args.stage} Step  0] {validation_summary(v0)}", flush=True)
     for step in range(32):
         ids = torch.tensor(
             np.array(mixed_arr[train_idx[step] : train_idx[step] + 1], dtype=np.int64),
             device=device,
         )
-        positions = torch.randperm(8192 - 1412, device=device)[:512] + 1412
+        positions = (shared_alignment_positions(8192, seed=seed, step=step).to(device) if p0
+                     else torch.randperm(8192 - 1412, device=device)[:512] + 1412)
         opt.zero_grad(set_to_none=True)
         sc = kl_step(ids, positions)
         sc.backward()
-        torch.nn.utils.clip_grad_norm_(nets.parameters(), 1.0, error_if_nonfinite=True)
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
         opt.step()
         sched.step()
         sc_val = sc.item()
@@ -441,7 +757,7 @@ def fit_and_align(args):
                 vc = [kl_step(vid, val_pos).item() for vid in val_ids]
             print(
                 f"  [{args.stage} Step {step + 1:2d}] train_kl={sc_val:.5f}"
-                f" val_math={vc[0]:.5f} | val_other={vc[1]:.5f}",
+                f" {validation_summary(vc)}",
                 flush=True,
             )
 
@@ -668,11 +984,151 @@ def eval_96_and_32k(args):
         micro_results(args.out_32k, args.manifest)
 
 
+@torch.no_grad()
+def evaluate_p0_qa(model, tok, items, spec, nets):
+    from .longbench import P0_QA_MAX_GEN, P0_QA_TASKS, greedy_compact, score
+
+    rows = []
+    stop = {tok.eos_token_id, tok.pad_token_id}
+    for item in items:
+        require_frozen_deployment(spec, item["split"])
+        tokens = item["lfm3_ids" if spec.model_family == "lfm3" else "ids"]
+        ids = torch.tensor([tokens], device=model.device)
+        output = greedy_compact(model, None, nets, ids, stop, P0_QA_MAX_GEN,
+                                mode=spec.arm, spec=spec)
+        answer = tok.decode(output, skip_special_tokens=True).strip()
+        f1 = max(score(item["task"], answer, ref) for ref in item["answers"])
+        rows.append(dict(task=item["task"], cluster_id=item["cluster_id"], row=item["row"],
+                         arm=spec.arm, seed=spec.seed, length=len(tokens), response=answer,
+                         f1=f1, truncated=len(output) == P0_QA_MAX_GEN))
+    by_task = {}
+    for task in P0_QA_TASKS:
+        subset = [r for r in rows if r["task"] == task]
+        if subset:
+            by_task[task] = dict(f1=float(np.mean([r["f1"] for r in subset])),
+                                 truncated=sum(r["truncated"] for r in subset))
+    return dict(qa_rows=rows, by_task=by_task,
+                macro_f1=float(np.mean([s["f1"] for s in by_task.values()])),
+                truncated=sum(r["truncated"] for r in rows))
+
+
+def load_p0_deployments(model, plan):
+    """Load a JSON list of deployment fields plus a checkpoint directory for each fitted arm."""
+    cfg = model.config.get_text_config()
+    family = "lfm3" if cfg.model_type == "lfm3" else "qwen"
+    deployments, costs = {}, []
+    locked = set()
+    for entry in plan:
+        options = dict(entry)
+        arm = options.pop("arm")
+        if options.pop("model_family", family) != family:
+            raise ValueError(f"Deployment does not match {family} teacher")
+        directory = options.pop("checkpoint", None)
+        needs_ckpt = arm not in ("teacher", "kv384", "kv415")
+        nets = {}
+        if needs_ckpt:
+            if directory is None:
+                raise ValueError(f"Supply a checkpoint directory for {arm}")
+            path = Path(directory)
+            summary = path / "summary.json"
+            if summary.exists():
+                metadata = json.loads(summary.read_text())
+                trained = metadata.get("spec", {})
+                for key in ("seed", "decoupled_gate", "count_free"):
+                    if key in trained:
+                        options.setdefault(key, trained[key])
+                if arm in P0_FIT_ARMS:
+                    for record in metadata.get("costs", []):
+                        costs.append(dict(record, arm=record.get("arm") or arm))
+        spec = P0DeploymentSpec.for_arm(family, arm, **options)
+        if (spec.arm, spec.seed) in locked:
+            raise ValueError(f"Multiple deployments for {spec.arm} seed {spec.seed}")
+        locked.add((spec.arm, spec.seed))
+        if needs_ckpt:
+            for layer in global_attention_layers(model):
+                net = MicroHeadDPLR(
+                    groups=cfg.num_key_value_heads, heads=cfg.num_attention_heads,
+                    width=cfg.head_dim, blocks=cfg.head_dim // 64, mode=spec.mode,
+                    count_free=spec.count_free, decoupled_gate=spec.decoupled_gate,
+                )
+                net.load_state_dict(load_file(path / f"{layer}.safetensors"))
+                nets[layer] = net.eval().requires_grad_(False).to(model.device)
+        deployments[spec] = nets
+    return deployments, costs
+
+
+def run_p0_evaluation(args):
+    """Run one locked plan across all requested datasets and emit analyze --p0 input."""
+    from transformers import AutoTokenizer
+
+    from .longbench import prepare_p0_qa
+
+    model = load_p0_teacher(args.teacher, args.device)
+    deployments, costs = load_p0_deployments(model, args.deployments)
+    family = next(iter(deployments)).model_family
+    if family == "lfm3" and "qa" in args.p0_splits and not args.qwen_tokenizer:
+        raise ValueError("Supply --qwen-tokenizer to select the locked LFM3 QA questions")
+    tok = AutoTokenizer.from_pretrained(args.teacher)
+    documents = []
+    for split in args.p0_splits:
+        for spec in deployments:
+            require_frozen_deployment(spec, split)
+        if split in P0_NATURAL_MANIFEST:
+            documents.extend(build_p0_natural_split(args.datasets, tok, split, family=family))
+        elif split == "dev":
+            heldout = np.load(args.heldout)
+            if family == "qwen":
+                verify_p0_fingerprint(family, "heldout_0_16", heldout[:16])
+            documents.extend(dict(doc_id=i, split=split, source="heldout", domain="dev",
+                                  ids=heldout[i]) for i in P0_DEV_READOUT_INDICES)
+    report = evaluate_p0_natural(model, documents, deployments)
+    report.update(deployments=[asdict(s) for s in deployments], costs=costs, qa_rows=[],
+                  id_rows=[], clusters=[], qa_summary=[], id_summary=[])
+    if args.read_diagnostics:
+        report["read_diagnostics"] = []
+        for spec, nets in deployments.items():
+            if spec.arm in ("rwkv384", "kda384"):
+                report["read_diagnostics"].extend(evaluate_p0_read_interventions(
+                    model, heldout[list(P0_DEV_READOUT_INDICES)], spec, nets,
+                    doc_ids=P0_DEV_READOUT_INDICES,
+                ))
+    if "qa" in args.p0_splits:
+        qwen = AutoTokenizer.from_pretrained(args.qwen_tokenizer) if family == "lfm3" else tok
+        items = prepare_p0_qa(qwen, args.qa_dir, lfm3_tok=tok if family == "lfm3" else None)
+        for spec, nets in deployments.items():
+            result = evaluate_p0_qa(model, tok, items, spec, nets)
+            report["qa_rows"].extend(result.pop("qa_rows"))
+            report["qa_summary"].append(dict(arm=spec.arm, seed=spec.seed, **result))
+    if "id_64_pairs" in args.p0_splits:
+        prompts = paired_lookup_prompts(tok)
+        verify_p0_fingerprint(family, "id_64_pairs", (p["prompt"] for p in prompts))
+        for spec, nets in deployments.items():
+            result = evaluate_p0_id_pairs(model, prompts, spec, nets)
+            report["id_rows"].extend(result.pop("id_rows"))
+            report["clusters"].extend(result.pop("clusters"))
+            report["id_summary"].append(dict(arm=spec.arm, seed=spec.seed, **result))
+    args.out.write_text(json.dumps(report, allow_nan=False, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--stage", choices=("fit_less", "fit_micro", "fit_kda", "fit_m0", "eval"), required=True
+        "--stage", required=True,
+        choices=("fit_less", "fit_micro", "fit_kda", "fit_m0", "eval", *P0_FIT_ARMS, "p0_eval"),
     )
+    parser.add_argument("--seed", type=int, choices=P0_SEEDS, default=P0_SEEDS[0])
+    parser.add_argument("--decoupled-gate", action="store_true")
+    parser.add_argument("--count-free", action="store_true")
+    parser.add_argument("--deployments", type=json.loads,
+                        help='JSON list, e.g. [{"arm":"kv415"},{"arm":"rwkv384",'
+                             '"checkpoint":"fit","readout_mode":"linear"}]')
+    parser.add_argument("--p0-splits", nargs="+", default=["dev"],
+                        choices=("dev", *P0_NATURAL_MANIFEST, "qa", "id_64_pairs"))
+    parser.add_argument("--read-diagnostics", action="store_true",
+                        help="Replay frozen gates on paired development documents")
+    parser.add_argument("--datasets", type=Path)
+    parser.add_argument("--qa-dir", type=Path)
+    parser.add_argument("--qwen-tokenizer", type=Path)
     parser.add_argument("--teacher", type=Path, required=True)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--cached-6layers", type=Path)
@@ -695,6 +1151,19 @@ def main():
     parser.add_argument("--run-96", action="store_true")
     parser.add_argument("--run-32k", action="store_true")
     args = parser.parse_args()
+    if args.stage == "p0_eval":
+        if not args.deployments or not args.out:
+            parser.error("P0 evaluation requires --deployments and --out")
+        if args.read_diagnostics and "dev" not in args.p0_splits:
+            parser.error("--read-diagnostics requires dev in --p0-splits")
+        if "dev" in args.p0_splits and not args.heldout:
+            parser.error("Supply --heldout for readout development")
+        if set(args.p0_splits).intersection(P0_NATURAL_MANIFEST) and not args.datasets:
+            parser.error("Supply --datasets for natural splits")
+        if "qa" in args.p0_splits and not args.qa_dir:
+            parser.error("Supply --qa-dir for QA")
+        run_p0_evaluation(args)
+        return
     if args.stage != "eval":
         if not (args.out and args.mixed_bin and args.heldout):
             parser.error("Fitting requires --out, --mixed-bin and --heldout.")

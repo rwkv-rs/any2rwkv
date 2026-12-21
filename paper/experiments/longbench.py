@@ -1,4 +1,4 @@
-"""Greedy generation with real decoding caches on two English LongBench tasks."""
+"""Greedy generation with compact decoding caches on English LongBench tasks."""
 
 import argparse
 import hashlib
@@ -21,23 +21,29 @@ from transformers import AutoTokenizer
 
 from any2rwkv.tmix.micro_dplr import MicroHeadDPLR
 
-from .check_read import load_pair, load_teacher
+from .check_read import load_pair
 from .compact import compact, pack_cache
 from .compact import step as compact_step
-from .group_data import evictions, projections, retain
+from .group_data import evictions, global_attention_layers, load_p0_teacher, projections, retain
+from .micro_eval import P0DeploymentSpec, p0_tail
+from .sample import sequence_digest, verify_p0_fingerprint
 from .study import capacities
 
 TASKS = {
     "hotpotqa": "a0005ab2a1bc2ac3a70352dccbf96cccc4e0aac6bb677f6a55180fa51b92ef6f",
     "passage_retrieval_en": "0f34d2955bfc9bd21ccaa3f4c5aa4e41263aaf83d3fb6002ff7118c134f1eabd",
 }
+P0_QA_TASKS = ("musique", "multifieldqa_en")
+P0_QA_MAX_GEN = 32
 ALL_LB_TASKS = ("hotpotqa", "qasper", "narrativeqa", "passage_retrieval_en")
 MAX_GEN = {"hotpotqa": 32, "qasper": 64, "narrativeqa": 64, "passage_retrieval_en": 16}
-SINKS, WINDOW, SLOTS, CAP = 4, 1024, 384, 6780
+MAX_GEN.update(dict.fromkeys(P0_QA_TASKS, P0_QA_MAX_GEN))
+SINKS, WINDOW, SLOTS = 4, 1024, 384
+CAP = 8192 - SINKS - WINDOW - SLOTS
 
 
 def encode_lb(tok, task, doc):
-    if task == "hotpotqa":
+    if task == "hotpotqa" or task in P0_QA_TASKS:
         text = (doc["context"] +
                 "\n\nAnswer the question using the passages above. Give only the short answer, "
                 "without an explanation.\nQuestion: " + doc["input"] + "\nAnswer:")
@@ -62,18 +68,40 @@ def encode_lb(tok, task, doc):
     return tok.encode(prompt, add_special_tokens=False)
 
 
+def prepare_p0_qa(tok, data_dir, *, lfm3_tok=None, verify=True):
+    """Lock rows with Qwen first. Keep optional LFM3 prompts on the same raw records."""
+    items = []
+    for task in P0_QA_TASKS:
+        filtered = []
+        with (Path(data_dir) / f"{task}.jsonl").open() as source:
+            for row, doc in enumerate(map(json.loads, source)):
+                ids = encode_lb(tok, task, doc)
+                if 8192 <= len(ids) <= 32768:
+                    filtered.append((row, doc, ids))
+        random.Random(20270104).shuffle(filtered)
+        seen, selected = set(), []
+        split = task.removesuffix("_en") + "_32"
+        for row, doc, ids in filtered:
+            if doc["context"] in seen:
+                continue
+            seen.add(doc["context"])
+            item = dict(task=task, row=row, cluster_id=f"{task}/{row}", split=split,
+                        index=len(selected), context=doc["context"], input=doc["input"],
+                        answers=doc["answers"], ids=ids, length=len(ids),
+                        digest=sequence_digest(ids))
+            if lfm3_tok is not None:
+                item["lfm3_ids"] = encode_lb(lfm3_tok, task, doc)
+            selected.append(item)
+            if len(selected) == 32:
+                break
+        if verify:
+            verify_p0_fingerprint("qwen", split, (r["ids"] for r in selected))
+        items.extend(selected)
+    return items
+
+
 def encode(tok, task, doc):
-    if task == "hotpotqa":
-        text = (doc["context"] +
-                "\n\nAnswer the question using the passages above. Give only the short answer, "
-                "without an explanation.\nQuestion: " + doc["input"] + "\nAnswer:")
-    else:
-        text = (doc["context"] +
-                "\n\nFind the paragraph summarized below. Reply only with Paragraph N, where N "
-                "is its number.\nSummary: " + doc["input"] + "\nAnswer:")
-    prompt = tok.apply_chat_template([dict(role="user", content=text)], tokenize=False,
-                                     add_generation_prompt=True, enable_thinking=False)
-    return tok.encode(prompt, add_special_tokens=False)
+    return encode_lb(tok, task, doc)
 
 
 def prepare(args):
@@ -89,7 +117,7 @@ def prepare(args):
                 ids = encode(tok, task, doc)
                 if not 8192 <= len(ids) <= 16384:
                     continue
-                digest = hashlib.sha256(np.asarray(ids, dtype="<u4").tobytes()).hexdigest()
+                digest = sequence_digest(ids)
                 record = dict(task=task, index=len(lengths), row=row, length=len(ids),
                               digest=digest, ids=ids, answers=doc["answers"])
                 print(json.dumps(record), file=file)
@@ -189,88 +217,72 @@ def evaluate(args):
                 print(json.dumps(record, allow_nan=False), file=target, flush=True)
 
 
-def blockwise_decode_step(net, st, q, k, v, *, cap=None):
-    """Exact single-token compact cache + FP16 Blockwise RWKV-7 decode step."""
-    from .run_supplemental_suite import update_micro
-
-    keys, values = st["keys"], st["values"]
-    priority, cursor = st["priority"], st["cursor"]
-    start = SINKS + WINDOW + SLOTS
-    slot = (cursor % WINDOW)[:, None, None].expand(-1, net.groups, 1)
-    minimum, index = priority[..., WINDOW:].min(-1, keepdim=True)
-    incoming = priority.gather(2, slot)
-    take = incoming > minimum
-    priority.scatter_(2, index + WINDOW, torch.where(take, incoming, minimum))
-    ring = (slot + SINKS).unsqueeze(-1).expand(-1, -1, -1, net.width)
-    bank = (index + WINDOW + SINKS).unsqueeze(-1).expand_as(ring)
-    outgoing = []
-    for x, new in ((keys, k), (values, v)):
-        old, candidate = x.gather(2, bank), x.gather(2, ring)
-        outgoing.append(torch.where(take[..., None], old, candidate).squeeze(2))
-        x.scatter_(2, bank, torch.where(take[..., None], candidate, old))
-        x.scatter_(2, ring, new.transpose(1, 2))
-    query = q.reshape(len(q) * net.groups, net.heads // net.groups, net.width)
-    scores = torch.bmm(query.float(), keys.flatten(0, 1).float().mT) * net.width**-0.5
-    delta = scores[..., :SINKS + WINDOW].softmax(-1)[..., SINKS:].sum(1)
-    priority[..., :WINDOW].add_(delta.view_as(priority[..., :WINDOW])).scatter_(2, slot, 0.0)
-    cursor.add_(1)
-    probs = scores.softmax(-1)
-    local = torch.bmm(probs, values.flatten(0, 1).float()).reshape(len(q), net.heads, net.width)
-    logz = scores.logsumexp(-1).view(len(q), net.heads)
-    counts = (cursor - start).clamp_min(1)
-    if cap is not None:
-        counts = counts.clamp_max(cap)
-    return update_micro(net, st["state"], *outgoing, q[:, 0], logz, local, counts)[:, None]
+def blockwise_decode_step(net, st, q, k, v, *, cap=None, spec=None):
+    """Reuse compact KV selection and the same rounded write as full prefill."""
+    evicted = []
+    local, scores = compact_step(st["geom"], q, k, v, st["cache"], evicted)
+    if net is None:
+        return local
+    if spec is None:
+        spec = P0DeploymentSpec("qwen", "rwkv384", cap=cap)
+    logz = scores.logsumexp(-1).flatten(1)
+    return p0_tail(net, spec, *evicted, q[:, 0], logz, local[:, 0], cache=st)[:, None]
 
 
 def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
-                              hidden_states, position_embeddings, **kwargs):
+                              hidden_states, position_embeddings, spec=None, **kwargs):
     q, k, v, gate = projections(layer, hidden_states, position_embeddings)
     idx = layer.layer_idx
-    if idx not in layer_states:
-        local, logz, trace, geom, start = retain(q, k, v, slots=slots, window=WINDOW, sinks=SINKS)
-        cursor, keys, values, priority = pack_cache(
-            geom, k.transpose(1, 2).contiguous(), v.transpose(1, 2).contiguous(), trace,
-        )
-        state_5d = None
-        if net is not None:
-            if q.size(1) > start:
-                key_ev, val_ev = evictions(k, v, trace, start)
-                tail, st_fp16 = net.sequential_blend(
-                    key_ev, val_ev, q[0, start:], logz[0, start:], local[0, start:],
-                    state_dtype=torch.float16, clamp_counts=cap,
-                )
-                local[0, start:] = tail
-                state_5d = st_fp16.unflatten(0, (net.groups, net.blocks)).unsqueeze(0).contiguous()
-            else:
-                state_5d = torch.zeros(1, net.groups, net.blocks, net.rank, net.dv,
-                                       dtype=torch.float16, device=q.device)
-        layer_states[idx] = dict(geom=geom, cursor=cursor, keys=keys, values=values,
-                                 priority=priority, state=state_5d)
-        out = local
+    st = layer_states.setdefault(idx, {})
+    if "cache" in st:
+        out = blockwise_decode_step(net, st, q, k, v, cap=cap, spec=spec)
     else:
-        st = layer_states[idx]
-        if net is None:
-            out, _ = compact_step(st["geom"], q, k, v,
-                                  (st["cursor"], st["keys"], st["values"], st["priority"]))
+        # Short prompts can cross the first eviction while generating.
+        length = q.size(1)
+        if "prefix" in st:
+            q, k, v = (torch.cat(pair, 1) for pair in zip(st.pop("prefix"), (q, k, v), strict=True))
+        local, logz, trace, geom, start = retain(q, k, v, slots=slots, window=WINDOW, sinks=SINKS)
+        if q.size(1) < start:
+            st["prefix"] = (q, k, v)
         else:
-            out = blockwise_decode_step(net, st, q, k, v, cap=cap)
+            st["geom"] = geom
+            st["cache"] = pack_cache(geom, k.transpose(1, 2), v.transpose(1, 2), trace)
+        if net is not None and q.size(1) > start:
+            if spec is None:
+                spec = P0DeploymentSpec("qwen", "rwkv384", cap=cap)
+            key, value = (None, None) if spec.local_only else evictions(k, v, trace, start)
+            local[0, start:] = p0_tail(
+                net, spec, key, value, q[0, start:], logz[0, start:], local[0, start:], cache=st,
+            )
+        out = local[:, -length:]
     return layer.o_proj((out * gate.float()).flatten(2).to(hidden_states)), None
 
 
 @torch.no_grad()
-def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode):
-    """Run compact prefill + decode for original / keep-384 / keep-415 / blockwise modes."""
+def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None):
+    """Run the legacy modes or a frozen P0 deployment through compact prefill and decode."""
     layer_states = {}
-    slots = 415 if mode == "keep-415" else SLOTS
-    cap = CAP if mode == "micro-ortho-clamp" else None
-    use_net = mode in ("micro-ortho", "micro-ortho-clamp")
+    if spec is None:
+        family = "lfm3" if model.config.get_text_config().model_type == "lfm3" else "qwen"
+        arm = {"original": "teacher", "keep-384": "kv384", "keep-415": "kv415",
+               "micro-ortho": "rwkv384", "micro-ortho-clamp": "rwkv384",
+               "scale415": "scale415_fit", "linear": "rwkv384", "decoupled": "rwkv384",
+               "zero_read": "zero_read_384"}.get(mode, mode)
+        options = {}
+        if mode == "micro-ortho-clamp":
+            options["cap"] = CAP
+        if mode == "linear":
+            options["readout_mode"] = "linear"
+        if mode == "decoupled":
+            options["decoupled_gate"] = True
+        spec = P0DeploymentSpec.for_arm(family, arm, **options)
     with ExitStack() as stack:
-        if mode != "original":
-            for i in gqa_layers:
+        if spec.arm != "teacher":
+            for i in global_attention_layers(model) if gqa_layers is None else gqa_layers:
                 layer = model.model.layers[i].self_attn
-                net = nets[i] if use_net else None
-                fn = partial(compact_blockwise_forward, layer, net, slots, cap, layer_states)
+                net = None if spec.arm in ("kv384", "kv415") else nets[i]
+                fn = partial(compact_blockwise_forward, layer, net, spec.slots, spec.cap,
+                             layer_states, spec=spec)
                 stack.enter_context(patch.object(layer, "forward", fn))
         prompt_len = ids.size(1)
         pos = torch.arange(prompt_len, device=ids.device)[None]
@@ -301,13 +313,13 @@ def _lb_worker(rank, devices, args, items, shards):
     torch.backends.cuda.matmul.allow_tf32 = False
     tok = AutoTokenizer.from_pretrained(args.teacher)
     stop = {tok.eos_token_id, tok.pad_token_id}
-    model = load_teacher(args.teacher, device).requires_grad_(False).eval()
+    model = load_p0_teacher(args.teacher, device)
     cfg = model.config.get_text_config()
-    gqa_layers = [i for i, t in enumerate(cfg.layer_types) if t == "full_attention"]
+    gqa_layers = global_attention_layers(model)
     nets = {}
     for i in gqa_layers:
         net = MicroHeadDPLR(groups=cfg.num_key_value_heads, heads=cfg.num_attention_heads,
-                            width=cfg.head_dim, gamma_cap=1.0)
+                            width=cfg.head_dim, blocks=cfg.head_dim // 64, gamma_cap=1.0)
         net.load_state_dict(load_file(args.ckpt_dir / f"{i}.safetensors"))
         nets[i] = net.requires_grad_(False).eval().to(device)
     modes = ("original", "keep-384", "keep-415", "micro-ortho", "micro-ortho-clamp")
@@ -323,7 +335,7 @@ def _lb_worker(rank, devices, args, items, shards):
             val = max(score(task, resp, ref) for ref in item["answers"])
             rows.append(dict(
                 task=task, index=item["index"], row=item["row"], length=item["length"],
-                mode=mode, score=float(val), response=resp,
+                mode=mode, score=float(val), response=resp, truncated=len(tokens) == limit,
             ))
         if (k + 1) % 20 == 0 or k + 1 == len(my_items):
             print(f"[LB rank {rank}] {k + 1}/{len(my_items)} done", flush=True)
@@ -351,7 +363,10 @@ def summarize_lb(rows, modes):
             "8k_16k": agg([r for r in t_rows if 8192 <= r["length"] < 16384]),
             "gt16k": agg([r for r in t_rows if r["length"] >= 16384]),
         }
-    qa_tasks = [t for t in ("hotpotqa", "qasper", "narrativeqa") if t in tasks]
+    summary["truncated"] = {
+        m: sum(r.get("truncated", False) for r in rows if r["mode"] == m) for m in modes
+    }
+    qa_tasks = [t for t in ("hotpotqa", "qasper", "narrativeqa", *P0_QA_TASKS) if t in tasks]
     for bname, pred in (
         ("all", lambda x: True),
         ("ge8k", lambda x: x >= 8192),
