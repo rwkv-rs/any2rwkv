@@ -356,7 +356,7 @@ def test_p0_geometry_and_proportional_rope():
     torch.testing.assert_close(sliding, rotary.sliding_attention_inv_freq)
 
 
-@pytest.mark.parametrize("arm", ["kda384", "rwkv384", "scale415_fit"])
+@pytest.mark.parametrize("arm", ["kda384", "rwkv384", "zero_read_384", "scale415_fit"])
 @torch.no_grad()
 def test_lfm3_compact_prefix_eviction_and_decode(arm, monkeypatch):
     torch.manual_seed(29)
@@ -404,6 +404,36 @@ def test_lfm3_compact_prefix_eviction_and_decode(arm, monkeypatch):
         assert "state" not in states[0]
     else:
         assert states[0]["state"].dtype == torch.float16
+
+
+@torch.no_grad()
+def test_p0_zero_read_keeps_real_gate_and_effective_counts():
+    torch.manual_seed(91)
+    net = MicroHeadDPLR(groups=1, heads=2, width=64, blocks=1)
+    net.rel_w[..., 8] = 2  # Make shrinkage depend on the read norm.
+    key, value = torch.randn(2, 1, 5, 64)
+    query, local = torch.randn(2, 5, 2, 64)
+    logz = torch.randn(5, 2)
+    spec = micro_eval.P0DeploymentSpec.for_arm("qwen", "zero_read_384", count_mode="neff_eta")
+    assert not spec.local_only and spec.readout_mode == "zero_read"
+    micro_eval.require_frozen_deployment(spec, "32k_24")
+    with pytest.raises(ValueError, match="Invalid deployment"):
+        micro_eval.require_frozen_deployment(replace(spec, readout_mode="learned"), "32k_24")
+
+    read, state, counts = net.sequential_reads(key, value, query, count_mode=spec.count_mode)
+    gate = net.effective_gates(query, logz, counts, read, local.unsqueeze(2))
+    cache = {}
+    out = micro_eval.p0_tail(net, spec, key, value, query, logz, local, cache=cache)
+    torch.testing.assert_close(out, (1 - gate) * local)
+    torch.testing.assert_close(cache["state"], state)
+    torch.testing.assert_close(cache["count"], counts[-1:])
+    for arm in ("scale415_fit", "scale415_transfer"):
+        scale = micro_eval.P0DeploymentSpec.for_arm("qwen", arm)
+        assert scale.local_only
+        cache = {}
+        scaled = micro_eval.p0_tail(net, scale, None, None, query, logz, local, cache=cache)
+        assert "state" not in cache and not torch.allclose(out, scaled)
+        torch.testing.assert_close(scaled, local * (0.5 if arm == "scale415_fit" else 0.8))
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -630,6 +660,7 @@ def test_lm_eval_bridge(tiny_lfm3, monkeypatch):
                               enable_thinking=True, think_end_token="</think>", max_gen_toks=16384,
                               max_length=20480, samples_per_suite=3, batch_size=1)
     assert result["cot_rows"][0]["eviction_start"] == spec.shared_eviction_start
+    assert result["cot_rows"][0]["raw_cot_count_captured"] is False
     assert result["buckets"]["no_eviction"]["accuracy"] == 1
     suites = ("MMLU", "MMLU-Pro", "HumanEval", "MBPP")
     runner.return_value = dict(benchmarks={s: dict(score=0.9, count=10) for s in suites})
@@ -676,6 +707,7 @@ def test_cot_raw_lengths_survive_hflm_postprocessing(tiny_lfm3, monkeypatch):
     result = micro_eval.evaluate_p0_lm_eval(tiny_lfm3, tok, spec, split="math500_think",
                                             batch_size=2)
     a, b = result["cot_rows"]
+    assert a["raw_cot_count_captured"] is True and b["raw_cot_count_captured"] is True
     assert (a["prompt_tokens"], a["gen_tokens"], a["eviction_triggered"]) == (1, len(short), False)
     assert (b["prompt_tokens"], b["gen_tokens"], b["eviction_triggered"]) == (2, len(long), True)
 
@@ -754,6 +786,56 @@ def test_p0_locks_costs_and_retention():
     assert stats["retained_by_layer"][2] == selected[:, [lost, kept]].tolist()
 
 
+@pytest.mark.parametrize("rank,blocks,extra_slots", [(128, 2, 63), (256, 1, 127)])
+def test_p0_rescue_checkpoint_geometry(rank, blocks, extra_slots, monkeypatch):
+    cfg = Qwen3_5TextConfig(head_dim=256, num_key_value_heads=1, num_attention_heads=2,
+                           num_hidden_layers=1, layer_types=["full_attention"])
+    model = SimpleNamespace(config=cfg, device="cpu")
+    default = micro_eval.P0DeploymentSpec.for_arm("qwen", "rwkv384")
+    assert default.report_fields() == dict(
+        model_family="qwen", arm="rwkv384", mode="ortho_dplr", readout_mode="learned",
+        count_mode="raw", cap=None, linear_scale=0.4, decoupled_gate=False, count_free=False,
+        slots=384, seed=20270104,
+    )
+    architecture = dict(mode="dir_dplr", rank=rank, ortho_read=True, alpha_local_only=True,
+                        decoupled_gate=True, dynamic_gate=False, w_logit_max=0.0,
+                        multiscale_decay=True)
+    trained = replace(default, **architecture, count_mode="neff_unit", cap=10, seed=20270105)
+    summary = dict(spec=trained.report_fields(), costs=[dict(wall_seconds=900, gpu_minutes=15)])
+    weights = MicroHeadDPLR(groups=1, heads=2, width=256, blocks=blocks, **architecture)
+    monkeypatch.setattr(Path, "exists", lambda path: path.name == "summary.json")
+    monkeypatch.setattr(Path, "read_text", lambda path: json.dumps(summary))
+    monkeypatch.setattr(micro_eval, "load_file", lambda path: weights.state_dict())
+    plan = [dict(arm=arm, checkpoint="fit") for arm in ("rwkv384", "zero_read_384")]
+    deployments, costs = micro_eval.load_p0_deployments(model, plan)
+    assert costs == [dict(arm="rwkv384", seed=20270105, wall_seconds=900, gpu_minutes=15)]
+    zero = replace(trained, arm="zero_read_384", readout_mode="zero_read")
+    assert set(deployments) == {trained, zero}
+    control = micro_eval.P0DeploymentSpec.for_arm("qwen", "kv415", rank=rank)
+    assert control.slots == 384 + extra_slots
+    assert control.shared_eviction_start == trained.shared_eviction_start == 1028 + control.slots
+    for spec in (trained, zero, control):
+        micro_eval.require_frozen_deployment(spec, "32k_24")
+    for nets in deployments.values():
+        assert nets[0].blocks == blocks
+        assert all(getattr(nets[0], key) == value for key, value in architecture.items())
+    report = micro_eval.evaluate_p0_natural(model, [], deployments)
+    assert report["stability"]["extra_slots"] == extra_slots
+    assert report["stability"]["budget_bytes"] == weights.persistent_bytes()
+    report.update(costs=costs, deployments=[trained.report_fields(), control.report_fields()])
+    assert evaluate_p0_acceptance(report)["stability_and_budget"]["status"] == "pass"
+    report["deployments"][1] = micro_eval.P0DeploymentSpec.for_arm("qwen", "kv415").report_fields()
+    assert evaluate_p0_acceptance(report)["stability_and_budget"]["status"] == "fail"
+    for invalid in (replace(trained, rank=96), replace(control, slots=415),
+                    replace(trained, arm="kda384"), replace(default, mode="kda")):
+        with pytest.raises(ValueError, match="Invalid deployment"):
+            micro_eval.require_frozen_deployment(invalid, "32k_24")
+    for field in ("blocks", "extra_slots"):
+        summary["spec"] = dict(trained.report_fields(), **{field: 0})
+        with pytest.raises(ValueError, match=field):
+            micro_eval.load_p0_deployments(model, plan)
+
+
 def test_p0_segments_and_paired_sampling():
     x = np.arange(9001)
     metrics = p0_token_metrics(x, 2 * x, -x)
@@ -789,6 +871,7 @@ def test_p0_segments_and_paired_sampling():
 @pytest.fixture
 def p0_report():
     report = dict(rows=[], qa_rows=[], id_rows=[],
+                  costs=[dict(arm="rwkv384", wall_seconds=900, gpu_minutes=15)],
                   stability=dict(nonfinite_count=0, state_bytes=65536, slot_bytes=2056,
                                  extra_slots=31, spare_bytes=1800))
     for arm in ("rwkv384", "kv415", "scale415_transfer", "scale415_fit", "kda384"):
@@ -845,6 +928,39 @@ def test_p0_acceptance_hard_gates(p0_report):
     report["costs"] = []
     report["rows"] = [r for r in report["rows"] if r["arm"] != "kda384"]
     assert verdict()["kl_vs_kda"]["status"] == "missing" and not verdict()["accepted"]
+
+
+def test_p0_conversion_costs_by_seed(p0_report):
+    def verdict():
+        return evaluate_p0_acceptance(p0_report, n_boot=50)
+
+    p0_report.pop("costs")
+    assert verdict()["stability_and_budget"]["status"] == "missing"
+    other = dict(arm="kda384", wall_seconds=2100, gpu_minutes=35)
+    for costs in ([], [other]):
+        p0_report["costs"] = costs
+        result = verdict()
+        gate = result["stability_and_budget"]
+        assert gate["status"] == "missing" and gate["max_seed_wall_seconds"] is None
+        assert not result["accepted"] and not result["conversion_accepted"]
+
+    costs = [dict(arm="rwkv384", seed=seed, wall_seconds=seconds, gpu_minutes=seconds / 30)
+             for seed in micro_eval.P0_SEEDS for seconds in (1200, 600)]
+    p0_report["costs"] = [other, *costs]
+    result = verdict()
+    gate = result["stability_and_budget"]
+    assert gate["max_seed_wall_seconds"] == 1800 and gate["wall_seconds"] == 5400
+    assert gate["total_gpu_minutes"] == 180 and gate["within_30min_budget"]
+    assert result["accepted"] and result["conversion_accepted"]
+    costs[-1]["wall_seconds"] += 1
+    assert verdict()["stability_and_budget"]["status"] == "fail"
+    costs[-1]["wall_seconds"] -= 1
+    for row in p0_report["rows"]:
+        if row["arm"] == "kda384":
+            row["kl"] = 0.05
+    result = verdict()
+    assert not result["accepted"] and result["conversion_accepted"]
+    assert not evaluate_tiered_acceptance(p0_report, tier="l1", n_boot=50)["conversion_accepted"]
 
 
 def test_tiered_acceptance(p0_report):
@@ -915,6 +1031,33 @@ def test_tiered_acceptance(p0_report):
         row[key] = old
     report["hardware_rows"].pop()
     assert verdict()["hardware_overhead"]["status"] == "missing"
+
+
+def test_math500_teacher_exposure_cohorts():
+    start = 2595
+    lengths = {str(i): start + n for i, n in enumerate((0, 1, 2047, 2048, 4095, 4096))}
+    teacher = [dict(arm="teacher", doc_id=i, total_tokens=n, eviction_start=start)
+               for i, n in lengths.items()]
+    arms = ("rwkv384", "kv415", "scale415_fit")
+    # Only the candidate's correct response is long under its own generation policy.
+    rows = [dict(arm=arm, cluster_id=i, total_tokens=9000 if i == 0 else 100,
+                 eviction_triggered=i == 0, correct=i == (0 if arm == "rwkv384" else 5))
+            for arm in arms for i in range(6)]
+    result = evaluate_tiered_acceptance(dict(cot_rows=rows + teacher), tier="l2", n_boot=50)
+    gate = result["cot_math_nonregression"]
+    assert gate["cohort_source"] == "teacher" and gate["status"] == "fail"
+    assert gate["comparisons"]["all"]["status"] == "pass"
+    assert gate["comparisons"]["evicted_any"]["status"] == "fail"
+    for arm in arms:
+        buckets = gate["buckets"][arm]
+        assert {k: v["count"] for k, v in buckets.items()} == dict(
+            all=6, no_eviction=1, evicted_any=5, evicted_2k=3, evicted_4k=1,
+        )
+        assert buckets["evicted_4k"]["accuracy"] == (0 if arm == "rwkv384" else 1)
+    docs = [dict(doc_id=i, correct=i == 0) for i in range(6)]
+    assert micro_eval.summarize_cot_buckets(
+        docs, eviction_start=start, teacher_lengths=lengths,
+    ) == gate["buckets"]["rwkv384"]
 
 
 def test_p0_conversion_budget_and_slot_ceiling():

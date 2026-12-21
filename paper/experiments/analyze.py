@@ -10,14 +10,32 @@ import numpy as np
 
 P0_MAX_EXTRA_SLOTS = 415 - 384
 P0_SHARED_START = 4 + 1024 + 415
+# FP16 state buys rank / 2 raw KV slots, less one for the salience scores.
+P0_EXTRA_SLOTS = {64: P0_MAX_EXTRA_SLOTS, 128: 63, 256: 127}
 
 
-def summarize_cot_buckets(rows, *, eviction_start=P0_SHARED_START):
-    """Summarize one arm by total prompt plus response length."""
+def _cot_id(row):
+    return str(row["cluster_id"] if "cluster_id" in row else row["doc_id"])
+
+
+def summarize_cot_buckets(rows, *, eviction_start=P0_SHARED_START,
+                          teacher_lengths: dict[str, int] | None = None):
+    """Use teacher exposure when available, otherwise keep the original total-length cuts."""
     def summary(subset):
         hits = [r["correct"] for r in subset]
         return dict(count=len(hits), accuracy=float(np.mean(hits)) if hits else None)
 
+    if teacher_lengths is not None:
+        lengths = {str(key): length for key, length in teacher_lengths.items()}
+        exposure = [(r, lengths[_cot_id(r)] - eviction_start) for r in rows
+                    if _cot_id(r) in lengths]
+        return dict(
+            all=summary(rows),
+            no_eviction=summary(r for r, n in exposure if n <= 0),
+            evicted_any=summary(r for r, n in exposure if n > 0),
+            evicted_2k=summary(r for r, n in exposure if n >= 2048),
+            evicted_4k=summary(r for r, n in exposure if n >= 4096),
+        )
     return dict(
         all=summary(rows),
         no_eviction=summary(r for r in rows if r["total_tokens"] <= eviction_start),
@@ -191,11 +209,16 @@ def _nonregression(rows, metric, controls, *, strata_key=None, **opts):
     return _gate(comparisons)
 
 
+def _acceptance(gates):
+    unmet = {name for name, gate in gates.items() if gate["status"] != "pass"}
+    return dict(accepted=not unmet, conversion_accepted=unmet <= {"kl_vs_kda"}, **gates)
+
+
 def evaluate_p0_acceptance(
     report, *, candidate="rwkv384", primary_scale="scale415_fit", ppl_tol=0.005,
     n_boot=10000, seed=20270104,
 ):
-    """Score one family. Input contains rows, qa_rows, id_rows, stability and optional costs.
+    """Score one family. Input contains rows, qa_rows, id_rows, stability and costs.
 
     Natural rows carry split, domain, doc_id, arm, seed, kl and nll. QA and ID rows carry
     cluster_id, arm and f1 or correct. Stability includes nonfinite_count and byte accounting.
@@ -253,53 +276,82 @@ def evaluate_p0_acceptance(
     over_slots = False
     if "slot_bytes" in stability:
         slot_bytes = stability["slot_bytes"]
+        slot_limit = P0_EXTRA_SLOTS[stability.get("rank", 64)]
         if budget is None:
-            budget = P0_MAX_EXTRA_SLOTS * slot_bytes + stability.get("spare_bytes", 0)
+            budget = slot_limit * slot_bytes + stability.get("spare_bytes", 0)
+        # A higher-rank conversion also needs byte-matched KV controls in the plan.
         over_slots = (
-            stability.get("extra_slots", 0) > P0_MAX_EXTRA_SLOTS
-            or (state is not None and state >= (P0_MAX_EXTRA_SLOTS + 1) * slot_bytes)
+            stability.get("extra_slots", 0) > slot_limit
+            or (state is not None and state >= (slot_limit + 1) * slot_bytes)
+            or any(d["slots"] - d.get("base_slots", 384) < slot_limit
+                   for d in report.get("deployments", []) if "415" in d["arm"])
         )
     bad = stability.get("nonfinite_count")
     costs = [c if isinstance(c, dict) else vars(c) for c in report.get("costs", [])]
     if any(c.get("arm") is not None for c in costs):
         costs = [c for c in costs if c.get("arm") == candidate]
-    wall_seconds = math.fsum(c["wall_seconds"] for c in costs)
-    in_time = wall_seconds <= 1800.0
+    # Stages share a conversion budget within a seed. Legacy unseeded stages form one run.
+    stages = defaultdict(list)
+    for cost in costs:
+        stages[cost.get("seed")].append(cost["wall_seconds"])
+    conversions = [math.fsum(times) for times in stages.values()]
+    max_seconds = max(conversions, default=None)
+    in_time = max_seconds <= 1800.0 if max_seconds is not None else None
+    gpu_minutes = None
+    if costs and all("gpu_minutes" in c or "gpu_count" in c for c in costs):
+        gpu_minutes = math.fsum(
+            c["gpu_minutes"] if "gpu_minutes" in c else c["wall_seconds"] * c["gpu_count"] / 60
+            for c in costs
+        )
     status = "pass"
-    if (bad is not None and bad != 0) or over_slots or not in_time:
+    if ((bad is not None and bad != 0) or over_slots or in_time is False
+            or (state is not None and budget is not None and not 0 <= state <= budget)):
         status = "fail"
-    elif None in (budget, state, bad):
+    elif None in (budget, state, bad, in_time):
         status = "missing"
-    elif not 0 <= state <= budget:
-        status = "fail"
     gates = dict(
         kl_budget_win=kl_gate(("kv415", "scale415_transfer", "scale415_fit")),
         kl_vs_kda=kl_gate(("kda384",)), ppl_tolerance=dict(**_gate(ppl), threshold=tolerance),
         qa_f1_nonregression=qa, id_acc_nonregression=recall,
-        stability_and_budget=dict(status=status, nonfinite_count=bad, state_bytes=state,
-                                  budget_bytes=budget, wall_seconds=wall_seconds,
-                                  within_30min_budget=in_time),
+        stability_and_budget=dict(
+            status=status, nonfinite_count=bad, state_bytes=state, budget_bytes=budget,
+            wall_seconds=math.fsum(conversions) if costs else None,
+            max_seed_wall_seconds=max_seconds, total_gpu_minutes=gpu_minutes,
+            within_30min_budget=in_time,
+        ),
     )
-    return dict(accepted=all(g["status"] == "pass" for g in gates.values()), **gates)
+    return _acceptance(gates)
 
 
 def _cot_gate(rows, controls, *, candidate, **opts):
-    # Generation lengths vary by arm. Compare the same questions in both arms,
-    # selecting the evicted subset once on the candidate's trajectory.
-    evicted = {r["cluster_id"] for r in rows if r["arm"] == candidate and r["eviction_triggered"]}
-    matched = [r for r in rows if r["cluster_id"] in evicted
-               and (r["arm"] != candidate or r["eviction_triggered"])]
+    teachers = [r for r in rows if r["arm"] == "teacher"]
+    teacher_lengths = None
+    if teachers:
+        start = teachers[0].get("eviction_start", rows[0].get("eviction_start", P0_SHARED_START))
+        teacher_lengths = {_cot_id(r): r["total_tokens"] for r in teachers}
+        evicted = {key for key, length in teacher_lengths.items() if length > start}
+        rows = [dict(r, cluster_id=_cot_id(r)) for r in rows]
+        matched = [r for r in rows if r["cluster_id"] in evicted]
+    else:
+        # Legacy reports selected the evicted subset on the candidate's trajectory.
+        evicted = {r["cluster_id"] for r in rows
+                   if r["arm"] == candidate and r["eviction_triggered"]}
+        matched = [r for r in rows if r["cluster_id"] in evicted
+                   and (r["arm"] != candidate or r["eviction_triggered"])]
     subsets = dict(all=rows, evicted_any=matched)
     gate = _gate({
         name: _nonregression(subset, "correct", controls, candidate=candidate, **opts)
         for name, subset in subsets.items()
     })
+    gate["cohort_source"] = "teacher" if teachers else "candidate"
     gate["buckets"] = {}
     for arm in (candidate, *controls):
         arm_rows = [r for r in rows if r["arm"] == arm]
         if arm_rows:
+            if not teachers:
+                start = arm_rows[0].get("eviction_start", P0_SHARED_START)
             gate["buckets"][arm] = summarize_cot_buckets(
-                arm_rows, eviction_start=arm_rows[0].get("eviction_start", P0_SHARED_START),
+                arm_rows, eviction_start=start, teacher_lengths=teacher_lengths,
             )
     return gate
 
@@ -389,6 +441,7 @@ def evaluate_tiered_acceptance(
     opts = dict(candidate=candidate, n_boot=n_boot, seed=seed)
     gates = evaluate_p0_acceptance(report, primary_scale=primary_scale, ppl_tol=ppl_tol, **opts)
     gates.pop("accepted")
+    gates.pop("conversion_accepted")
     controls = ("kv415", primary_scale)
 
     def vt(split):
@@ -408,7 +461,7 @@ def evaluate_tiered_acceptance(
             report.get("hardware_rows", []), candidate, controls, max_prefill_ratio,
             max_decode_slowdown, max_vram_ratio,
         )
-    return dict(tier=tier, accepted=all(g["status"] == "pass" for g in gates.values()), **gates)
+    return dict(tier=tier, **_acceptance(gates))
 
 
 def interval(values, seed=20270104):

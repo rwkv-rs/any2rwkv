@@ -26,7 +26,7 @@ from safetensors.torch import load_file, save_file
 from any2rwkv.tmix.micro_dplr import LESSPositiveState, MicroHeadDPLR, chunk_dplr_scan
 
 from .analyze import (
-    P0_MAX_EXTRA_SLOTS,
+    P0_EXTRA_SLOTS,
     P0_SHARED_START,
     micro_results,
     p0_decomposition_metrics,
@@ -76,6 +76,8 @@ P0_ARMS = (
     "kda384", "rwkv384", "zero_read_384",
 )
 P0_FIT_ARMS = ("scale415_fit", "kda384", "rwkv384")
+P0_RESCUE_FIELDS = ("ortho_read", "alpha_local_only", "dynamic_gate", "w_logit_max",
+                    "multiscale_decay", "rank")
 
 
 def shared_alignment_positions(seq_len, count=512, *, seed, step, start=P0_SHARED_START):
@@ -85,6 +87,12 @@ def shared_alignment_positions(seq_len, count=512, *, seed, step, start=P0_SHARE
     # CPU randperm uses the low seed bits. Keep all 32 KL steps distinct across seeds.
     rng = torch.Generator().manual_seed(seed * 32 + step)
     return torch.randperm(seq_len - start, generator=rng)[:count] + start
+
+
+def _p0_slots(arm, base_slots, rank):
+    if not isinstance(rank, int) or rank not in P0_EXTRA_SLOTS:
+        raise ValueError(f"Invalid deployment rank: {rank}")
+    return base_slots + P0_EXTRA_SLOTS[rank] if "415" in arm else base_slots
 
 
 @dataclass(frozen=True)
@@ -101,52 +109,73 @@ class P0DeploymentSpec:
     slots: int = 384
     seed: int = P0_SEEDS[0]
     base_slots: int = 384
+    ortho_read: bool = False
+    alpha_local_only: bool = False
+    dynamic_gate: bool = True
+    w_logit_max: float = -3.0
+    multiscale_decay: bool = False
+    rank: int = 64
 
     @classmethod
-    def for_arm(cls, family, arm, *, base_slots=384, **options):
-        slots = base_slots + P0_MAX_EXTRA_SLOTS if "415" in arm else base_slots
-        defaults = dict(slots=slots, base_slots=base_slots)
+    def for_arm(cls, family, arm, *, base_slots=384, rank=64, **options):
+        slots = _p0_slots(arm, base_slots, rank)
+        defaults = dict(slots=slots, base_slots=base_slots, rank=rank)
         if arm == "kda384":
             defaults.update(mode="kda")
         if arm == "scale415_transfer":
             defaults.update(readout_mode="linear")
         elif arm == "scale415_fit":
             defaults.update(readout_mode="zero_read", cap=8192 - (4 + 1024 + slots))
+        elif arm == "zero_read_384":
+            defaults.update(readout_mode="zero_read")
         return cls(family, arm, **(defaults | options))
 
     @property
     def shared_eviction_start(self):
-        return 4 + 1024 + self.base_slots + P0_MAX_EXTRA_SLOTS
+        return 4 + 1024 + self.base_slots + P0_EXTRA_SLOTS[self.rank]
 
     def report_fields(self):
         fields = asdict(self)
-        if self.base_slots == 384:
-            del fields["base_slots"]  # Preserve the original P0 plan and checkpoint schema.
+        # Preserve the original P0 plan and checkpoint schema for default deployments.
+        for name in ("base_slots", *P0_RESCUE_FIELDS):
+            if fields[name] == getattr(type(self), name):
+                del fields[name]
         return fields
 
     @property
     def local_only(self):
-        return self.arm in ("scale415_transfer", "scale415_fit", "zero_read_384")
+        return self.arm in ("scale415_transfer", "scale415_fit")
 
 
 def require_frozen_deployment(spec, split):
     if split in P0_LOCKED_TEST_SPLITS:
         if not isinstance(spec, P0DeploymentSpec):
             raise ValueError(f"{split} requires a frozen P0DeploymentSpec")
+        modes = ("ortho_dplr",)
+        if spec.arm == "kda384":
+            modes = ("kda",)
+        elif spec.arm in ("rwkv384", "zero_read_384"):
+            modes = ("ortho_dplr", "dir_dplr")
         if (spec.model_family not in ("qwen", "lfm3") or spec.arm not in P0_ARMS
                 or isinstance(spec.base_slots, bool) or isinstance(spec.cap, bool)
                 or not isinstance(spec.base_slots, int) or spec.base_slots <= 0
-                or spec.slots != spec.base_slots + (P0_MAX_EXTRA_SLOTS if "415" in spec.arm else 0)
+                or not isinstance(spec.slots, int)
+                or spec.slots != _p0_slots(spec.arm, spec.base_slots, spec.rank)
                 or spec.readout_mode not in ("learned", "linear", "zero_read")
                 or spec.count_mode not in ("raw", "neff_unit", "neff_unit_groupmean", "neff_eta")
-                or spec.mode != ("kda" if spec.arm == "kda384" else "ortho_dplr")
+                or spec.mode not in modes
+                or (spec.arm == "zero_read_384" and spec.readout_mode != "zero_read")
                 or (spec.arm == "scale415_transfer"
                     and (spec.readout_mode != "linear" or spec.cap is not None))
-                or (spec.arm in ("scale415_fit", "scale415_transfer") and spec.decoupled_gate)
-                or (spec.local_only and spec.count_mode != "raw")
+                or (spec.local_only and (spec.decoupled_gate or spec.count_mode != "raw"))
                 or (spec.cap is not None and (not isinstance(spec.cap, int) or spec.cap <= 0))
-                or not isinstance(spec.decoupled_gate, bool)
-                or not isinstance(spec.count_free, bool)
+                or not all(isinstance(flag, bool) for flag in (
+                    spec.decoupled_gate, spec.count_free, spec.ortho_read, spec.alpha_local_only,
+                    spec.dynamic_gate, spec.multiscale_decay,
+                ))
+                or isinstance(spec.w_logit_max, bool)
+                or not isinstance(spec.w_logit_max, (int, float))
+                or not math.isfinite(spec.w_logit_max)
                 or not isinstance(spec.linear_scale, (float, int))
                 or not 0 <= spec.linear_scale <= 1
                 or spec.seed not in P0_SEEDS):
@@ -167,6 +196,7 @@ class P0CostRecord:
     gpu_minutes: float
     peak_vram_bytes: int
     arm: str | None = None
+    seed: int | None = None
 
     @property
     def within_30min_budget(self):
@@ -176,7 +206,8 @@ class P0CostRecord:
 def p0_tail(net, spec, key, value, query, logz, local, *, cache=None, train=False,
             diagnostics=None):
     """One readout for layer prefill, compact decode and differentiable KL alignment."""
-    options = dict(readout_mode=spec.readout_mode, linear_scale=spec.linear_scale)
+    # zero_read_384 freezes the gate on the real read before suppressing its contribution.
+    options = dict(readout_mode=spec.readout_mode, linear_scale=spec.linear_scale, freeze_gate=True)
     if isinstance(net, LESSPositiveState):
         return net.parallel_blend(key, value, query, logz, local)[0]
     if train and not spec.local_only:
@@ -373,7 +404,11 @@ def _document_metrics(model, reference, hidden, ids, *, shared_start=P0_SHARED_S
 def evaluate_p0_natural(model, documents, deployments):
     """Evaluate a mapping of frozen specs to per-layer nets, sharing each teacher forward."""
     cfg = model.config.get_text_config()
-    stability = dict(**p0_byte_budget(cfg), nonfinite_count=0)
+    rank = max((s.rank for s in deployments if s.arm in ("rwkv384", "zero_read_384", "kda384")),
+               default=64)
+    stability = dict(**p0_byte_budget(cfg, rank=rank), nonfinite_count=0)
+    if rank != 64:
+        stability["rank"] = rank
     stability["budget_bytes"] = stability["state_bytes"]
     recurrent = (
         net for spec, nets in deployments.items() if nets and not spec.local_only
@@ -721,7 +756,8 @@ def fit_and_align(args):
             gpu_count = int(device.type == "cuda")
             elapsed = time.monotonic() - started
             cost = P0CostRecord(
-                arm=spec.arm, stage=args.stage, data_source="mixed_48", unique_tokens=48 * 8192,
+                arm=spec.arm, seed=spec.seed, stage=args.stage, data_source="mixed_48",
+                unique_tokens=48 * 8192,
                 kl_positions=32 * 512, steps=64 * len(nets) + 32,
                 trainable_params=sum(p.numel() for p in nets.parameters() if p.requires_grad),
                 gpu_count=gpu_count, wall_seconds=elapsed, gpu_minutes=elapsed * gpu_count / 60,
@@ -1090,18 +1126,22 @@ def extract_cot_rows(lm_eval_result, tok, *, arm, seed, eviction_start=P0_SHARED
         prompt = entry["arguments"][0][0]
         response = entry["resps"][0][0] if "resps" in entry else entry["filtered_resps"][0]
         counts = token_counts.get((prompt, response)) if token_counts is not None else None
-        if counts:
+        captured = bool(counts)
+        if captured:
             prompt_tokens, gen_tokens = counts.popleft()
         else:
             prompt_tokens = len(tok.encode(prompt, add_special_tokens=False))
             gen_tokens = len(tok.encode(response, add_special_tokens=False))
         total = prompt_tokens + gen_tokens
         score = float(entry[metric])
-        rows.append(dict(cluster_id=entry["doc_id"], arm=arm, seed=seed,
-                         prompt_tokens=prompt_tokens, gen_tokens=gen_tokens, total_tokens=total,
-                         eviction_start=eviction_start, eviction_triggered=total > eviction_start,
-                         evicted_tokens=max(0, total - eviction_start), correct=bool(score),
-                         score=score))
+        row = dict(cluster_id=entry["doc_id"], arm=arm, seed=seed,
+                   prompt_tokens=prompt_tokens, gen_tokens=gen_tokens, total_tokens=total,
+                   eviction_start=eviction_start, eviction_triggered=total > eviction_start,
+                   evicted_tokens=max(0, total - eviction_start), correct=bool(score), score=score)
+        # Offline extraction without a recorder keeps the original sample schema.
+        if token_counts is not None:
+            row["raw_cot_count_captured"] = captured
+        rows.append(row)
     return rows
 
 
@@ -1264,25 +1304,35 @@ def load_p0_deployments(model, plan):
                 raise ValueError(f"Supply a checkpoint directory for {arm}")
             path = Path(directory)
             summary = path / "summary.json"
-            if summary.exists():
-                metadata = json.loads(summary.read_text())
-                trained = metadata.get("spec", {})
-                for key in ("seed", "decoupled_gate", "count_free", "base_slots"):
-                    if key in trained:
-                        options.setdefault(key, trained[key])
-                if arm in P0_FIT_ARMS:
-                    for record in metadata.get("costs", []):
-                        costs.append(dict(record, arm=record.get("arm") or arm))
+            metadata = json.loads(summary.read_text()) if summary.exists() else {}
+            trained = metadata.get("spec", {})
+            keys = ("seed", "decoupled_gate", "count_free", "base_slots", *P0_RESCUE_FIELDS)
+            if arm in ("rwkv384", "zero_read_384", "kda384"):
+                keys += ("mode", "count_mode", "cap")
+            for key in keys:
+                if key in trained:
+                    options.setdefault(key, trained[key])
         spec = P0DeploymentSpec.for_arm(family, arm, **options)
         if (spec.arm, spec.seed) in locked:
             raise ValueError(f"Multiple deployments for {spec.arm} seed {spec.seed}")
         locked.add((spec.arm, spec.seed))
         if needs_ckpt:
+            if arm in P0_FIT_ARMS:
+                for record in metadata.get("costs", []):
+                    costs.append(dict(record, arm=record.get("arm") or arm,
+                                      seed=record.get("seed") or spec.seed))
+            budget = p0_byte_budget(cfg, rank=spec.rank)
+            if (budget["blocks"] * spec.rank != cfg.head_dim
+                    or budget["extra_slots"] != P0_EXTRA_SLOTS[spec.rank]
+                    or any(key in trained and trained[key] != budget[key]
+                           for key in ("blocks", "extra_slots"))):
+                raise ValueError(f"Invalid blocks or extra_slots for {arm} rank {spec.rank}")
+            rescue = {key: getattr(spec, key) for key in P0_RESCUE_FIELDS}
             for layer in global_attention_layers(model):
                 net = MicroHeadDPLR(
                     groups=cfg.num_key_value_heads, heads=cfg.num_attention_heads,
-                    width=cfg.head_dim, blocks=cfg.head_dim // 64, mode=spec.mode,
-                    count_free=spec.count_free, decoupled_gate=spec.decoupled_gate,
+                    width=cfg.head_dim, blocks=budget["blocks"], mode=spec.mode,
+                    count_free=spec.count_free, decoupled_gate=spec.decoupled_gate, **rescue,
                 )
                 net.load_state_dict(load_file(path / f"{layer}.safetensors"))
                 nets[layer] = net.eval().requires_grad_(False).to(model.device)
