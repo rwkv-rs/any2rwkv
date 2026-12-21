@@ -420,7 +420,10 @@ class MicroHeadDPLR(nn.Module):
         self.initial = nn.Parameter(torch.tensor([-2.75, -8.0]).expand(groups, 1, 2).clone())
         self.ratio = nn.Parameter(torch.zeros(heads, width + 3))
         self.scale = nn.Parameter(torch.ones(heads))
-        self.register_buffer("gain", torch.ones(heads, blocks))
+        if decoupled_gate:
+            self.gain = nn.Parameter(torch.ones(heads, blocks))
+        else:
+            self.register_buffer("gain", torch.ones(heads, blocks))
 
         if mode in ("indep_scalar", "kda", "ortho_dplr", "dir_dplr"):
             self.ctrl_delta = nn.Parameter(torch.zeros(groups, blocks, width, 2))
