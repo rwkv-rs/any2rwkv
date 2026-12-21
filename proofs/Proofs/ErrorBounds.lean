@@ -1245,6 +1245,289 @@ theorem orthogonal_dplr_exact_overwrite_energy_iff {μ ν : Type*}
   · intro hδ S w v hw
     exact (orthogonal_dplr_exact_overwrite_energy S w u δ v hu horth hη0 hη1 hγ0.le hγ1.le hw hδ).2
 
+/-- Sharp direction-dependent energy bound (iff): for any fixed strict diagonal decay
+`0 < w j < 1`, unit key `u`, orthogonal erasure vector `δ` (`dotProduct u δ = 0`), and
+`η ∈ [0, 1]`, let `hInv j = w j ^ 2 / (1 - w j ^ 2)` be the diagonal of `(D⁻² - I)⁻¹`,
+`a = ∑ j, hInv j * u j ^ 2`, `b = ∑ j, hInv j * u j * δ j`, and `c = ∑ j, hInv j * δ j ^ 2`.
+Then the single-step Frobenius energy bound `frobeniusSq S' ≤ frobeniusSq S + η * dotProduct v v`
+holds for all states `S` and values `v` if and only if
+`dotProduct δ δ + c - (1 + b) ^ 2 / a ≤ η`.
+When `δ = s • z` with `‖z‖ = 1` and `z ⊥ u`, this reduces to the closed-form quadratic
+`(1 + c_z - b_z ^ 2 / a) * s ^ 2 - (2 * b_z / a) * s ≤ η + 1 / a`, strictly generalizing
+`orthogonal_dplr_exact_overwrite_energy_iff` to anisotropic multi-scale decays `D`. -/
+theorem orthogonal_dplr_directional_energy_iff {μ ν : Type*}
+    [Fintype μ] [Fintype ν] [DecidableEq μ] [DecidableEq ν] [Nonempty μ]
+    (w u δ : ν → ℝ) {η : ℝ}
+    (hw0 : ∀ j, 0 < w j) (hw1 : ∀ j, w j < 1)
+    (hu : dotProduct u u = 1) (horth : dotProduct u δ = 0)
+    (hη0 : 0 ≤ η) (hη1 : η ≤ 1) :
+    let hInv : ν → ℝ := fun j => w j ^ 2 / (1 - w j ^ 2)
+    let a : ℝ := ∑ j, hInv j * u j ^ 2
+    let b : ℝ := ∑ j, hInv j * u j * δ j
+    let c : ℝ := ∑ j, hInv j * δ j ^ 2
+    (∀ (S : Matrix μ ν ℝ) (v : μ → ℝ),
+      let D : Matrix ν ν ℝ := Matrix.diagonal w
+      let p : μ → ℝ := (S * D).mulVec u
+      let S' : Matrix μ ν ℝ := S * D + η • rankOne (v - p) u - rankOne p δ
+      frobeniusSq S' ≤ frobeniusSq S + η * dotProduct v v) ↔
+    dotProduct δ δ + c - (1 + b) ^ 2 / a ≤ η := by
+  dsimp only
+  set hInv : ν → ℝ := fun j => w j ^ 2 / (1 - w j ^ 2)
+  set a : ℝ := ∑ j, hInv j * u j ^ 2
+  set b : ℝ := ∑ j, hInv j * u j * δ j
+  set c : ℝ := ∑ j, hInv j * δ j ^ 2
+  have hw2pos : ∀ j, 0 < w j ^ 2 := fun j => sq_pos_of_pos (hw0 j)
+  have h1mw2pos : ∀ j, 0 < 1 - w j ^ 2 := fun j => by
+    have h0 := hw0 j
+    have h1 := hw1 j
+    nlinarith
+  have hhInv_pos : ∀ j, 0 < hInv j := fun j => div_pos (hw2pos j) (h1mw2pos j)
+  have hu_sum : ∑ j, u j ^ 2 = 1 := by simpa [dotProduct, sq] using hu
+  have hδ_sum : ∑ j, δ j ^ 2 = dotProduct δ δ := by simp [dotProduct, sq]
+  have hud_sum : ∑ j, u j * δ j = 0 := by simpa [dotProduct] using horth
+  have ha_pos : 0 < a := by
+    have hne : ∃ j, u j ≠ 0 := by
+      by_contra h
+      push Not at h
+      have h0 : ∑ j, u j ^ 2 = 0 := Finset.sum_eq_zero fun j _ => by simp [h j]
+      linarith
+    obtain ⟨j₀, hj₀⟩ := hne
+    exact Finset.sum_pos' (fun j _ => mul_nonneg (hhInv_pos j).le (sq_nonneg (u j)))
+      ⟨j₀, Finset.mem_univ j₀, mul_pos (hhInv_pos j₀) (sq_pos_of_ne_zero hj₀)⟩
+  have ha_ne : a ≠ 0 := ne_of_gt ha_pos
+  have hInv_mul : ∀ j, (1 - w j ^ 2) / w j ^ 2 * hInv j = 1 := fun j => by
+    dsimp [hInv]
+    have h1 := ne_of_gt (hw0 j)
+    have h2 := ne_of_gt (h1mw2pos j)
+    field_simp [h1, h2]
+  have hInv_sq : ∀ j, (1 - w j ^ 2) / w j ^ 2 * hInv j ^ 2 = hInv j := fun j => by
+    calc
+      (1 - w j ^ 2) / w j ^ 2 * hInv j ^ 2
+          = ((1 - w j ^ 2) / w j ^ 2 * hInv j) * hInv j := by ring
+      _ = 1 * hInv j := by rw [hInv_mul j]
+      _ = hInv j := one_mul _
+  constructor
+  · intro huniv
+    obtain ⟨i₀⟩ := ‹Nonempty μ›
+    let lam : ℝ := (1 + b) / a
+    let xStar : ν → ℝ := fun j => hInv j * (lam * u j - δ j)
+    let S : Matrix μ ν ℝ := Matrix.of fun i j => if i = i₀ then xStar j / w j else 0
+    let v : μ → ℝ := fun i => if i = i₀ then 1 else 0
+    have hineq := huniv S v
+    set D : Matrix ν ν ℝ := Matrix.diagonal w
+    set p : μ → ℝ := (S * D).mulVec u
+    set S' : Matrix μ ν ℝ := S * D + η • rankOne (v - p) u - rankOne p δ
+    have hSD : ∀ i j, (S * D) i j = if i = i₀ then xStar j else 0 := by
+      intro i j
+      by_cases hi : i = i₀
+      · simp [S, D, hi, Matrix.mul_diagonal, div_mul_cancel₀ _ (ne_of_gt (hw0 j))]
+      · simp [S, D, hi, Matrix.mul_diagonal]
+    have hxStar_u : ∑ j, xStar j * u j = 1 := by
+      have h1 : ∑ j, xStar j * u j = lam * a - b := by
+        calc
+          ∑ j, xStar j * u j
+              = ∑ j, (lam * (hInv j * u j ^ 2) - hInv j * u j * δ j) :=
+            Finset.sum_congr rfl fun j _ => by dsimp [xStar]; ring
+          _ = lam * a - b := by
+            rw [Finset.sum_sub_distrib, ← Finset.mul_sum]
+      rw [h1]
+      dsimp [lam]
+      field_simp [ha_ne]
+      ring
+    have hp : ∀ i, p i = if i = i₀ then 1 else 0 := by
+      intro i
+      by_cases hi : i = i₀
+      · simp only [p, Matrix.mulVec, dotProduct, hSD, hi, ↓reduceIte, hxStar_u]
+      · simp [p, Matrix.mulVec, dotProduct, hSD, hi]
+    have hS' : ∀ i j, S' i j = if i = i₀ then xStar j - δ j else 0 := by
+      intro i j
+      by_cases hi : i = i₀
+      · simp only [S', Matrix.sub_apply, Matrix.add_apply, Matrix.smul_apply, smul_eq_mul,
+          rankOne, Matrix.of_apply, Pi.sub_apply, hSD, hp, v, hi, ↓reduceIte]
+        ring
+      · simp [S', Matrix.sub_apply, Matrix.add_apply, smul_eq_mul,
+          rankOne, Matrix.of_apply, Pi.sub_apply, hSD, hp, v, hi]
+    have hFrobS : frobeniusSq S = ∑ j, (xStar j) ^ 2 + ∑ j, (1 - w j ^ 2) / w j ^ 2 * (xStar j) ^ 2 := by
+      simp only [frobeniusSq]
+      rw [Finset.sum_eq_single i₀]
+      · rw [← Finset.sum_add_distrib]
+        refine Finset.sum_congr rfl fun j _ => ?_
+        simp only [S, Matrix.of_apply, ↓reduceIte]
+        have hwn := ne_of_gt (hw0 j)
+        field_simp [hwn]
+        ring
+      · intro i _ hi; simp [S, hi]
+      · intro h; exact absurd (Finset.mem_univ i₀) h
+    have hFrobS' : frobeniusSq S' = (∑ j, (xStar j) ^ 2) - 2 * (∑ j, xStar j * δ j) + dotProduct δ δ := by
+      simp only [frobeniusSq]
+      rw [Finset.sum_eq_single i₀]
+      · calc
+          ∑ j, (S' i₀ j) ^ 2 = ∑ j, ((xStar j) ^ 2 - 2 * (xStar j * δ j) + δ j ^ 2) :=
+            Finset.sum_congr rfl fun j _ => by rw [hS' i₀ j]; simp only [↓reduceIte]; ring
+          _ = (∑ j, (xStar j) ^ 2) - 2 * (∑ j, xStar j * δ j) + dotProduct δ δ := by
+            rw [Finset.sum_add_distrib, Finset.sum_sub_distrib, ← Finset.mul_sum, hδ_sum]
+      · intro i _ hi; simp [hS', hi]
+      · intro h; exact absurd (Finset.mem_univ i₀) h
+    have hquad_star :
+        ∑ j, (1 - w j ^ 2) / w j ^ 2 * (xStar j) ^ 2 + 2 * ∑ j, xStar j * δ j =
+          (1 + b) ^ 2 / a - c := by
+      have h1 : ∑ j, (1 - w j ^ 2) / w j ^ 2 * (xStar j) ^ 2 =
+          lam ^ 2 * a - 2 * lam * b + c := by
+        calc
+          ∑ j, (1 - w j ^ 2) / w j ^ 2 * (xStar j) ^ 2
+              = ∑ j, (lam ^ 2 * (hInv j * u j ^ 2) - 2 * lam * (hInv j * u j * δ j) +
+                  hInv j * δ j ^ 2) :=
+            Finset.sum_congr rfl fun j _ => by
+              have hs := hInv_sq j
+              dsimp [xStar]
+              calc
+                (1 - w j ^ 2) / w j ^ 2 * (hInv j * (lam * u j - δ j)) ^ 2
+                    = ((1 - w j ^ 2) / w j ^ 2 * hInv j ^ 2) * (lam * u j - δ j) ^ 2 := by ring
+                _ = hInv j * (lam * u j - δ j) ^ 2 := by rw [hs]
+                _ = _ := by ring
+          _ = lam ^ 2 * a - 2 * lam * b + c := by
+            rw [Finset.sum_add_distrib, Finset.sum_sub_distrib, ← Finset.mul_sum, ← Finset.mul_sum]
+      have h2 : ∑ j, xStar j * δ j = lam * b - c := by
+        calc
+          ∑ j, xStar j * δ j
+              = ∑ j, (lam * (hInv j * u j * δ j) - hInv j * δ j ^ 2) :=
+            Finset.sum_congr rfl fun j _ => by dsimp [xStar]; ring
+          _ = lam * b - c := by
+            rw [Finset.sum_sub_distrib, ← Finset.mul_sum]
+      rw [h1, h2]
+      dsimp [lam]
+      field_simp [ha_ne]
+      ring
+    have hvdot : dotProduct v v = 1 := by
+      simp only [dotProduct, v]
+      rw [Finset.sum_eq_single i₀]
+      · simp
+      · intro i _ hi; simp [hi]
+      · intro h; exact absurd (Finset.mem_univ i₀) h
+    rw [hFrobS', hFrobS, hvdot, mul_one] at hineq
+    linarith
+  · intro hbound S v
+    set D : Matrix ν ν ℝ := Matrix.diagonal w
+    set p : μ → ℝ := (S * D).mulVec u
+    set S' : Matrix μ ν ℝ := S * D + η • rankOne (v - p) u - rankOne p δ
+    have hrow : ∀ i : μ, ∑ j, (S' i j) ^ 2 ≤ (∑ j, (S i j) ^ 2) + η * (v i) ^ 2 := by
+      intro i
+      let x : ν → ℝ := fun j => (S * D) i j
+      let α : ℝ := p i
+      let lam : ℝ := (1 + b) / a
+      let xStar : ν → ℝ := fun j => α * hInv j * (lam * u j - δ j)
+      have hx_u : ∑ j, x j * u j = α := rfl
+      have hS'_row : ∀ j, S' i j = x j + η * (v i - α) * u j - α * δ j := fun j => by
+        simp [S', x, α, rankOne, mul_assoc]
+      have hS'_sq :
+          ∑ j, (S' i j) ^ 2 =
+            (∑ j, x j ^ 2) + η ^ 2 * (v i - α) ^ 2 + 2 * η * α * (v i - α) +
+              α ^ 2 * dotProduct δ δ - 2 * α * (∑ j, x j * δ j) := by
+        calc
+          ∑ j, (S' i j) ^ 2
+              = ∑ j, (x j ^ 2 + (η * (v i - α)) ^ 2 * u j ^ 2 + α ^ 2 * δ j ^ 2 +
+                  2 * η * (v i - α) * (x j * u j) - 2 * α * (x j * δ j) -
+                  2 * η * (v i - α) * α * (u j * δ j)) :=
+            Finset.sum_congr rfl fun j _ => by rw [hS'_row]; ring
+          _ = (∑ j, x j ^ 2) + (η * (v i - α)) ^ 2 * (∑ j, u j ^ 2) + α ^ 2 * (∑ j, δ j ^ 2) +
+                2 * η * (v i - α) * (∑ j, x j * u j) - 2 * α * (∑ j, x j * δ j) -
+                2 * η * (v i - α) * α * (∑ j, u j * δ j) := by
+            simp only [Finset.sum_sub_distrib, Finset.sum_add_distrib, ← Finset.mul_sum]
+          _ = _ := by rw [hu_sum, hδ_sum, hx_u, hud_sum]; ring
+      have hval :
+          η ^ 2 * (v i - α) ^ 2 + 2 * η * α * (v i - α) ≤ η * (v i) ^ 2 - η * α ^ 2 := by
+        have hdiff :
+            (η * (v i) ^ 2 - η * α ^ 2) - (η ^ 2 * (v i - α) ^ 2 + 2 * η * α * (v i - α)) =
+              η * (1 - η) * (v i - α) ^ 2 := by ring
+        have hnn : 0 ≤ η * (1 - η) * (v i - α) ^ 2 :=
+          mul_nonneg (mul_nonneg hη0 (sub_nonneg.mpr hη1)) (sq_nonneg _)
+        linarith
+      have hS_split :
+          ∑ j, (S i j) ^ 2 = (∑ j, x j ^ 2) + ∑ j, (1 - w j ^ 2) / w j ^ 2 * x j ^ 2 := by
+        rw [← Finset.sum_add_distrib]
+        refine Finset.sum_congr rfl fun j _ => ?_
+        have hxj : x j = S i j * w j := by simp [x, D, Matrix.mul_diagonal]
+        have hwn := ne_of_gt (hw0 j)
+        rw [hxj]
+        field_simp [hwn]
+        ring
+      have hcomp_nonneg : 0 ≤ ∑ j, (1 - w j ^ 2) / w j ^ 2 * (x j - xStar j) ^ 2 :=
+        Finset.sum_nonneg fun j _ =>
+          mul_nonneg (div_pos (h1mw2pos j) (hw2pos j)).le (sq_nonneg _)
+      have hcomp_expand :
+          ∑ j, (1 - w j ^ 2) / w j ^ 2 * (x j - xStar j) ^ 2 =
+            (∑ j, (1 - w j ^ 2) / w j ^ 2 * x j ^ 2) + 2 * α * (∑ j, x j * δ j) +
+              α ^ 2 * (c - (1 + b) ^ 2 / a) := by
+        have hterm1 :
+            ∑ j, (1 - w j ^ 2) / w j ^ 2 * (x j * xStar j) =
+              α ^ 2 * lam - α * (∑ j, x j * δ j) := by
+          calc
+            ∑ j, (1 - w j ^ 2) / w j ^ 2 * (x j * xStar j)
+                = ∑ j, (α * lam * (x j * u j) - α * (x j * δ j)) :=
+              Finset.sum_congr rfl fun j _ => by
+                have hm := hInv_mul j
+                dsimp [xStar]
+                calc
+                  (1 - w j ^ 2) / w j ^ 2 * (x j * (α * hInv j * (lam * u j - δ j)))
+                      = ((1 - w j ^ 2) / w j ^ 2 * hInv j) * (α * x j * (lam * u j - δ j)) := by ring
+                  _ = 1 * (α * x j * (lam * u j - δ j)) := by rw [hm]
+                  _ = _ := by ring
+            _ = α * lam * (∑ j, x j * u j) - α * (∑ j, x j * δ j) := by
+              rw [Finset.sum_sub_distrib, ← Finset.mul_sum, ← Finset.mul_sum]
+            _ = α ^ 2 * lam - α * (∑ j, x j * δ j) := by rw [hx_u]; ring
+        have hterm2 :
+            ∑ j, (1 - w j ^ 2) / w j ^ 2 * (xStar j) ^ 2 =
+              α ^ 2 * (lam ^ 2 * a - 2 * lam * b + c) := by
+          calc
+            ∑ j, (1 - w j ^ 2) / w j ^ 2 * (xStar j) ^ 2
+                = ∑ j, (α ^ 2 * lam ^ 2 * (hInv j * u j ^ 2) -
+                    2 * α ^ 2 * lam * (hInv j * u j * δ j) + α ^ 2 * (hInv j * δ j ^ 2)) :=
+              Finset.sum_congr rfl fun j _ => by
+                have hs := hInv_sq j
+                dsimp [xStar]
+                calc
+                  (1 - w j ^ 2) / w j ^ 2 * (α * hInv j * (lam * u j - δ j)) ^ 2
+                      = ((1 - w j ^ 2) / w j ^ 2 * hInv j ^ 2) * (α ^ 2 * (lam * u j - δ j) ^ 2) := by ring
+                  _ = hInv j * (α ^ 2 * (lam * u j - δ j) ^ 2) := by rw [hs]
+                  _ = _ := by ring
+            _ = α ^ 2 * lam ^ 2 * a - 2 * α ^ 2 * lam * b + α ^ 2 * c := by
+              rw [Finset.sum_add_distrib, Finset.sum_sub_distrib,
+                ← Finset.mul_sum, ← Finset.mul_sum, ← Finset.mul_sum]
+            _ = α ^ 2 * (lam ^ 2 * a - 2 * lam * b + c) := by ring
+        calc
+          ∑ j, (1 - w j ^ 2) / w j ^ 2 * (x j - xStar j) ^ 2
+              = (∑ j, (1 - w j ^ 2) / w j ^ 2 * x j ^ 2) -
+                  2 * (∑ j, (1 - w j ^ 2) / w j ^ 2 * (x j * xStar j)) +
+                  (∑ j, (1 - w j ^ 2) / w j ^ 2 * (xStar j) ^ 2) := by
+            have h0 :
+                ∑ j, (1 - w j ^ 2) / w j ^ 2 * (x j - xStar j) ^ 2 =
+                  ∑ j, ((1 - w j ^ 2) / w j ^ 2 * x j ^ 2 -
+                    2 * ((1 - w j ^ 2) / w j ^ 2 * (x j * xStar j)) +
+                    (1 - w j ^ 2) / w j ^ 2 * (xStar j) ^ 2) :=
+              Finset.sum_congr rfl fun j _ => by ring
+            rw [h0, Finset.sum_add_distrib, Finset.sum_sub_distrib, ← Finset.mul_sum]
+          _ = (∑ j, (1 - w j ^ 2) / w j ^ 2 * x j ^ 2) + 2 * α * (∑ j, x j * δ j) +
+                α ^ 2 * (lam ^ 2 * a - 2 * lam * b - 2 * lam + c) := by
+            rw [hterm1, hterm2]; ring
+          _ = (∑ j, (1 - w j ^ 2) / w j ^ 2 * x j ^ 2) + 2 * α * (∑ j, x j * δ j) +
+                α ^ 2 * (c - (1 + b) ^ 2 / a) := by
+            have hcoeff : lam ^ 2 * a - 2 * lam * b - 2 * lam + c = c - (1 + b) ^ 2 / a := by
+              dsimp [lam]
+              field_simp [ha_ne]
+              ring
+            rw [hcoeff]
+      have hmargin : 0 ≤ α ^ 2 * (η - (dotProduct δ δ + c - (1 + b) ^ 2 / a)) :=
+        mul_nonneg (sq_nonneg α) (sub_nonneg.mpr hbound)
+      linarith
+    simp only [frobeniusSq, dotProduct]
+    calc
+      ∑ i, ∑ j, (S' i j) ^ 2
+          ≤ ∑ i, ((∑ j, (S i j) ^ 2) + η * (v i) ^ 2) := Finset.sum_le_sum fun i _ => hrow i
+      _ = (∑ i, ∑ j, (S i j) ^ 2) + η * ∑ i, v i * v i := by
+        rw [Finset.sum_add_distrib, Finset.mul_sum]
+        congr 1
+        exact Finset.sum_congr rfl fun i _ => by ring
+
 /-- P0-5: Exact diagonal scale-conjugacy equivalence `S = Z C` for isolating slow decay in FP32,
 plus exact rescaling invariance `(Z J)(J⁻¹ C) = Z C`. -/
 theorem diagonal_scale_recurrence_conjugacy {μ ν : Type*}
@@ -1348,6 +1631,63 @@ theorem microhead_gate_monotone {H B E : Type*} [Fintype H] [Fintype B]
   have hsum : (∑ i, ∑ b, h i • A i b) = ∑ i, h i • ∑ b, A i b :=
     Finset.sum_congr rfl fun i _ => (Finset.smul_sum).symm
   rw [hsum]
+
+/-- Exact Pythagorean error decomposition for decoupled orthogonal readout:
+given exact attention `Y⋆ = (1 - m) L + m F` with nonzero local output `L ≠ 0`,
+define `F_⊥ = F - (⟪F, L⟫ / ‖L‖²) L`, `R_⊥ = R - (⟪R, L⟫ / ‖L‖²) L`, and
+`α⋆ = m (1 - ⟪F, L⟫ / ‖L‖²)`. Then for any attenuation `α` and read weight `β`,
+the readout `Y = (1 - α) L + β R_⊥` satisfies
+`‖Y - Y⋆‖² = (α - α⋆)² ‖L‖² + ‖β R_⊥ - m F_⊥‖²`. -/
+theorem decoupled_orthogonal_readout_decomposition {E : Type*}
+    [NormedAddCommGroup E] [InnerProductSpace ℝ E]
+    (L F R : E) (hL : L ≠ 0) (m α β : ℝ) :
+    let F_perp : E := F - (⟪F, L⟫_ℝ / ‖L‖ ^ 2) • L
+    let R_perp : E := R - (⟪R, L⟫_ℝ / ‖L‖ ^ 2) • L
+    let αStar : ℝ := m * (1 - ⟪F, L⟫_ℝ / ‖L‖ ^ 2)
+    let YStar : E := (1 - m) • L + m • F
+    let Y : E := (1 - α) • L + β • R_perp
+    ‖Y - YStar‖ ^ 2 = (α - αStar) ^ 2 * ‖L‖ ^ 2 + ‖β • R_perp - m • F_perp‖ ^ 2 := by
+  dsimp only
+  have hL2 : ‖L‖ ^ 2 ≠ 0 := pow_ne_zero 2 (norm_ne_zero_iff.mpr hL)
+  set F_perp : E := F - (⟪F, L⟫_ℝ / ‖L‖ ^ 2) • L
+  set R_perp : E := R - (⟪R, L⟫_ℝ / ‖L‖ ^ 2) • L
+  set αStar : ℝ := m * (1 - ⟪F, L⟫_ℝ / ‖L‖ ^ 2)
+  set u : E := (αStar - α) • L
+  set v : E := β • R_perp - m • F_perp
+  have hF_orth : ⟪F_perp, L⟫_ℝ = 0 := by
+    simp only [F_perp, inner_sub_left, real_inner_smul_left, real_inner_self_eq_norm_sq]
+    rw [div_mul_cancel₀ _ hL2, sub_self]
+  have hR_orth : ⟪R_perp, L⟫_ℝ = 0 := by
+    simp only [R_perp, inner_sub_left, real_inner_smul_left, real_inner_self_eq_norm_sq]
+    rw [div_mul_cancel₀ _ hL2, sub_self]
+  have huv_orth : ⟪u, v⟫_ℝ = 0 := by
+    dsimp [u, v]
+    rw [real_inner_smul_left, inner_sub_right, real_inner_smul_right, real_inner_smul_right,
+      real_inner_comm R_perp L, real_inner_comm F_perp L, hR_orth, hF_orth]
+    ring
+  have hdiff : ((1 - α) • L + β • R_perp) - ((1 - m) • L + m • F) = u + v := by
+    have hF_eq : F = F_perp + (⟪F, L⟫_ℝ / ‖L‖ ^ 2) • L := by
+      dsimp [F_perp]; abel
+    conv_lhs => rw [hF_eq]
+    dsimp [u, v, αStar]
+    rw [smul_add, smul_smul]
+    have hcoeff :
+        (1 - α) • L - (1 - m) • L - (m * (⟪F, L⟫_ℝ / ‖L‖ ^ 2)) • L =
+          (m * (1 - ⟪F, L⟫_ℝ / ‖L‖ ^ 2) - α) • L := by
+      rw [← sub_smul, ← sub_smul]
+      congr 1
+      ring
+    calc
+      ((1 - α) • L + β • R_perp) - ((1 - m) • L + (m • F_perp + (m * (⟪F, L⟫_ℝ / ‖L‖ ^ 2)) • L))
+          = ((1 - α) • L - (1 - m) • L - (m * (⟪F, L⟫_ℝ / ‖L‖ ^ 2)) • L) +
+              (β • R_perp - m • F_perp) := by abel
+      _ = (m * (1 - ⟪F, L⟫_ℝ / ‖L‖ ^ 2) - α) • L + (β • R_perp - m • F_perp) := by rw [hcoeff]
+  rw [hdiff, norm_add_sq_real, huv_orth, mul_zero, add_zero]
+  have hu_norm : ‖u‖ ^ 2 = (α - αStar) ^ 2 * ‖L‖ ^ 2 := by
+    dsimp [u]
+    rw [norm_smul, Real.norm_eq_abs, mul_pow, sq_abs]
+    ring
+  rw [hu_norm]
 
 end MicroHeadDPLR
 

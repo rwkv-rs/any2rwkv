@@ -49,9 +49,11 @@ public import Proofs.SampleComplexity
 #print axioms Proofs.diagonal_delta_energy_bound
 #print axioms Proofs.orthogonal_dplr_exact_overwrite_energy
 #print axioms Proofs.orthogonal_dplr_exact_overwrite_energy_iff
+#print axioms Proofs.orthogonal_dplr_directional_energy_iff
 #print axioms Proofs.diagonal_scale_recurrence_conjugacy
 #print axioms Proofs.bounded_correction_gate_gain
 #print axioms Proofs.microhead_gate_monotone
+#print axioms Proofs.decoupled_orthogonal_readout_decomposition
 
 #print axioms Proofs.sample_matrix_nonzero_kernel
 #print axioms Proofs.linear_identifiability_sample_lower_bound
