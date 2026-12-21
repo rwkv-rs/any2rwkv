@@ -217,16 +217,51 @@ def evaluate(args):
                 print(json.dumps(record, allow_nan=False), file=target, flush=True)
 
 
+def _pack_streams(st, streams):
+    """Join saturated caches once, including rows exactly at the first eviction."""
+    st["geom"] = streams[0]["geom"]
+    st["cache"] = tuple(torch.cat(bank) for bank in zip(
+        *(stream["cache"] for stream in streams), strict=True,
+    ))
+    for name in ("state", "count"):
+        ref = next((row[name] for row in streams if name in row), None)
+        if ref is not None:
+            parts = [row[name] if name in row else torch.zeros_like(ref) for row in streams]
+            st[name] = torch.stack(parts) if name == "state" else torch.cat(parts)
+
+
 def blockwise_decode_step(net, st, q, k, v, *, cap=None, spec=None):
-    """Reuse compact KV selection and the same rounded write as full prefill."""
+    """Advance all saturated streams together, including independent ring evictions."""
     evicted = []
     local, scores = compact_step(st["geom"], q, k, v, st["cache"], evicted)
     if net is None:
         return local
     if spec is None:
         spec = P0DeploymentSpec("qwen", "rwkv384", cap=cap)
-    logz = scores.logsumexp(-1).flatten(1)
-    return p0_tail(net, spec, *evicted, q[:, 0], logz, local[:, 0], cache=st)[:, None]
+    # Keep the reduction width and float4 alignment independent of the row's
+    # batch index, including the 1443-slot cache.
+    rows = scores.flatten(0, 2)
+    cols, extra = -rows.size(1) % 4, max(0, 32 - len(rows))
+    aligned = (torch.nn.functional.pad(rows, (0, cols, 0, extra), value=-torch.inf)
+               if cols or extra else rows)
+    logz = aligned.logsumexp(-1)[:len(rows)].view(len(q), -1)
+    if len(q) == 1:
+        return p0_tail(net, spec, *evicted, q[:, 0], logz, local[:, 0], cache=st)[:, None]
+
+    blocks = local[:, 0].unflatten(-1, (net.blocks, net.dv))
+    if spec.local_only:
+        reads = torch.zeros_like(blocks)
+        counts = st["cache"][0] - st["cache"][1].size(2)
+    else:
+        reads, st["state"], counts = net.sequential_reads(
+            *evicted, q, count_mode=spec.count_mode, initial_state=st.get("state"),
+            initial_count=st.get("count"),
+        )
+        reads, counts = reads[:, 0], counts[:, 0]
+    st["count"] = counts
+    counts = net.format_counts(counts, count_mode=spec.count_mode, clamp_counts=spec.cap)
+    return net.blend_reads(q[:, 0], logz, counts, reads, blocks, readout_mode=spec.readout_mode,
+                           linear_scale=spec.linear_scale)[:, None]
 
 
 def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
@@ -237,39 +272,50 @@ def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
     position = kwargs.get("cache_position")
     if position is None:
         position = kwargs.get("position_ids")
-    # Patched global layers never append KV to the HF cache. Its length can stay
-    # zero throughout decode, so the explicit token position takes precedence.
-    fresh = length > 1 or (cache is None and ("cache" in kwargs or "past_key_values" in kwargs))
-    if not fresh and position is not None:
-        fresh = position.flatten()[0].item() == 0
-    elif not fresh and cache is not None:
-        fresh = cache.get_seq_length() == 0
+    layer_state = layer_states.get(idx, {})
+    st = layer_state if batch == 1 else layer_state.get("batch", {})
+    # HF creates a cache per generation. Patched global layers never append KV
+    # to it, so get_seq_length() can stay zero even during a long decode.
+    fresh = (st.get("batch_size") != batch or cache is not st.get("request")
+             or (cache is None and ("cache" in kwargs or "past_key_values" in kwargs)))
+    if not fresh and (length > 1 or (position is not None and position.device.type == "cpu")):
+        fresh = position is None or bool(position.flatten()[0] == 0)
     if fresh:
-        layer_states.pop(idx, None)
-    st = layer_states.setdefault(idx, {})
+        st = dict(request=cache, batch_size=batch)
+        layer_states[idx] = st if batch == 1 else {"batch": st}
+
     q, k, v, gate = projections(layer, hidden_states, position_embeddings)
-    if batch == 1:
+    if batch == 1 or "cache" in st:
         out = _compact_stream(net, slots, cap, spec, st, q, k, v)
     else:
-        # The eviction trace and DPLR scan are single-sequence operators.
-        # HFLM left-pads generation batches. Exclude padding from each bank.
+        # HFLM left-pads prompts. Keep prefixes separate until the shortest
+        # stream fills its bank, then discard the per-request dictionaries.
+        if fresh:
+            st["streams"] = [{} for _ in range(batch)]
+        streams = st["streams"]
         positions = kwargs.get("position_ids")
         padding = [0] * batch
-        if length > 1 and positions is not None and positions.size(0) == batch:
+        if fresh and length > 1 and positions is not None and positions.size(0) == batch:
             padding = (length - 1 - positions[:, -1]).clamp(0, length - 1).tolist()
         outputs = []
         for i, pad in enumerate(padding):
-            stream = st.setdefault(i, {})
             inputs = (x[i:i + 1, pad:] for x in (q, k, v))
-            result = _compact_stream(net, slots, cap, spec, stream, *inputs)
+            result = _compact_stream(net, slots, cap, spec, streams[i], *inputs)
             outputs.append(torch.nn.functional.pad(result, (0, 0, 0, 0, pad, 0)) if pad else result)
         out = torch.cat(outputs)
+        if all("cache" in row for row in streams):
+            _pack_streams(st, st.pop("streams"))
     return layer.o_proj((out * gate.float()).flatten(2).to(hidden_states)), None
 
 
 def _compact_stream(net, slots, cap, spec, st, q, k, v):
     if "cache" in st:
-        return blockwise_decode_step(net, st, q, k, v, cap=cap, spec=spec)
+        if q.size(1) == 1:
+            return blockwise_decode_step(net, st, q, k, v, cap=cap, spec=spec)
+        return torch.cat([
+            blockwise_decode_step(net, st, qt, kt, vt, cap=cap, spec=spec)
+            for qt, kt, vt in zip(q.split(1, 1), k.split(1, 1), v.split(1, 1), strict=True)
+        ], 1)
     # Short prompts can cross the first eviction while generating.
     length = q.size(1)
     if "prefix" in st:

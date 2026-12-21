@@ -1,4 +1,4 @@
-"""Batch-one compact cache for the two exact policies, starting from a full prefill."""
+"""Compact cache for the two exact policies, starting from a full prefill."""
 
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -48,32 +48,35 @@ def pack_cache(layer, keys, values, trace):
             groups.append(_gather_heads(x, top))
         return torch.cat(groups, 2)
 
-    return torch.tensor([length], device=keys.device), pack(keys), pack(values), priority
+    cursor = torch.full((len(keys),), length, dtype=torch.long, device=keys.device)
+    return cursor, pack(keys), pack(values), priority
 
 
 def step(layer, q, k, v, state, evicted=None):
+    """Advance independent ring cursors, preserving [G,1,D] evictions for batch one."""
     cursor, keys, values, priority = state
     s, w, m = layer.attention_sink_size, layer.sliding_window_size, layer.heavy_hitter_slots
-    slot = cursor % w
+    slot = (cursor % w)[:, None, None].expand(-1, layer.num_kv_heads, 1)
+    ring = (slot + s).unsqueeze(-1).expand_as(k.transpose(1, 2))
     if m:
         minimum, index = priority[..., w:].min(-1, keepdim=True)
-        incoming = priority.index_select(-1, slot)
+        incoming = priority.gather(2, slot)
         keep = incoming > minimum
         priority.scatter_(2, index + w, torch.where(keep, incoming, minimum))
         target = (index + w + s).unsqueeze(-1).expand(-1, -1, -1, layer.head_size)
         for bank in (keys, values):
             old = bank.gather(2, target)
-            new = bank.index_select(2, slot + s)
+            new = bank.gather(2, ring)
             if evicted is not None:
-                evicted.append(torch.where(keep.unsqueeze(-1), old, new)[0])
+                evicted.append(torch.where(keep.unsqueeze(-1), old, new).squeeze(0))
             bank.scatter_(2, target, torch.where(keep.unsqueeze(-1), new, old))
-    keys.index_copy_(2, slot + s, k.transpose(1, 2))
-    values.index_copy_(2, slot + s, v.transpose(1, 2))
+    keys.scatter_(2, ring, k.transpose(1, 2))
+    values.scatter_(2, ring, v.transpose(1, 2))
     query = q[:, 0].unflatten(1, (layer.num_kv_heads, layer.kv_groups))
     scores = (query.float() @ keys.float().mT) * layer.attn_scaling
     if m:
         delta = scores[..., :s + w].softmax(-1)[..., s:].sum(2)
-        priority[..., :w].add_(delta).index_fill_(2, slot, 0)
+        priority[..., :w].add_(delta).scatter_(2, slot, 0)
     cursor.add_(1)
     return (scores.softmax(-1) @ values.float()).flatten(1, 2).unsqueeze(1), scores
 

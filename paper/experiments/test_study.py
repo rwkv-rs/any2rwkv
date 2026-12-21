@@ -9,7 +9,7 @@ from collections import Counter
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -23,16 +23,15 @@ from transformers.models.lfm3.modeling_lfm3 import (
 )
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
-from any2rwkv.tmix.base import HybridSwaRwkvAttention, _HeavyHitterEvictor
+from any2rwkv.tmix.base import HybridSwaRwkvAttention, HybridSwaState, _HeavyHitterEvictor
 from any2rwkv.tmix.micro_dplr import MicroHeadDPLR
 from examples.qwen3_5.modeling import (
     Qwen35RWKVCache,
     Qwen35RWKVConfig,
     Qwen35RWKVForCausalLM,
 )
-
-from . import longbench, micro_eval, sample
-from .analyze import (
+from paper.experiments import longbench, micro_eval, sample
+from paper.experiments.analyze import (
     clustered_paired_bootstrap,
     evaluate_p0_acceptance,
     evaluate_tiered_acceptance,
@@ -40,9 +39,9 @@ from .analyze import (
     p0_token_metrics,
     stratified_paired_bootstrap,
 )
-from .compact import compact
-from .eval_group import decode, prefill
-from .group_data import (
+from paper.experiments.compact import compact
+from paper.experiments.eval_group import decode, prefill
+from paper.experiments.group_data import (
     ensure_lfm3_proportional_rope,
     global_attention_layers,
     p0_byte_budget,
@@ -50,13 +49,13 @@ from .group_data import (
     retain,
     rotary_embeddings,
 )
-from .grouped import GroupedState
-from .grouped import step as recurrent_step
-from .interventions import bucket_means, dense_far, intervene, mixers
-from .longbench import score
-from .precision import reconstruct
-from .realign import independent_positive
-from .train_group import calibrate
+from paper.experiments.grouped import GroupedState
+from paper.experiments.grouped import step as recurrent_step
+from paper.experiments.interventions import bucket_means, dense_far, intervene, mixers
+from paper.experiments.longbench import score
+from paper.experiments.precision import reconstruct
+from paper.experiments.realign import independent_positive
+from paper.experiments.train_group import calibrate
 
 
 def test_longbench_answer_scoring():
@@ -150,6 +149,60 @@ def test_independent_positive_excludes_signed_path(example):
             layer.w0.fill_(20)
             layer.g_norm.bias.fill_(5)
             torch.testing.assert_close(layer(hidden)[0], out, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("window", [1, 19, 163])
+@torch.no_grad()
+def test_chunk_window_totals_and_trace(device, window):
+    """Compare every carried score and trace entry to the original lag-ordered sum."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(317)
+    b, h, g, d, n, m, sinks = 2, 2, 2, 8, 257, 13, 3
+    q = torch.randn(b, n, h * g, d, device=device)
+    k, v = torch.randn(2, b, h, m + window + n, d, device=device)
+    start = torch.tensor([window + 31, window + 17], device=device)
+    pos = start[:, None] + torch.arange(n, device=device)
+    ring = start[:, None] + torch.arange(-window, n, device=device)
+    order = (ring[:, None, :window] % window).expand(-1, h, -1)
+    mask = torch.arange(n, device=device) < torch.tensor([[n], [211]], device=device)
+    old = torch.zeros(b, h, m, device=device)
+    old[..., 1::2] = -1  # First-min ties between empty slots, then strict zero-score ties.
+    prev = HybridSwaState(*([q] * len(HybridSwaState._fields)))._replace(
+        sink_k=k[:, :, :sinks], sink_v=v[:, :, :sinks], sal_score=old,
+        win_sal=torch.rand(b, h, window, device=device) * (window > 1),
+    )
+    evict = Mock(wraps=_HeavyHitterEvictor())
+    geom = SimpleNamespace(num_kv_heads=h, kv_groups=g, attention_sink_size=sinks,
+                           heavy_hitter_slots=m, sliding_window_size=window,
+                           attn_scaling=d**-0.5, heavy_hitter_evictor=evict)
+    _, _, trace = HybridSwaRwkvAttention._salience_attention(
+        geom, q, k, v, pos, mask, prev, order, ring,
+    )
+    totals = evict.call_args.args[0]
+    delta = q.new_empty(b, h, n, window)
+    for i in range(0, n, 128):
+        size = min(128, n - i)
+        rows = q[:, i:i + size].unflatten(2, (h, g)).transpose(1, 2).flatten(2, 3)
+        keys = torch.cat((prev.sink_k, k[:, :, m + i:m + i + window + size]), 2)
+        logits = (rows @ keys.mT).unflatten(2, (size, g)) * geom.attn_scaling
+        col = torch.arange(size, device=device)[:, None]
+        lag = col - torch.arange(-window, size, device=device)
+        invalid = F.pad((lag < 0) | (lag >= window), (sinks, 0))
+        prob = logits.masked_fill(invalid[:, None], -torch.inf).softmax(-1).sum(3)
+        idx = col + torch.arange(sinks + 1, sinks + window + 1, device=device)
+        delta[:, :, i:i + size] = prob.gather(-1, idx.expand(b, h, -1, -1))
+    delta.masked_fill_(~mask[:, None, :, None], 0)
+    expected = torch.zeros_like(totals)
+    expected[..., :window] = prev.win_sal.gather(2, order)
+    for j in range(window - 2, -1, -1):
+        expected[..., j + 1:j + 1 + n] += delta[..., j]
+    torch.testing.assert_close(totals, expected, rtol=0, atol=0)
+    ref = _HeavyHitterEvictor()(expected.cpu(), SimpleNamespace(sal_score=old.cpu()),
+                                pos.cpu(), mask.cpu(), window, sinks, m)
+    for actual, target in zip(trace, ref, strict=True):
+        torch.testing.assert_close(actual.cpu(), target, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(("slots", "group"), [(384, 4), (417, 4), (2996, 4), (5356, 6)])
@@ -351,6 +404,88 @@ def test_lfm3_compact_prefix_eviction_and_decode(arm, monkeypatch):
         assert "state" not in states[0]
     else:
         assert states[0]["state"].dtype == torch.float16
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("slots,count_mode", [(384, "raw"), (415, "neff_unit_groupmean")])
+@torch.no_grad()
+def test_left_padded_compact_decode(device, slots, count_mode, monkeypatch):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(65)
+    start = 4 + 1024 + slots
+    split = start + 4
+    pads = [0, 1, 4, 5]
+    x = torch.randn(4, split + 5, 4, 64, device=device)
+    layer = SimpleNamespace(layer_idx=0, o_proj=torch.nn.Identity())
+    spec = micro_eval.P0DeploymentSpec.for_arm(
+        "lfm3", "rwkv384", base_slots=slots, count_mode=count_mode, cap=3,
+    )
+    net = MicroHeadDPLR(1, 2, 64, 2, 64).to(device)
+    net.ratio.normal_(0, 0.05)
+    net.ratio[:, -2].fill_(0.25)
+    net.rel_w.normal_(0, 0.1)
+    net.d_bias.normal_()
+    net.w_bias.normal_()
+
+    # Supply identical projected tokens for all splits and both batch shapes.
+    def projected(layer, hidden, rotary):
+        q, k, v = hidden.split((2, 1, 1), 2)
+        return q, k, v, torch.ones_like(q[..., :1])
+
+    monkeypatch.setattr(longbench, "projections", projected)
+
+    def forward(states, inputs, offset, padding, cache):
+        pos = torch.arange(offset, offset + inputs.size(1), device=device)
+        check_sync = inputs.is_cuda and inputs.size(1) == 1
+        if check_sync:
+            previous = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode("error")
+        try:
+            return longbench.compact_blockwise_forward(
+                layer, net, slots, spec.cap, states, spec=spec, hidden_states=inputs,
+                position_embeddings=None, cache=cache, cache_position=pos,
+                position_ids=(pos - padding[:, None]).clamp_min(0),
+            )[0]
+        finally:
+            if check_sync:
+                torch.cuda.set_sync_debug_mode(previous)
+
+    states, cache = {}, object()
+    pad = torch.tensor(pads, device=device)
+    prompt = forward(states, x[:, :split], 0, pad, cache)
+    crossing = forward(states, x[:, split:split + 1], split, pad, cache)
+    st = states[0]["batch"]
+    assert "streams" not in st
+    assert st["cache"][0].tolist() == [split + 1 - p for p in pads]
+    with (
+        patch.object(longbench, "compact_step", wraps=longbench.compact_step) as step,
+        patch.object(net, "sequential_reads", wraps=net.sequential_reads) as scan,
+        patch.object(net, "blend_reads", wraps=net.blend_reads) as blend,
+        patch.object(torch.Tensor, "item", side_effect=AssertionError("decode sync")),
+    ):
+        decoded = forward(states, x[:, split + 1:split + 2], split + 1, pad, cache)
+        step.assert_called_once()
+        scan.assert_called_once()
+        blend.assert_called_once()
+        assert scan.call_args.args[0].shape == (4, 1, 1, 64)
+    tail = forward(states, x[:, split + 2:], split + 2, pad, cache)
+    actual = torch.cat((prompt, crossing, decoded, tail), 1)
+    for i, p in enumerate(pads):
+        row, row_states, row_cache = x[i:i + 1, p:], {}, object()
+        whole_states = {}
+        whole = forward(whole_states, row, 0, pad[:1], row_cache)
+        cut = split - p
+        parts = [forward(row_states, row[:, :cut], 0, pad[:1], row_cache)]
+        for t in range(cut, row.size(1)):
+            parts.append(forward(row_states, row[:, t:t + 1], t, pad[:1], row_cache))
+        torch.testing.assert_close(actual[i:i + 1, p:], whole, rtol=2e-4, atol=2e-5)
+        torch.testing.assert_close(actual[i:i + 1, p:], torch.cat(parts, 1), rtol=0, atol=0)
+        for bank, single in zip(st["cache"], row_states[0]["cache"], strict=True):
+            torch.testing.assert_close(bank[i:i + 1], single, rtol=0, atol=0)
+        for ref in (row_states[0], whole_states[0]):
+            torch.testing.assert_close(st["state"][i], ref["state"], rtol=0, atol=0)
+            torch.testing.assert_close(st["count"][i], ref["count"][0], rtol=0, atol=0)
 
 
 class _Tokenizer:
@@ -842,7 +977,7 @@ def test_compact_generate_isolates_requests(tiny_lfm3, monkeypatch):
     monkeypatch.setattr(longbench, "WINDOW", 8)
     spec = micro_eval.P0DeploymentSpec.for_arm("lfm3", "rwkv384", base_slots=6)
     nets = {0: MicroHeadDPLR(groups=1, heads=2, width=64, blocks=1, rank=64)}
-    prompts = [torch.randint(3, 32, (1, length)) for length in (27, 22, 1)]
+    prompts = [torch.randint(3, 32, (1, length)) for length in (27, 22, 19, 18, 1)]
     expected = [longbench.greedy_compact(tiny_lfm3, None, nets, ids, set(), 4,
                                          mode=spec.arm, spec=spec) for ids in prompts]
     layer = tiny_lfm3.model.layers[0].self_attn
@@ -857,14 +992,14 @@ def test_compact_generate_isolates_requests(tiny_lfm3, monkeypatch):
                 assert states[0]["count"].item() == ids.size(1) + 3 - (4 + 8 + 6)
             else:
                 assert states[0]["prefix"][0].size(1) == 4
-        batch = torch.cat([prompts[0], F.pad(prompts[1], (5, 0))])
+        batch = torch.cat([F.pad(ids, (27 - ids.size(1), 0)) for ids in prompts[:4]])
         generated = tiny_lfm3.generate(batch, attention_mask=batch.ne(0).long(), do_sample=False,
                                        max_new_tokens=4, eos_token_id=None)
-        assert generated[:, -4:].tolist() == expected[:2]
-        assert [states[0][i]["cache"][0].item() for i in range(2)] == [30, 25]
+        assert generated[:, -4:].tolist() == expected[:4]
+        assert states[0]["batch"]["cache"][0].tolist() == [30, 25, 22, 21]
         positions = torch.tensor([[-1, -1], [0, 1]])
-        tiny_lfm3(input_ids=batch[:, :2], position_ids=positions, use_cache=True)
-        assert states[0][0]["prefix"][0].size(1) == 1
+        tiny_lfm3(input_ids=batch[:2, :2], position_ids=positions, use_cache=True)
+        assert states[0]["batch"]["streams"][0]["prefix"][0].size(1) == 1
     assert not states and layer.forward == original
 
 

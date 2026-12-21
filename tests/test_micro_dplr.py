@@ -1,9 +1,11 @@
 """Unit tests for MicroHeadDPLR, Lean P0 numerical invariants, and LESSPositiveState."""
 
+import ast
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import tilelang
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
@@ -11,6 +13,7 @@ from safetensors.torch import load_file
 from any2rwkv.tmix import (
     LESSPositiveState,
     MicroHeadDPLR,
+    base,
     chunk_dplr_parallel_reads,
     chunk_dplr_scan,
     micro_dplr,
@@ -189,12 +192,85 @@ def test_causal_blend_short_chunks_and_capped_router():
     torch.testing.assert_close(final, last, rtol=1e-5, atol=2e-6)
 
 
-requires_triton = pytest.mark.skipif(
-    not torch.cuda.is_available() or micro_dplr.triton is None, reason="requires CUDA and Triton",
+@pytest.mark.parametrize("module", [base, micro_dplr])
+def test_no_direct_triton_import(module):
+    tree = ast.parse(Path(module.__file__).read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(name.name.split(".")[0] != "triton" for name in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] != "triton"
+
+
+def test_tilelang_cuda_lowering():
+    # Exercise the dynamic signatures and fragment layouts even without a driver.
+    target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_120"})
+    with target:
+        for fn, args in [
+            (base._accumulate_window, (1024, 4)),
+            (base._eviction_trace, (2, 1024, 415, 64)),
+            (micro_dplr._recurrent_kernel, (2, 4, 4, 64, 64, "bfloat16", "float16",
+                                           None, False, "raw")),
+            (micro_dplr._recurrent_kernel, (2, 2, 4, 256, 128, "float32", "bfloat16",
+                                           "bfloat16", True, "neff_eta")),
+        ]:
+            assert tilelang.lower(fn.get_tir(*args), target=target).kernel_source
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("rank,dv,mode,dtype,count_mode", [
+    (64, 64, "ortho_dplr", torch.float16, "raw"),
+    (128, 32, "kda", torch.bfloat16, "neff_unit"),
+    (256, 128, "ortho_dplr", torch.float32, "neff_eta"),
+    (64, 32, "kda", torch.float16, "neff_unit_groupmean"),
+])
+@torch.no_grad()
+def test_batched_continuation(device, rank, dv, mode, dtype, count_mode):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(172)
+    batch, groups, heads, blocks = 4, 2, 4, 2
+    width = dv * blocks
+    net = MicroHeadDPLR(groups, heads, width, blocks, rank, mode, indep_qk_rank=0).to(device)
+    net.w_bias.normal_(0, 0.3)
+    if mode == "ortho_dplr":
+        net.d_bias.normal_()
+    k, v = torch.randn(2, batch, groups, 9, width, device=device, dtype=torch.bfloat16)
+    q = torch.randn(batch, 9, heads, width, device=device)
+    state = torch.randn(batch, groups * blocks, rank, dv, dtype=dtype, device=device) * 0.05
+    count = (torch.arange(batch, device=device) if count_mode == "raw"
+             else torch.rand(batch, groups, blocks, device=device))
+    opts = dict(state_dtype=dtype, count_mode=count_mode)
+    ref = net.sequential_reads(k, v, q, initial_state=state, initial_count=count,
+                               use_kernel=False, **opts)
+    for i in range(batch):
+        single = net.sequential_reads(k[i], v[i], q[i], initial_state=state[i],
+                                      initial_count=count[i], use_triton=False, **opts)
+        for expected, actual in zip(ref, single, strict=True):
+            torch.testing.assert_close(actual, expected[i], rtol=0, atol=0)
+    parts, counts = [], []
+    with patch.object(micro_dplr, "_recurrent_kernel",
+                      wraps=micro_dplr._recurrent_kernel) as launch:
+        for lo, hi in ((0, 5), (5, 6), (6, 9)):
+            part, state, n = net.sequential_reads(
+                k[:, :, lo:hi], v[:, :, lo:hi], q[:, lo:hi], initial_state=state,
+                initial_count=count, use_kernel=True, **opts,
+            )
+            count = n[:, -1]
+            counts.append(n)
+            parts.append(part)
+        assert launch.call_count == (3 if device == "cuda" else 0)
+    torch.testing.assert_close(torch.cat(parts, 1), ref[0], rtol=0, atol=0)
+    torch.testing.assert_close(state, ref[1], rtol=0, atol=0)
+    torch.testing.assert_close(torch.cat(counts, 1), ref[2], rtol=0, atol=0)
+
+
+requires_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA",
 )
 
 
-@requires_triton
+@requires_cuda
 @pytest.mark.parametrize("groups,heads", [(2, 8), (4, 24)])
 @pytest.mark.parametrize("mode", ["ortho_dplr", "kda"])
 @pytest.mark.parametrize("state_dtype,count_mode,length", [
@@ -204,7 +280,7 @@ requires_triton = pytest.mark.skipif(
     (torch.float16, "neff_unit_groupmean", 7),
 ])
 @torch.no_grad()
-def test_triton_sequential_blend(groups, heads, mode, state_dtype, count_mode, length):
+def test_tilelang_sequential_blend(groups, heads, mode, state_dtype, count_mode, length):
     torch.manual_seed(42)
     net = MicroHeadDPLR(groups=groups, heads=heads, mode=mode).cuda()
     net.w_up.normal_(0, 0.3)
@@ -220,29 +296,29 @@ def test_triton_sequential_blend(groups, heads, mode, state_dtype, count_mode, l
     logz = torch.randn(heads, length, device="cuda").T
     args = key, value, query, logz, local
     opts = dict(state_dtype=state_dtype, count_mode=count_mode, clamp_counts=17, gate_scale=0.8)
-    kernel = micro_dplr._sequential_reads_kernel
-    with patch.object(kernel, "run", wraps=kernel.run) as launch:
+    with patch.object(micro_dplr, "_recurrent_kernel",
+                      wraps=micro_dplr._recurrent_kernel) as launch:
         ref, ref_state = net.sequential_blend(*args, **opts, use_triton=False)
         launch.assert_not_called()
         out, state = net.sequential_blend(*args, **opts, use_triton=True)
         launch.assert_called_once()
-    torch.testing.assert_close(out, ref, atol=2e-6, rtol=1e-5)
-    torch.testing.assert_close(state, ref_state, atol=2e-6, rtol=1e-5)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+    torch.testing.assert_close(state, ref_state, atol=0, rtol=0)
 
 
-@requires_triton
+@requires_cuda
 @pytest.mark.parametrize("length,dtype", [
     (0, torch.float16), (1, torch.float16), (7, torch.bfloat16), (4096, torch.float16),
 ])
-def test_triton_rounded_reads_and_writeback_observer(length, dtype):
+def test_tilelang_rounded_reads_and_writeback_observer(length, dtype):
     from paper.experiments.run_2b_fp16_suite import Writebacks
 
     torch.manual_seed(7)
-    net = MicroHeadDPLR(groups=1, heads=2, width=8, blocks=2, rank=4, dynamic_gate=False).cuda()
+    net = MicroHeadDPLR(groups=1, heads=2, width=64, blocks=2, dynamic_gate=False).cuda()
     # Zero keys and queries select the first state row exactly. A unit gate
     # exposes every rounded write with no readout reduction error.
-    k = torch.zeros(1, length, 8, device="cuda")
-    q = torch.zeros(length, 2, 8, device="cuda")
+    k = torch.zeros(1, length, 64, device="cuda")
+    q = torch.zeros(length, 2, 64, device="cuda")
     args = k, torch.randn_like(k), q, q[..., 0], q
     out, state = net.sequential_blend(*args, state_dtype=dtype, gate_scale=2.0)
     observer = Writebacks(dtype, check_less=False)

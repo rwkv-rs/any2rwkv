@@ -4,6 +4,8 @@ from dataclasses import asdict
 from heapq import heapify, heapreplace
 from typing import NamedTuple
 
+import tilelang
+import tilelang.language as T
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -147,55 +149,88 @@ class HybridSwaState(NamedTuple):
     sal_k_raw: torch.Tensor
 
 
-if torch.version.cuda is not None:
-    import triton
-    import triton.language as tl
+@tilelang.jit
+def _accumulate_window(window, sinks):
+    rows, size, total = T.dynamic("rows, size, total")
 
-    @triton.jit
-    def _window_sum_kernel(Delta, Scores, length, window: tl.constexpr, block: tl.constexpr):
-        # Each lane owns one source and visits its future queries in time order.
-        row = tl.program_id(1)
-        i = tl.program_id(0) * block + tl.arange(0, block)
-        dst = Scores + row * (length + window) + i
-        score = tl.load(dst, i < length + window, 0.0)
-        for lag in range(1, window):
-            t = i - window + lag
-            ptr = Delta + (row * length + t) * window + window - 1 - lag
-            score += tl.load(ptr, (t >= 0) & (t < length), 0.0)
-        tl.store(dst, score, i < length + window)
-
-    @triton.jit
-    def _salience_kernel(
-        Scores, Old, Bounds, Writes, Updates, Initial, Final,
-        length, stride, heads: tl.constexpr, capacity: tl.constexpr, chunk: tl.constexpr,
-        block: tl.constexpr,
+    @T.prim_func
+    def kernel(
+        Probs: T.Tensor((rows, size, sinks + window + size), "float32"),
+        Totals: T.Tensor((rows, total), "float32"),
+        offset: T.int32,
     ):
-        row = tl.program_id(0)
-        begin = tl.load(Bounds + row // heads * 2)
-        end = tl.load(Bounds + row // heads * 2 + 1)
-        slots = tl.arange(0, block)
-        active = slots < capacity
-        priorities = tl.load(Old + row * capacity + slots, active, float("inf"))
-        sources = tl.where(priorities >= 0, slots, -1)
-        # One warp per stream. Keep priorities in registers and export only the
-        # chunk snapshots and one replacement event per token.
-        for t in range(length):
-            if t % chunk == 0:
-                tile = row * tl.cdiv(length, chunk) + t // chunk
-                tl.store(Initial + tile * capacity + slots, sources, active)
-            score = tl.load(Scores + row * stride + t)
-            minimum, index = tl.min(priorities, 0, return_indices=True)
-            evict = (t >= begin) & (t < end)
-            take = evict & (score > minimum)
-            update = take & (slots == index)
-            displaced = tl.max(tl.where(update, sources, -1), 0)
-            incoming = capacity + t
-            source = tl.where(take, displaced, tl.where(evict, incoming, -1))
-            tl.store(Writes + row * length + t, source)
-            tl.store(Updates + row * length + t, tl.where(take, index, capacity))
-            priorities = tl.where(update, score, priorities)
-            sources = tl.where(update, incoming, sources)
-        tl.store(Final + row * capacity + slots, sources, active)
+        # Column j is source offset+j-window. Visit only lags 1..window-1.
+        with T.Kernel(T.ceildiv(window + size - 2, 128), rows, threads=128) as (block, row):
+            j = block * 128 + T.get_thread_binding() + 1
+            if j < window + size - 1:
+                score = T.alloc_var("float32")
+                score = Totals[row, offset + j]
+                for t in T.serial(T.max(0, j - window + 1), T.min(size, j)):
+                    score += Probs[row, t, sinks + j]
+                Totals[row, offset + j] = score
+
+    return kernel
+
+
+@tilelang.jit
+def _eviction_trace(heads, window, capacity, chunk):
+    batch, length = T.dynamic("batch, length")
+    threads = 32 if capacity <= 1024 else 128
+    padded = (capacity + threads - 1) // threads * threads
+
+    @T.prim_func
+    def kernel(
+        Scores: T.Tensor((batch, heads, length + window), "float32"),
+        Old: T.Tensor((batch, heads, capacity), "float32"),
+        Bounds: T.Tensor((batch, 2), "int64"),
+        Writes: T.Tensor((batch, heads, length), "int64"),
+        Updates: T.Tensor((batch, heads, length), "int64"),
+        Initial: T.Tensor((batch, heads, T.ceildiv(length, chunk), capacity), "int64"),
+        Final: T.Tensor((batch, heads, capacity), "int64"),
+    ):
+        with T.Kernel(heads, batch, threads=threads) as (h, b):
+            priority = T.alloc_fragment((padded,), "float32")
+            indices = T.alloc_fragment((padded,), "int32")
+            minimum = T.alloc_fragment((1,), "float32")
+            index = T.alloc_fragment((1,), "int32")
+            sources = T.alloc_shared((capacity,), "int32")
+            layout = T.Fragment((padded,), forward_thread_fn=lambda j: j % threads,
+                                forward_index_fn=lambda j: j // threads)
+            T.annotate_layout({priority: layout, indices: layout})
+            for j in T.Parallel(padded):
+                if j < capacity:
+                    priority[j] = Old[b, h, j]
+                    sources[j] = T.if_then_else(Old[b, h, j] >= 0, j, -1)
+                else:
+                    priority[j] = T.infinity("float32")
+
+            for t in T.serial(length):
+                if t % chunk == 0:
+                    for j in T.Parallel(capacity):
+                        Initial[b, h, t // chunk, j] = sources[j]
+                # Reduce the index separately to break ties by the first slot.
+                T.reduce_min(priority, minimum, dim=0)
+                for j in T.Parallel(padded):
+                    indices[j] = T.if_then_else(priority[j] == minimum[0], j, capacity)
+                T.reduce_min(indices, index, dim=0)
+                evict = t >= Bounds[b, 0] and t < Bounds[b, 1]
+                score = Scores[b, h, t]
+                take = evict and score > minimum[0]
+                for _ in T.Parallel(1):
+                    if take:
+                        Writes[b, h, t] = sources[index[0]]
+                        Updates[b, h, t] = index[0]
+                        sources[index[0]] = capacity + t
+                    else:
+                        Writes[b, h, t] = T.if_then_else(evict, capacity + t, -1)
+                        Updates[b, h, t] = capacity
+                for j in T.Parallel(padded):
+                    if take and j == index[0]:
+                        priority[j] = score
+            for j in T.Parallel(capacity):
+                Final[b, h, j] = sources[j]
+
+    return kernel
 
 
 _SAL_CHUNK = 64
@@ -257,15 +292,14 @@ class _HeavyHitterEvictor(nn.Module):
             scores.new_full((b, heads, capacity), -1.0) if previous is None else previous.sal_score
         )
         if scores.is_cuda:
-            writes = pos.new_empty(b, heads, length)
+            writes = torch.empty(b, heads, length, device=device, dtype=torch.long)
             updates = torch.empty_like(writes)
-            initial = pos.new_empty(b, heads, triton.cdiv(length, chunk), capacity)
-            final = pos.new_empty(b, heads, capacity)
-            _salience_kernel[(b * heads,)](
-                scores, old, bounds, writes, updates, initial, final,
-                length, total, heads, capacity, chunk, triton.next_power_of_2(capacity),
-                num_warps=1,
-            )
+            initial = writes.new_empty(b, heads, (length + chunk - 1) // chunk, capacity)
+            final = writes.new_empty(b, heads, capacity)
+            with torch.cuda.device(device):
+                _eviction_trace(heads, window, capacity, chunk)(
+                    scores, old.contiguous(), bounds.long(), writes, updates, initial, final,
+                )
         else:
             # A tuple heap has the same first-minimum tie break as Tensor.min in decode.
             bounds = bounds.tolist()
@@ -791,33 +825,30 @@ class HybridSwaRwkvAttention(GaugeRwkvAttention):
             logits = (logits * self.attn_scaling).masked_fill_(~valid.unsqueeze(3), -torch.inf)
             return logits, sources
 
-        # Score each eviction using only local attention. Retain one probability
-        # per KV head and lag, never the overlapping K/V windows or query logits.
+        # Accumulate each source in query order, including any carried ring score.
+        # The temporary probabilities cover only the current block of queries.
         with torch.no_grad():
-            delta = query.new_empty(b, h, length, w)
+            totals = query.new_zeros(b, h, length + w)
+            if previous is not None:
+                totals[..., :w] = previous.win_sal.gather(2, order)
             size = 2 * _SAL_CHUNK
-            columns = offsets[:size, None] + torch.arange(s + 1, s + w + 1, device=q.device)
             for i in range(0, length, size):
+                if w == 1:  # No non-self window entries.
+                    break
                 end = min(i + size, length)
                 logits, _ = scores(i, end)
                 probs = logits.softmax(-1).sum(3)
-                delta[:, :, i:end] = probs.gather(-1, columns[:end - i].expand(b, h, -1, -1))
-            if mask is not None:
-                delta.masked_fill_(~mask[:, None, :, None], 0)
-            # The diagonal (self) never contributes. Each source accumulates in
-            # query order, starting with the score carried in the previous ring.
-            totals = delta.new_zeros(b, h, length + w)
-            if previous is not None:
-                totals[..., :w] = previous.win_sal.gather(2, order)
-            if delta.is_cuda:
-                _window_sum_kernel[(triton.cdiv(length + w, 32), b * h)](
-                    delta, totals, length, w, 32, num_warps=1,
-                )
-            else:
-                for j in range(w - 2, -1, -1):
-                    totals[..., j + 1:j + 1 + length] += delta[..., j]
+                if mask is not None:
+                    probs.masked_fill_(~mask[:, None, i:end, None], 0)
+                if probs.is_cuda:
+                    with torch.cuda.device(q.device):
+                        _accumulate_window(w, s)(probs.flatten(0, 1), totals.flatten(0, 1), i)
+                else:
+                    for t in range(end - i):
+                        # Skip the evicted source and the diagonal (self).
+                        totals[..., i + t + 1:i + t + w] += probs[..., t, s + t + 1:s + t + w]
+                del logits, probs
             trace = self.heavy_hitter_evictor(totals, previous, pos, mask, w, s, m)
-        del delta
 
         # Replay the live slots for each query, including multiple replacements
         # of the same slot within one chunk.
