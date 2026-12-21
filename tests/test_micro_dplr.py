@@ -1,10 +1,12 @@
 """Unit tests for MicroHeadDPLR, Lean P0 numerical invariants, and LESSPositiveState."""
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors.torch import load_file
 
 from any2rwkv.tmix import (
     LESSPositiveState,
@@ -266,3 +268,114 @@ def test_chronological_targets_recover_dense_attention():
     )
     expected = dense[0].transpose(0, 1)[idx]
     torch.testing.assert_close(torch.lerp(local, far, mass[..., None]), expected)
+
+
+def test_legacy_checkpoint_and_decoupled_controls():
+    checkpoint = Path(__file__).parents[1] / "paper/evidence/grouped/micro-ortho/3.safetensors"
+    legacy = MicroHeadDPLR()
+    legacy.load_state_dict(load_file(checkpoint))
+    torch.manual_seed(47)
+    q, local = torch.randn(2, 7, 8, 256)
+    k, v = torch.randn(2, 2, 7, 256)
+    z = torch.randn(7, 8)
+    args = k, v, q, z, local
+    counts = torch.arange(1, 8)
+    p = (micro_dplr._mass_features(q, z, counts) * legacy.ratio).sum(-1).sigmoid()
+    linear, _ = legacy.parallel_blend(*args, readout_mode="linear")
+    reads, _, _ = legacy.sequential_reads(k, v, q, state_dtype=torch.float32)
+    torch.testing.assert_close(linear, local + 0.4 * p[..., None] * (reads.flatten(2) - local))
+
+    net = MicroHeadDPLR(decoupled_gate=True)
+    with torch.no_grad():
+        net.beta_ratio[:, -1].fill_(torch.log(torch.tensor(3.0)))
+    blocks = local.unflatten(-1, (4, 64))
+    reads, _, _ = net.sequential_reads(k, v, q, state_dtype=torch.float32)
+    alpha, beta = net.effective_gates(q, z, counts, reads, blocks)
+    torch.testing.assert_close(alpha, torch.full_like(alpha, 0.5))
+    torch.testing.assert_close(beta, torch.full_like(beta, 0.75))
+    out, _ = net.parallel_blend(*args)
+    torch.testing.assert_close(out, 0.5 * local + 0.75 * reads.flatten(2))
+    out.square().mean().backward()
+    for weight in (net.ratio, net.beta_ratio, net.beta_scale, net.beta_rel_w):
+        assert weight.grad.abs().sum() > 0
+    control = MicroHeadDPLR(decoupled_gate=True, zero_read=True)
+    control.load_state_dict(net.state_dict())
+    assert control.effective_gates(q, z, counts, reads, blocks)[1].count_nonzero() == 0
+    torch.testing.assert_close(control.sequential_blend(*args)[0], 0.5 * local)
+    torch.testing.assert_close(net.parallel_blend(*args, readout_mode="zero_read")[0], 0.5 * local)
+
+
+def test_count_free_transfer_resets_supervised_gates():
+    src = GroupedState(groups=1, heads=2, width=8, rank=4)
+    with torch.no_grad():
+        src.ratio.fill_(3.0)
+        src.gain.fill_(0.25)
+    net = MicroHeadDPLR.from_grouped_state(src, blocks=2, count_free=True, decoupled_gate=True)
+    torch.testing.assert_close(net.key, src.key)
+    for ratio, gain in ((net.ratio, net.gain), (net.beta_ratio, net.beta_scale)):
+        assert ratio.count_nonzero() == 0
+        torch.testing.assert_close(gain, torch.ones_like(gain))
+    legacy = MicroHeadDPLR.from_grouped_state(src, blocks=2)
+    torch.testing.assert_close(legacy.ratio, src.ratio)
+    torch.testing.assert_close(legacy.gain, src.gain[:, None].expand_as(legacy.gain))
+
+
+def test_count_free_gradients_and_frozen_interventions():
+    torch.manual_seed(21)
+    net = MicroHeadDPLR(groups=1, heads=2, width=8, blocks=2, rank=4, count_free=True)
+    with torch.no_grad():
+        net.ratio.normal_(0, 0.2)
+        net.rel_w.normal_(0, 0.5)
+    key, value = torch.randn(2, 1, 11, 8)
+    q, local = torch.randn(2, 11, 2, 8)
+    z = torch.randn(11, 2)
+    args = key, value, q, z, local
+    blocks = local.unflatten(-1, (2, 4))
+    reads, _, counts = net.sequential_reads(key, value, q, state_dtype=torch.float32)
+    g = net.effective_gates(q, z, counts, reads, blocks)
+    other = net.effective_gates(q, z, counts * 900, reads, blocks)
+    torch.testing.assert_close(g, other, atol=0, rtol=0)
+    weights = (net.ratio, net.rel_w)
+    grads = torch.autograd.grad(g.sum(), weights)
+    for a, b in zip(grads, torch.autograd.grad(other.sum(), weights), strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+        assert a[..., -2].count_nonzero() == 0
+    per_block = torch.rand(11, 1, 2)
+    torch.testing.assert_close(g, net.effective_gates(q, z, per_block, reads, blocks))
+
+    donor = torch.randn_like(reads, dtype=torch.float64)
+    orthogonal = reads - F.normalize(blocks, dim=-1) * (
+        reads * F.normalize(blocks, dim=-1)
+    ).sum(-1, keepdim=True)
+    for mode, replacement in (
+        ("zero", torch.zeros_like(reads)),
+        ("permute", F.normalize(donor.float(), dim=-1) * reads.norm(dim=-1, keepdim=True)),
+        ("ortho", orthogonal),
+    ):
+        kwargs = dict(read_intervention=mode, permute_reads=donor, freeze_gate=True)
+        expected = (blocks + g[..., None] * (replacement - blocks)).flatten(2)
+        full, _ = net.parallel_blend(*args, **kwargs)
+        online, _ = net.sequential_blend(*args, **kwargs, state_dtype=torch.float32)
+        torch.testing.assert_close(full, expected)
+        torch.testing.assert_close(online, expected)
+    recomputed = net.parallel_blend(*args, read_intervention="zero", freeze_gate=False)[0]
+    assert not torch.allclose(recomputed, (blocks * (1 - g[..., None])).flatten(2))
+
+
+def test_asymmetric_write_diagnostics():
+    key = torch.randn(1, 4, 8)
+    net = MicroHeadDPLR(groups=1, heads=2, width=8, blocks=2, rank=4)
+    with torch.no_grad():
+        net.d_bias.normal_()
+        _, eta, log_w, delta = net.writes(key)
+    stats = net.write_diagnostics(key, state=torch.tensor([3.0, 4.0]))
+    assert stats["gamma_max"] == pytest.approx(log_w.exp().max().item())
+    assert stats["eta_mean"] == pytest.approx(eta.mean().item())
+    assert stats["delta_norm_mean"] == pytest.approx(delta.norm(dim=-1).mean().item())
+    assert 0 < stats["delta_over_eta_mean"] < 1 and 0 < stats["delta_over_dmax_mean"] < 1
+    assert stats["state_peak_abs"] == 4 and stats["state_rms"] == pytest.approx(12.5**0.5)
+    assert stats["nonfinite_count"] == 0
+    kda = MicroHeadDPLR(groups=1, heads=2, width=8, blocks=2, rank=4, mode="kda")
+    stats = kda.write_diagnostics(key, state=torch.tensor([torch.nan, torch.inf, 1.0]))
+    assert stats["nonfinite_count"] == 2
+    assert stats["delta_over_eta_mean"] == stats["delta_over_dmax_mean"] == 0

@@ -1,11 +1,267 @@
 """Validate saved observations and compute paired estimates for the paper."""
 
 import json
+import math
 import sys
 from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+
+P0_MAX_EXTRA_SLOTS = 415 - 384
+
+
+def p0_token_metrics(kl_per_tok, nll_per_tok, teacher_nll_per_tok, *, shared_start=1443):
+    """KL includes the last prediction. NLL excludes only the document's last position."""
+    kl, nll, teacher = (np.asarray(x, dtype=float).reshape(-1) for x in
+                        (kl_per_tok, nll_per_tok, teacher_nll_per_tok))
+    length = len(kl)
+    if len(nll) != length or len(teacher) != length:
+        raise ValueError("Expected one KL and two NLL values per position")
+
+    def mean(x):
+        return float(x.mean()) if len(x) else None
+
+    def metrics(lo, hi):
+        end = min(hi, length - 1)
+        return dict(kl=mean(kl[lo:hi]), nll=mean(nll[lo:end]), teacher_nll=mean(teacher[lo:end]))
+
+    return dict(**metrics(0, length), segments={
+        "first_8k": metrics(0, 8192), "shared_eviction": metrics(shared_start, length),
+        "last_half": metrics(length // 2, length), "first_half": metrics(0, length // 2),
+    })
+
+
+def stratified_paired_bootstrap(
+    rows, arm_a, arm_b, metric="kl", *, strata_key="domain", doc_key="doc_id",
+    seed_key="seed", n_boot=10000, seed=20270104,
+):
+    """Average trials within seed and seeds within document before paired resampling."""
+    docs = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    for r in rows:
+        arm = r["arm"]
+        if arm in (arm_a, arm_b):
+            key = (r[strata_key] if strata_key else "all", r[doc_key])
+            docs[key][arm][r.get(seed_key)].append(float(r[metric]))
+    if not docs or any(set(pair) != {arm_a, arm_b} for pair in docs.values()):
+        raise ValueError(f"Incomplete pairs for {arm_a} and {arm_b}")
+    strata = defaultdict(list)
+    for (domain, _), pair in docs.items():
+        strata[domain].append([
+            np.mean([np.mean(v) for v in pair[arm].values()]) for arm in (arm_a, arm_b)
+        ])
+
+    rng = np.random.default_rng(seed)
+    draws = np.zeros(n_boot)
+    by_stratum = {}
+    wins = ties = losses = 0
+    for name, pairs in sorted(strata.items()):
+        a, b = np.array(pairs).T
+        diff = a - b
+        if not np.isfinite(diff).all():
+            raise ValueError(f"Nonfinite {metric} for {name}")
+        draws += diff[rng.integers(len(diff), size=(n_boot, len(diff)))].mean(1)
+        by_stratum[name] = dict(n_docs=len(a), mean_a=float(a.mean()), mean_b=float(b.mean()),
+                                diff=float(diff.mean()))
+        better = diff if metric in ("kl", "nll", "target_nll") else -diff
+        wins += int((better < 0).sum())
+        ties += int((better == 0).sum())
+        losses += int((better > 0).sum())
+    a, b, diff = (float(np.mean([s[k] for s in by_stratum.values()]))
+                  for k in ("mean_a", "mean_b", "diff"))
+    return dict(mean_a=a, mean_b=b, diff=diff, rel_change=diff / b if b else None,
+                ci95=np.percentile(draws / len(strata), [2.5, 97.5]).tolist(),
+                wins=wins, ties=ties, losses=losses, n_docs=len(docs), by_stratum=by_stratum)
+
+
+def clustered_paired_bootstrap(
+    rows, arm_a, arm_b, metric, *, cluster_key="cluster_id", strata_key="task",
+    n_boot=10000, seed=20270104,
+):
+    """Resample original questions, retaining both ID variants and equal QA task weights."""
+    rows = [r for r in rows if r["arm"] in (arm_a, arm_b)]
+    if strata_key == "task" and not all("task" in r for r in rows):
+        strata_key = None
+    return stratified_paired_bootstrap(
+        rows, arm_a, arm_b, metric, strata_key=strata_key,
+        doc_key=cluster_key, n_boot=n_boot, seed=seed,
+    )
+
+
+def p0_decomposition_metrics(
+    local, far, read, mass, gate_alpha, gate_beta=None, *, o_proj=None, out_gate=None,
+):
+    """Split the correction error along L and perpendicular to L before output projection."""
+    import torch
+    import torch.nn.functional as F
+
+    # Form both components in FP64 before taking differences of their energies.
+    local, far, read = (x.double() for x in (local, far, read))
+    # Native projections are [T,H,D], whereas micro-head gates and reads have a block axis.
+    if read.ndim == 4 and local.ndim == 3:
+        local, far = (x.reshape_as(read) for x in (local, far))
+    if local.ndim == 3 and getattr(gate_alpha, "ndim", 0) == 3 and gate_alpha.size(-1) > 1:
+        blocks = gate_alpha.size(-1)
+        local, far, read = (x.unflatten(-1, (blocks, -1)) for x in (local, far, read))
+    if local.ndim == 4 and out_gate is not None and out_gate.ndim == 3 and out_gate.size(-1) > 1:
+        out_gate = out_gate.reshape_as(local)
+
+    def broadcast(x):
+        x = torch.as_tensor(x, device=local.device, dtype=local.dtype)
+        while x.ndim < local.ndim:
+            x = x.unsqueeze(-1)
+        return x
+
+    alpha = broadcast(gate_alpha)
+    beta = alpha if gate_beta is None else broadcast(gate_beta)
+    mass = broadcast(mass)
+    target, pred = mass * (far - local), beta * read - alpha * local
+    direction = F.normalize(local, dim=-1)
+
+    def along(x):
+        return (x * direction).sum(-1, keepdim=True) * direction
+
+    def project(x):
+        if out_gate is not None:
+            x = x * broadcast(out_gate)
+        if o_proj is None:
+            return x
+        w = o_proj.weight if hasattr(o_proj, "weight") else o_proj
+        return F.linear(x.reshape(-1, w.size(1)).float(), w.float())
+
+    def nmse(x, y):
+        return ((x - y).square().sum() / y.square().sum().clamp_min(1e-12)).item()
+
+    pred_l, target_l = along(pred), along(target)
+    pred_perp = beta * (read - along(read))
+    target_perp = mass * (far - along(far))
+    error = pred - target
+    split_energy = (pred_l - target_l).square().sum() + (pred_perp - target_perp).square().sum()
+    return dict(projected_nmse=nmse(project(pred), project(target)),
+                along_l_nmse=nmse(pred_l, target_l), orthogonal_nmse=nmse(pred_perp, target_perp),
+                content_cosine=F.cosine_similarity(far, read, dim=-1).mean().item(),
+                decomposition_error=(error.square().sum() - split_energy).abs().item())
+
+
+def evaluate_p0_acceptance(
+    report, *, candidate="rwkv384", primary_scale="scale415_fit", ppl_tol=0.005,
+    n_boot=10000, seed=20270104,
+):
+    """Score one family. Input contains rows, qa_rows, id_rows, stability and optional costs.
+
+    Natural rows carry split, domain, doc_id, arm, seed, kl and nll. QA and ID rows carry
+    cluster_id, arm and f1 or correct. Stability includes nonfinite_count and byte accounting.
+    """
+    opts = dict(n_boot=n_boot, seed=seed)
+    natural = defaultdict(list)
+    for r in report.get("rows", report.get("natural_rows", [])):
+        natural[r["split"].split("_")[0].lower()].append(r)
+    controls = ("kv415", primary_scale)
+
+    def paired(rows, ref, metric, *, strata_key="domain"):
+        relevant = [r for r in rows if r["arm"] in (candidate, ref)]
+        if not relevant or any(r.get(metric) is None for r in relevant):
+            return None
+        natural_metric = metric in ("kl", "nll")
+        unit = "doc_id" if natural_metric else "cluster_id"
+        a, b = ({(r.get(strata_key), r[unit]) for r in relevant if r["arm"] == arm}
+                for arm in (candidate, ref))
+        if a != b:
+            return None
+        if natural_metric:
+            return stratified_paired_bootstrap(rows, candidate, ref, metric, **opts)
+        return clustered_paired_bootstrap(
+            relevant, candidate, ref, metric, strata_key=strata_key, **opts,
+        )
+
+    def gate(details):
+        states = {d["status"] for d in details.values()}
+        status = next((s for s in ("fail", "missing", "inconclusive") if s in states), "pass")
+        return dict(status=status if states else "missing", comparisons=details)
+
+    def kl_gate(refs):
+        results = {}
+        for ref in refs:
+            primary = paired(natural["32k"], ref, "kl")
+            long = paired(natural["64k"], ref, "kl")
+            if primary is None or long is None:
+                status = "missing"
+            elif long["diff"] >= 0 or primary["ci95"][0] > 0:
+                status = "fail"
+            elif primary["ci95"][1] >= 0:
+                status = "inconclusive"
+            else:
+                status = "pass"
+            results[ref] = {"status": status, "32k": primary, "64k": long}
+        return gate(results)
+
+    tolerance = math.log(1.0 + ppl_tol)
+    ppl = {}
+    for length in sorted((natural.keys() | {"32k", "64k"}) - {"dev"}):
+        for ref in controls:
+            stats = paired(natural[length], ref, "nll")
+            status = "missing"
+            if stats:
+                upper = stats["ci95"][1]
+                # Account for cancellation in the difference of two document NLLs.
+                at_limit = math.isclose(upper, tolerance, rel_tol=0, abs_tol=math.ulp(1.0))
+                status = "pass" if upper <= tolerance or at_limit else "fail"
+            ppl[f"{length}/{ref}"] = dict(status=status, stats=stats)
+
+    def nonregression(rows, metric, *, strata_key):
+        comparisons = {}
+        for ref in controls:
+            stats = paired(rows, ref, metric, strata_key=strata_key)
+            status = "missing" if stats is None else ("pass" if stats["diff"] >= 0 else "fail")
+            comparisons[ref] = dict(status=status, stats=stats)
+        return gate(comparisons)
+
+    qa = nonregression(report.get("qa_rows", []), "f1", strata_key="task")
+    ids = report.get("id_rows", [])
+    recall = nonregression(ids, "correct", strata_key=None)
+    # Retention is trajectory dependent, so report each arm on its own subsets.
+    recall["by_retention"] = {}
+    for arm in (candidate, *controls):
+        subsets = {}
+        for flag in ("target_retained_any_layer", "target_evicted_all_layers"):
+            hits = [r["correct"] for r in ids if r["arm"] == arm and r.get(flag)]
+            subsets[flag] = dict(n=len(hits), accuracy=float(np.mean(hits)) if hits else None)
+        recall["by_retention"][arm] = subsets
+
+    stability = report.get("stability", {})
+    budget = stability.get("budget_bytes")
+    state = stability.get("state_bytes")
+    over_slots = False
+    if "slot_bytes" in stability:
+        slot_bytes = stability["slot_bytes"]
+        if budget is None:
+            budget = P0_MAX_EXTRA_SLOTS * slot_bytes + stability.get("spare_bytes", 0)
+        over_slots = (
+            stability.get("extra_slots", 0) > P0_MAX_EXTRA_SLOTS
+            or (state is not None and state >= (P0_MAX_EXTRA_SLOTS + 1) * slot_bytes)
+        )
+    bad = stability.get("nonfinite_count")
+    costs = [c if isinstance(c, dict) else vars(c) for c in report.get("costs", [])]
+    if any(c.get("arm") is not None for c in costs):
+        costs = [c for c in costs if c.get("arm") == candidate]
+    wall_seconds = math.fsum(c["wall_seconds"] for c in costs)
+    in_time = wall_seconds <= 1800.0
+    status = "pass"
+    if (bad is not None and bad != 0) or over_slots or not in_time:
+        status = "fail"
+    elif None in (budget, state, bad):
+        status = "missing"
+    elif not 0 <= state <= budget:
+        status = "fail"
+    gates = dict(
+        kl_budget_win=kl_gate(("kv415", "scale415_transfer", "scale415_fit")),
+        kl_vs_kda=kl_gate(("kda384",)), ppl_tolerance=dict(**gate(ppl), threshold=tolerance),
+        qa_f1_nonregression=qa, id_acc_nonregression=recall,
+        stability_and_budget=dict(status=status, nonfinite_count=bad, state_bytes=state,
+                                  budget_bytes=budget, wall_seconds=wall_seconds,
+                                  within_30min_budget=in_time),
+    )
+    return dict(accepted=all(g["status"] == "pass" for g in gates.values()), **gates)
 
 
 def interval(values, seed=20270104):
@@ -548,6 +804,18 @@ def micro_results(path, manifest_path=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--p0"]:
+        import argparse
+
+        parser = argparse.ArgumentParser(description="Evaluate all P0 gates for one model")
+        parser.add_argument("--p0", type=Path, required=True)
+        parser.add_argument("--candidate", default="rwkv384")
+        parser.add_argument("--primary-scale", default="scale415_fit")
+        args = parser.parse_args()
+        verdict = evaluate_p0_acceptance(json.loads(args.p0.read_text()), candidate=args.candidate,
+                                         primary_scale=args.primary_scale)
+        print(json.dumps(verdict, indent=2, allow_nan=False))
+        sys.exit(0)
     paths = [Path(name) for name in sys.argv[1:]]
     for path in paths:
         if path.name in ("drift27.json", "drift27full.json", "drift27gpu.json"):

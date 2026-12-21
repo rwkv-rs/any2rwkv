@@ -318,6 +318,9 @@ class MicroHeadDPLR(nn.Module):
         indep_qk_rank: int = 16,
         dynamic_gate: bool = True,
         gamma_cap: float = 1.0,
+        decoupled_gate: bool = False,
+        zero_read: bool = False,
+        count_free: bool = False,
     ):
         super().__init__()
         if width % blocks != 0:
@@ -332,6 +335,9 @@ class MicroHeadDPLR(nn.Module):
         self.indep_qk_rank = indep_qk_rank
         self.dynamic_gate = dynamic_gate
         self.gamma_cap = gamma_cap
+        self.decoupled_gate = decoupled_gate
+        self.zero_read = zero_read
+        self.count_free = count_free
 
         # Inherited GroupedState base parameters
         self.key = nn.Parameter(torch.randn(groups, width, rank) / math.sqrt(width))
@@ -378,6 +384,12 @@ class MicroHeadDPLR(nn.Module):
             self.rel_q_proj = nn.Parameter(torch.randn(heads, width, 8) / math.sqrt(width))
             self.rel_w = nn.Parameter(torch.zeros(heads, blocks, 15))
 
+        if decoupled_gate:
+            self.beta_ratio = nn.Parameter(self.ratio.detach().clone())
+            self.beta_scale = nn.Parameter(self.gain.clone())
+            if dynamic_gate:
+                self.beta_rel_w = nn.Parameter(torch.zeros_like(self.rel_w))
+
     @classmethod
     def from_grouped_state(cls, src: nn.Module, **kwargs) -> MicroHeadDPLR:
         net = cls(
@@ -390,10 +402,18 @@ class MicroHeadDPLR(nn.Module):
             net.read_bias.copy_(src.read_bias)
             net.control.copy_(src.control)
             net.initial.copy_(src.initial)
-            net.ratio.copy_(src.ratio)
             net.scale.copy_(src.scale)
-            net.gain.copy_(src.gain[:, None].expand(src.heads, net.blocks))
+            # The grouped mass predictor and its calibrated gain assume a log-count prior.
+            if not net.count_free:
+                net.ratio.copy_(src.ratio)
+                net.gain.copy_(src.gain[:, None].expand(src.heads, net.blocks))
+                if net.decoupled_gate:
+                    net.beta_ratio.copy_(net.ratio)
+                    net.beta_scale.copy_(net.gain)
         return net
+
+    def persistent_bytes(self, state_dtype: torch.dtype = torch.float16) -> int:
+        return self.groups * self.blocks * self.rank * self.dv * state_dtype.itemsize
 
     def writes(
         self, key: torch.Tensor, *, dtype: torch.dtype = torch.float32,
@@ -446,8 +466,7 @@ class MicroHeadDPLR(nn.Module):
             # The energy bound needs an upper bound on every decay. The paper's
             # archived runs used a slightly smaller cap for the slowest channels.
             gamma = log_w.max(dim=-1, keepdim=True).values.exp().clamp_max(self.gamma_cap)
-            g2 = gamma * gamma
-            dmax = (((1.0 - g2) * (1.0 - g2 * (1.0 - eta))).clamp_min(0.0).sqrt()) / gamma
+            dmax = self._delta_bound(gamma, eta)
             delta = dmax * z_perp / torch.sqrt(1.0 + z_perp.square().sum(dim=-1, keepdim=True))
 
         return (
@@ -456,6 +475,35 @@ class MicroHeadDPLR(nn.Module):
             log_w.flatten(0, 1),
             None if delta is None else delta.flatten(0, 1),
         )
+
+    @staticmethod
+    def _delta_bound(gamma, eta):
+        g2 = gamma * gamma
+        return ((1.0 - g2) * (1.0 - g2 * (1.0 - eta))).clamp_min(0.0).sqrt() / gamma
+
+    @torch.no_grad()
+    def write_diagnostics(
+        self, key, *, state=None, dtype=torch.float32,
+    ) -> dict[str, float]:
+        _, eta, log_w, delta = self.writes(key, dtype=dtype)
+        gamma = log_w.amax(-1, keepdim=True).exp()
+        dmax = norm = torch.zeros_like(eta)
+        if delta is not None:
+            dmax = self._delta_bound(gamma.clamp_max(self.gamma_cap), eta)
+            norm = delta.norm(dim=-1, keepdim=True)
+        result = dict(
+            gamma_max=gamma.max().item(), eta_mean=eta.mean().item(),
+            dmax_mean=dmax.mean().item(), delta_norm_mean=norm.mean().item(),
+            delta_over_eta_mean=(norm / eta.clamp_min(1e-12)).mean().item(),
+            delta_over_dmax_mean=(norm / dmax.clamp_min(1e-12)).mean().item(),
+        )
+        if state is not None:
+            result.update(
+                state_peak_abs=state.abs().max().item(),
+                state_rms=state.float().square().mean().sqrt().item(),
+                nonfinite_count=(~state.isfinite()).sum().item(),
+            )
+        return result
 
     def reads(self, query: torch.Tensor, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         qf = query.transpose(0, 1).to(dtype)
@@ -482,44 +530,113 @@ class MicroHeadDPLR(nn.Module):
         counts: torch.Tensor,
         read_hbd: torch.Tensor,
         local_hbd: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        readout_mode: str = "learned",
+        linear_scale: float = 0.4,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Return the shared gate, or independent shrinkage and read coefficients."""
+        if readout_mode not in ("learned", "linear", "zero_read"):
+            raise ValueError(f"Unknown readout mode {readout_mode!r}")
+        if self.count_free:
+            counts = torch.ones_like(counts)
         if counts.ndim == 1:
-            base_p = (_mass_features(q, logz, counts) * self.ratio).sum(-1).sigmoid()
-            gate = base_p.unsqueeze(-1) * self.gain[None, :, :]
-            log_c = counts.float().clamp_min(1e-6).log()[:, None, None, None].expand(
-                q.size(0), self.heads, self.blocks, 1,
+            features = _mass_features(q, logz, counts)
+            log_c = counts.float().clamp_min(1e-6).log()[:, None, None].expand(
+                -1, self.heads, self.blocks,
             )
         else:
-            # Per-block effective counts [N, groups, blocks] -> [N, heads, blocks]
             rep = self.heads // self.groups
-            c_hb = counts.float().clamp_min(1e-6).repeat_interleave(rep, dim=1)
-            log_c_hb = c_hb.log()
+            log_c = counts.float().clamp_min(1e-6).repeat_interleave(rep, dim=1).log()
+
+        def probability(ratio):
+            if counts.ndim == 1:
+                return (features * ratio).sum(-1).sigmoid().unsqueeze(-1).expand_as(log_c)
             q_part = (
-                (q.float() * self.ratio[:, : self.width]).sum(-1)
-                + logz.float() * self.ratio[:, -3]
-                + self.ratio[:, -1]
+                (q.float() * ratio[:, : self.width]).sum(-1)
+                + logz.float() * ratio[:, -3]
+                + ratio[:, -1]
             )
-            base_p = (q_part.unsqueeze(-1) + self.ratio[:, -2][None, :, None] * log_c_hb).sigmoid()
-            gate = base_p * self.gain[None, :, :]
-            log_c = log_c_hb.unsqueeze(-1)
-        if not self.dynamic_gate:
-            return gate
-        q_low = (
-            torch.einsum("nhd,hdr->nhr", q.float(), self.rel_q_proj)
-            .unsqueeze(2)
-            .expand(-1, -1, self.blocks, -1)
-        )
-        fn = torch.log1p(read_hbd.norm(dim=-1, keepdim=True))
-        ln = torch.log1p(local_hbd.norm(dim=-1, keepdim=True))
-        dn = torch.log1p((read_hbd - local_hbd).norm(dim=-1, keepdim=True))
-        cos = F.cosine_similarity(read_hbd, local_hbd, dim=-1).unsqueeze(-1)
-        lz = logz.float()[:, :, None, None].expand(-1, -1, self.blocks, 1)
-        lc = torch.tanh(log_c / 10.0)
-        ones = torch.ones_like(fn)
-        x = torch.cat([q_low, fn, ln, dn, cos, lz, lc, ones], dim=-1)
-        delta_logit = (x * self.rel_w[None]).sum(-1)
-        base_logit = torch.logit(gate.clamp(1e-6, 1.0 - 1e-6))
-        return (base_logit + delta_logit).sigmoid()
+            return (q_part.unsqueeze(-1) + ratio[:, -2][None, :, None] * log_c).sigmoid()
+
+        base_p = probability(self.ratio)
+        if readout_mode == "linear":
+            return linear_scale * base_p
+
+        if self.dynamic_gate:
+            q_low = torch.einsum("nhd,hdr->nhr", q.float(), self.rel_q_proj)
+            fn = torch.log1p(read_hbd.norm(dim=-1, keepdim=True))
+            ln = torch.log1p(local_hbd.norm(dim=-1, keepdim=True))
+            dn = torch.log1p((read_hbd - local_hbd).norm(dim=-1, keepdim=True))
+            cos = F.cosine_similarity(read_hbd, local_hbd, dim=-1).unsqueeze(-1)
+            lz = logz.float()[:, :, None, None].expand_as(fn)
+            lc = torch.tanh(log_c.unsqueeze(-1) / 10.0)
+            x = torch.cat([
+                q_low.unsqueeze(2).expand(-1, -1, self.blocks, -1),
+                fn, ln, dn, cos, lz, lc, torch.ones_like(fn),
+            ], dim=-1)
+
+            def adjust(gate, weights):
+                delta_logit = (x * weights[None]).sum(-1)
+                return (torch.logit(gate.clamp(1e-6, 1.0 - 1e-6)) + delta_logit).sigmoid()
+
+        alpha = base_p * self.gain
+        if self.dynamic_gate:
+            alpha = adjust(alpha, self.rel_w)
+        if not self.decoupled_gate:
+            return alpha
+        beta = probability(self.beta_ratio) * self.beta_scale
+        if self.dynamic_gate:
+            beta = adjust(beta, self.beta_rel_w)
+        if self.zero_read or readout_mode == "zero_read":
+            beta = torch.zeros_like(beta)
+        return alpha.clamp(0, 1), beta.clamp(0, 1)
+
+    @staticmethod
+    def intervene_reads(reads, local, read_intervention, permute_reads=None):
+        if read_intervention == "zero":
+            reads = torch.zeros_like(reads)
+        elif read_intervention == "permute":
+            if permute_reads is None or permute_reads.shape != reads.shape:
+                raise ValueError("permute_reads must match [token, head, block, channel]")
+            donor = F.normalize(permute_reads.to(reads), dim=-1)
+            reads = donor * reads.norm(dim=-1, keepdim=True)
+        elif read_intervention == "ortho":
+            dot = (reads * local).sum(-1, keepdim=True)
+            reads = reads - dot / (local.square().sum(-1, keepdim=True) + 1e-12) * local
+        elif read_intervention != "none":
+            raise ValueError(f"Unknown read intervention {read_intervention!r}")
+        return reads
+
+    def blend_reads(
+        self, query, logz, counts, reads, local, *, readout_mode="learned", linear_scale=0.4,
+        read_intervention="none", permute_reads=None, freeze_gate=True, gate_scale=1.0,
+    ):
+        """Blend [token, head, block, channel] reads on a fixed layer input.
+
+        With readout_mode="zero_read", freeze_gate=True computes local shrinkage from
+        the original reads. Setting it to False recomputes the gate with zero reads.
+        Both settings suppress the memory contribution.
+        """
+        def gates(r):
+            if readout_mode == "learned":  # Preserve the five-argument observer interface.
+                return self.effective_gates(query, logz, counts, r, local)
+            return self.effective_gates(
+                query, logz, counts, r, local, readout_mode=readout_mode, linear_scale=linear_scale,
+            )
+
+        if freeze_gate:
+            gate = gates(reads)
+        if readout_mode == "zero_read" or self.zero_read:
+            read_intervention = "zero"
+        reads = self.intervene_reads(reads, local, read_intervention, permute_reads)
+        if not freeze_gate:
+            gate = gates(reads)
+        if isinstance(gate, tuple):
+            alpha, beta = ((g * gate_scale).clamp(0, 1).unsqueeze(-1) for g in gate)
+            return ((1 - alpha) * local + beta * reads).flatten(2)
+        if gate_scale != 1.0:
+            gate = gate * gate_scale
+        return (local + gate.unsqueeze(-1) * (reads - local)).flatten(2)
 
     def parallel_blend(
         self,
@@ -532,6 +649,11 @@ class MicroHeadDPLR(nn.Module):
         chunk: int = 32,
         s_batch: int | None = 32,
         clamp_counts: int | None = None,
+        readout_mode: str = "learned",
+        linear_scale: float = 0.4,
+        read_intervention: str = "none",
+        permute_reads: torch.Tensor | None = None,
+        freeze_gate: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Exact causal full-sequence readout and residual blend."""
         u, eta, log_w, delta = self.writes(key)
@@ -547,29 +669,19 @@ class MicroHeadDPLR(nn.Module):
         counts = torch.arange(1, len(query) + 1, device=u.device)
         if clamp_counts is not None:
             counts = counts.clamp_max(clamp_counts)
-        gate = self.effective_gates(query, logz, counts, reads_hbd, local_hbd)
-        blended = (local_hbd + gate.unsqueeze(-1) * (reads_hbd - local_hbd)).flatten(2)
+        blended = self.blend_reads(
+            query, logz, counts, reads_hbd, local_hbd, readout_mode=readout_mode,
+            linear_scale=linear_scale, read_intervention=read_intervention,
+            permute_reads=permute_reads, freeze_gate=freeze_gate,
+        )
         return blended, state
 
     @torch.no_grad()
-    def sequential_blend(
-        self,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        query: torch.Tensor,
-        logz: torch.Tensor,
-        local: torch.Tensor,
-        *,
-        state_dtype: torch.dtype = torch.float16,
-        clamp_counts: int | None = None,
-        count_mode: str = "raw",
-        gate_scale: float = 1.0,
-        use_triton: bool | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Round the persistent state before every read and subsequent write.
-
-        Use Triton on supported CUDA inputs unless ``use_triton=False`` requests the reference.
-        """
+    def sequential_reads(
+        self, key, value, query, *, state_dtype=torch.float16, count_mode="raw", use_triton=None,
+        initial_state=None, initial_count=None,
+    ):
+        """Return block reads, rounded state and uncapped counts for replay or cached decode."""
         if count_mode not in _COUNT_MODES:
             raise ValueError(f"Unsupported count_mode {count_mode!r}; expected {_COUNT_MODES}")
         u, eta, log_w, delta = self.writes(key)
@@ -582,7 +694,8 @@ class MicroHeadDPLR(nn.Module):
         track_neff = count_mode != "raw"
         n_eff = reads_out.new_empty(length, h_tot) if track_neff else None
         if (
-            use_triton is not False and triton is not None and u.is_cuda and length > 0
+            initial_state is None and initial_count is None
+            and use_triton is not False and triton is not None and u.is_cuda and length > 0
             and state_dtype in (torch.float16, torch.bfloat16, torch.float32)
             and all(0 < d <= 128 and d & (d - 1) == 0 for d in (dk, dv))
             and torch.Tensor.to is _ORIG_TENSOR_TO  # Preserve per-write observers.
@@ -601,7 +714,9 @@ class MicroHeadDPLR(nn.Module):
                 )
         else:
             v_blocks = value.float().unflatten(-1, (self.blocks, dv)).transpose(1, 2).flatten(0, 1)
-            state = torch.zeros(h_tot, dk, dv, dtype=state_dtype, device=u.device)
+            state = initial_state
+            if state is None:
+                state = torch.zeros(h_tot, dk, dv, dtype=state_dtype, device=u.device)
             if track_neff:
                 w_bar = (u.square() * log_w.exp()).sum(dim=-1)  # [h_tot, length]
                 inc = (
@@ -609,7 +724,8 @@ class MicroHeadDPLR(nn.Module):
                     if count_mode == "neff_eta"
                     else torch.ones_like(w_bar)
                 )
-                n_cur = torch.zeros(h_tot, dtype=torch.float32, device=u.device)
+                n_cur = (reads_out.new_zeros(h_tot) if initial_count is None
+                         else initial_count.flatten())
             for t in range(length):
                 w_t = log_w[:, t].exp().unsqueeze(-1)
                 decayed = w_t * state.float()
@@ -628,19 +744,59 @@ class MicroHeadDPLR(nn.Module):
                 if track_neff:
                     n_cur = w_bar[:, t] * n_cur + inc[:, t]
                     n_eff[t] = n_cur
-        local_hbd = local.float().unflatten(-1, (self.blocks, dv))
         if track_neff:
             counts = n_eff.unflatten(1, (self.groups, self.blocks))
-            if count_mode == "neff_unit_groupmean":
-                counts = counts.mean(dim=-1, keepdim=True).expand_as(counts)
         else:
             counts = torch.arange(1, length + 1, device=u.device)
+            if initial_count is not None:
+                counts = counts + initial_count
+        return reads_out, state, counts
+
+    @staticmethod
+    def format_counts(
+        counts: torch.Tensor, *, count_mode: str = "raw", clamp_counts: int | None = None,
+    ) -> torch.Tensor:
+        if count_mode == "neff_unit_groupmean" and counts.ndim == 3:
+            counts = counts.mean(dim=-1, keepdim=True).expand_as(counts)
         if clamp_counts is not None:
             counts = counts.clamp_max(clamp_counts)
-        gate = self.effective_gates(query, logz, counts, reads_out, local_hbd)
-        if gate_scale != 1.0:
-            gate = gate * gate_scale
-        blended = (local_hbd + gate.unsqueeze(-1) * (reads_out - local_hbd)).flatten(2)
+        return counts
+
+    @torch.no_grad()
+    def sequential_blend(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        query: torch.Tensor,
+        logz: torch.Tensor,
+        local: torch.Tensor,
+        *,
+        state_dtype: torch.dtype = torch.float16,
+        clamp_counts: int | None = None,
+        count_mode: str = "raw",
+        gate_scale: float = 1.0,
+        use_triton: bool | None = None,
+        readout_mode: str = "learned",
+        linear_scale: float = 0.4,
+        read_intervention: str = "none",
+        permute_reads: torch.Tensor | None = None,
+        freeze_gate: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Round the persistent state before every read and subsequent write.
+
+        Use Triton on supported CUDA inputs unless ``use_triton=False`` requests the reference.
+        """
+        reads_out, state, counts = self.sequential_reads(
+            key, value, query, state_dtype=state_dtype, count_mode=count_mode,
+            use_triton=use_triton,
+        )
+        local_hbd = local.float().unflatten(-1, (self.blocks, self.dv))
+        counts = self.format_counts(counts, count_mode=count_mode, clamp_counts=clamp_counts)
+        blended = self.blend_reads(
+            query, logz, counts, reads_out, local_hbd, readout_mode=readout_mode,
+            linear_scale=linear_scale, read_intervention=read_intervention,
+            permute_reads=permute_reads, freeze_gate=freeze_gate, gate_scale=gate_scale,
+        )
         return blended, state
 
 
@@ -674,8 +830,7 @@ class LESSPositiveState(nn.Module):
         self.logit_bias = nn.Parameter(torch.full((heads,), -2.0))
 
     def persistent_bytes(self, state_dtype: torch.dtype = torch.float16) -> int:
-        elem = torch.tensor([], dtype=state_dtype).element_size()
-        return self.groups * self.rank * self.width * elem + self.groups * self.rank * 4
+        return self.groups * self.rank * (self.width * state_dtype.itemsize + 4)
 
     def key_features(self, key: torch.Tensor) -> torch.Tensor:
         return F.softplus(key.float() @ self.key_proj + self.key_bias) + 1e-4
