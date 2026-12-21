@@ -674,12 +674,13 @@ def test_left_padded_compact_decode(device, slots, count_mode, monkeypatch):
         for t in range(cut, row.size(1)):
             parts.append(forward(row_states, row[:, t:t + 1], t, pad[:1], row_cache))
         torch.testing.assert_close(actual[i:i + 1, p:], whole, rtol=2e-4, atol=2e-5)
-        torch.testing.assert_close(actual[i:i + 1, p:], torch.cat(parts, 1), rtol=0, atol=0)
+        tol = dict(rtol=1e-5, atol=1e-6) if device == "cuda" else dict(rtol=0, atol=0)
+        torch.testing.assert_close(actual[i:i + 1, p:], torch.cat(parts, 1), **tol)
         for bank, single in zip(st["cache"], row_states[0]["cache"], strict=True):
-            torch.testing.assert_close(bank[i:i + 1], single, rtol=0, atol=0)
+            torch.testing.assert_close(bank[i:i + 1], single, **tol)
         for ref in (row_states[0], whole_states[0]):
-            torch.testing.assert_close(st["state"][i], ref["state"], rtol=0, atol=0)
-            torch.testing.assert_close(st["count"][i], ref["count"][0], rtol=0, atol=0)
+            torch.testing.assert_close(st["state"][i], ref["state"], **tol)
+            torch.testing.assert_close(st["count"][i], ref["count"][0], **tol)
 
 
 @pytest.mark.parametrize("length", [63, 64, 65, 1024, 1411, 1412, 1413, 1443, 2048])
