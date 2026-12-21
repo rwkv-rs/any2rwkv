@@ -384,6 +384,8 @@ def _initial_counts(x, count, batch, heads, count_mode):
 def _dplr_chunk_kernel(chunk, dk, dv, log_space, has_delta=True):
     streams, steps = T.dynamic("streams, steps")
     width = dk + dv
+    # Keep the solve, two triangles and four padded tiles below 96 KiB at 32 x 512.
+    stripe = 64 if chunk <= 16 or width <= 384 else 32
 
     @T.prim_func
     def kernel(
@@ -392,91 +394,108 @@ def _dplr_chunk_kernel(chunk, dk, dv, log_space, has_delta=True):
         Eta: T.Tensor((streams, steps, chunk, 1), "float32"),
         LogW: T.Tensor((streams, steps, chunk, dk), "float32"),
         Delta: T.Tensor((streams if has_delta else 0, steps, chunk, dk), "float32"),
-        K: T.Tensor((streams, steps, dk, chunk), "float32"),
-        A: T.Tensor((streams, steps, dk, chunk), "float32"),
-        Scale: T.Tensor((streams, steps, dk, chunk), "float32"),
+        K: T.Tensor((streams, steps, chunk, dk), "float32"),
+        A: T.Tensor((streams, steps, chunk, dk), "float32"),
+        Scale: T.Tensor((streams, steps, chunk, dk), "float32"),
         P: T.Tensor((streams, steps, chunk, width), "float32"),
-        Affine: T.Tensor((streams, steps, dk, width), "float32"),
     ):
         with T.Kernel(steps, streams, threads=256) as (c, h):
             lower = T.alloc_shared((chunk, chunk), "float32")
             force = T.alloc_shared((chunk, chunk), "float32")
             coeff = T.alloc_shared((chunk, width), "float32")
-            # Store time contiguously for the pairwise dots in both parallel stages.
-            for d in T.Parallel(dk):
-                ell = T.alloc_var("float32", init=0.0)
-                for t in T.serial(chunk):
-                    ell += LogW[h, c, t, d]
-                    key = Eta[h, c, t, 0] * U[h, c, t, d]
-                    a = key + Delta[h, c, t, d] if has_delta else key
-                    inv = 1.0 if log_space else T.exp(-ell)
-                    K[h, c, d, t] = key * inv
-                    A[h, c, d, t] = a * inv
-                    Scale[h, c, d, t] = ell if log_space else T.exp(ell)
-            T.sync_threads()
-            for t, i in T.Parallel(chunk, chunk):
-                if i < t:
-                    erase = T.alloc_var("float32", init=0.0)
-                    write = T.alloc_var("float32", init=0.0)
-                    for d in T.serial(dk):
-                        s = Scale[h, c, d, t]
-                        w = T.exp(s - Scale[h, c, d, i]) if log_space else s
-                        x = U[h, c, t, d] * w
-                        erase += x * A[h, c, d, i]
-                        write += x * K[h, c, d, i]
-                    lower[t, i] = erase
-                    force[t, i] = write
+            bias = T.alloc_fragment((chunk, dv), "float32")
+            # Pad the key stride so lanes reading consecutive time rows hit distinct banks.
+            u = T.alloc_shared((chunk, stripe + 1), "float32")
+            k = T.alloc_shared((chunk, stripe + 1), "float32")
+            a = T.alloc_shared((chunk, stripe + 1), "float32")
+            if log_space:
+                logs = T.alloc_shared((chunk, stripe + 1), "float32")
+            T.clear(lower)
+            T.clear(force)
+            for t, j in T.Parallel(chunk, dv):
+                coeff[t, dk + j] = V[h, c, t, j]
+            for block in T.serial(dk // stripe):
+                for d in T.Parallel(stripe):
+                    col = block * stripe + d
+                    ell = T.alloc_var("float32", init=0.0)
+                    for t in T.unroll(chunk):
+                        ell += LogW[h, c, t, col]
+                        x = U[h, c, t, col]
+                        key = Eta[h, c, t, 0] * x
+                        erase = key + Delta[h, c, t, col] if has_delta else key
+                        e = T.exp(ell)
+                        inv = 1.0 if log_space else T.exp(-ell)
+                        if log_space:
+                            logs[t, d] = ell
+                        coeff[t, col] = x * e
+                        u[t, d] = x if log_space else x * e
+                        k[t, d] = key * inv
+                        a[t, d] = erase * inv
+                        K[h, c, t, col] = key * inv
+                        A[h, c, t, col] = erase * inv
+                        Scale[h, c, t, col] = ell if log_space else e
+                for t, i in T.Parallel(chunk, chunk):
+                    if i < t:
+                        erase_sum = T.alloc_var("float32", init=0.0)
+                        write_sum = T.alloc_var("float32", init=0.0)
+                        for d in T.unroll(stripe):
+                            x = u[t, d]
+                            if log_space:
+                                x = x * T.exp(logs[t, d] - logs[i, d])
+                            erase_sum += x * a[i, d]
+                            write_sum += x * k[i, d]
+                        lower[t, i] += erase_sum
+                        force[t, i] += write_sum
 
-            # Forward substitution is independent across all dk + dv RHS columns.
+            # Replace V with F @ V in the same shared tile before the triangular solve.
+            T.clear(bias)
+            for t, j in T.Parallel(chunk, dv):
+                for i in T.serial(t):
+                    bias[t, j] += force[t, i] * coeff[i, dk + j]
+            T.sync_threads()
+            for t, j in T.Parallel(chunk, dv):
+                coeff[t, dk + j] = bias[t, j]
             for j in T.Parallel(width):
                 for t in T.serial(chunk):
-                    rhs = T.alloc_var("float32", init=0.0)
-                    if j < dk:
-                        s = Scale[h, c, j, t]
-                        rhs = U[h, c, t, j] * (T.exp(s) if log_space else s)
+                    rhs = T.alloc_var("float32")
+                    rhs = coeff[t, j]
                     for i in T.serial(t):
-                        if j >= dk:
-                            rhs += force[t, i] * V[h, c, i, j - dk]
                         rhs -= lower[t, i] * coeff[i, j]
                     coeff[t, j] = rhs
                     P[h, c, t, j] = rhs
-
-            # Concatenate [T_c | B_c] with the same column order as [P_s | P_v].
-            for d, j in T.Parallel(dk, width):
-                end = Scale[h, c, d, chunk - 1]
-                e = T.exp(end) if log_space else end
-                total = T.alloc_var("float32")
-                total = T.if_then_else(d == j, e, 0.0)
-                for i in T.serial(chunk):
-                    w = T.exp(end - Scale[h, c, d, i]) if log_space else e
-                    if j >= dk:
-                        total += w * K[h, c, d, i] * V[h, c, i, j - dk]
-                    total -= w * A[h, c, d, i] * coeff[i, j]
-                Affine[h, c, d, j] = total
 
     return kernel
 
 
 @tilelang.jit
-def _dplr_boundary_kernel(chunk, dk, dv, effective):
+def _dplr_boundary_kernel(chunk, dk, dv, effective, log_space=False):
     streams, steps = T.dynamic("streams, steps")
     columns = 8
     n = streams if effective else 0
 
     @T.prim_func
     def kernel(
-        Affine: T.Tensor((streams, steps, dk, dk + dv), "float32"),
+        K: T.Tensor((streams, steps, chunk, dk), "float32"),
+        A: T.Tensor((streams, steps, chunk, dk), "float32"),
+        Scale: T.Tensor((streams, steps, chunk, dk), "float32"),
+        V: T.Tensor((streams, steps, chunk, dv), "float32"),
+        P: T.Tensor((streams, steps, chunk, dk + dv), "float32"),
         Initial: T.Tensor((streams, dk, dv), "float32"),
         Factors: T.Tensor((n, steps, chunk, 2), "float32"),
         Start: T.Tensor((n,), "float32"),
         Entering: T.Tensor((streams, steps, dk, dv), "float32"),
+        Pred: T.Tensor((streams, steps, chunk, dv), "float32"),
         Final: T.Tensor((streams, dk, dv), "float32"),
         Counts: T.Tensor((n, steps, chunk), "float32"),
     ):
         with T.Kernel(T.ceildiv(dv, columns), streams, threads=128) as (tile, h):
             state = T.alloc_shared((dk, columns), "float32")
-            transition = T.alloc_shared((dk, 33), "float32")
-            nxt = T.alloc_fragment((dk, columns), "float32")
+            ps = T.alloc_shared((chunk, dk + 1), "float32")
+            v = T.alloc_shared((chunk, columns), "float32")
+            pred = T.alloc_shared((chunk, columns), "float32")
+            k = T.alloc_shared((chunk, 64), "float32")
+            a = T.alloc_shared((chunk, 64), "float32")
+            end = T.alloc_shared((dk,), "float32")
             count = T.alloc_var("float32")
             if effective:
                 count = Start[h]
@@ -489,16 +508,37 @@ def _dplr_boundary_kernel(chunk, dk, dv, effective):
                     col = tile * columns + j
                     if col < dv:
                         Entering[h, c, d, col] = state[d, j]
-                        nxt[d, j] = Affine[h, c, d, dk + col]
-                # Load each transition stripe once for all eight value columns.
-                for stripe in T.serial(dk // 32):
-                    for d, i in T.Parallel(dk, 32):
-                        transition[d, i] = Affine[h, c, d, 32 * stripe + i]
-                    for d, j in T.Parallel(dk, columns):
-                        for i in T.unroll(32):
-                            nxt[d, j] += transition[d, i] * state[32 * stripe + i, j]
-                for d, j in T.Parallel(dk, columns):
-                    state[d, j] = nxt[d, j]
+                for t, d in T.Parallel(chunk, dk):
+                    ps[t, d] = P[h, c, t, d]
+                for d in T.Parallel(dk):
+                    end[d] = Scale[h, c, chunk - 1, d]
+                # Apply the WY factors directly. Share P_v + P_s @ state with readout
+                # instead of materializing a dense [dk, dk + dv] affine map per chunk.
+                for t, j in T.Parallel(chunk, columns):
+                    col = tile * columns + j
+                    if col < dv:
+                        v[t, j] = V[h, c, t, col]
+                        p = T.alloc_var("float32")
+                        p = P[h, c, t, dk + col]
+                        for block in T.serial(dk // 32):
+                            for d in T.unroll(32):
+                                p += ps[t, block * 32 + d] * state[block * 32 + d, j]
+                        pred[t, j] = p
+                        Pred[h, c, t, col] = p
+                for block in T.serial(dk // 64):
+                    for t, d in T.Parallel(chunk, 64):
+                        row = block * 64 + d
+                        last = end[row]
+                        w = T.exp(last - Scale[h, c, t, row]) if log_space else last
+                        k[t, d] = K[h, c, t, row] * w
+                        a[t, d] = A[h, c, t, row] * w
+                    for d, j in T.Parallel(64, columns):
+                        row = block * 64 + d
+                        total = T.alloc_var("float32")
+                        total = (T.exp(end[row]) if log_space else end[row]) * state[row, j]
+                        for t in T.unroll(chunk):
+                            total += k[t, d] * v[t, j] - a[t, d] * pred[t, j]
+                        state[row, j] = total
                 if effective:
                     if tile == 0 and T.get_thread_binding() == 0:
                         for t in T.serial(chunk):
@@ -515,51 +555,81 @@ def _dplr_boundary_kernel(chunk, dk, dv, effective):
 @tilelang.jit
 def _dplr_read_kernel(chunk, dk, dv, queries, log_space):
     streams, steps = T.dynamic("streams, steps")
+    columns = min(64, dv)
 
     @T.prim_func
     def kernel(
         R: T.Tensor((streams, steps, chunk, queries, dk), "float32"),
         V: T.Tensor((streams, steps, chunk, dv), "float32"),
-        K: T.Tensor((streams, steps, dk, chunk), "float32"),
-        A: T.Tensor((streams, steps, dk, chunk), "float32"),
-        Scale: T.Tensor((streams, steps, dk, chunk), "float32"),
-        P: T.Tensor((streams, steps, chunk, dk + dv), "float32"),
+        K: T.Tensor((streams, steps, chunk, dk), "float32"),
+        A: T.Tensor((streams, steps, chunk, dk), "float32"),
+        Scale: T.Tensor((streams, steps, chunk, dk), "float32"),
+        Pred: T.Tensor((streams, steps, chunk, dv), "float32"),
         Entering: T.Tensor((streams, steps, dk, dv), "float32"),
         Reads: T.Tensor((streams, steps, chunk, queries, dv), "float32"),
     ):
-        with T.Kernel(steps, streams, threads=256) as (c, h):
-            pred = T.alloc_shared((chunk, dv), "float32")
+        with T.Kernel(steps, streams, T.ceildiv(dv, columns), threads=256) as (c, h, tile):
+            v = T.alloc_shared((chunk, columns), "float32")
+            pred = T.alloc_shared((chunk, columns), "float32")
+            entering = T.alloc_shared((64, columns), "float32")
+            r = T.alloc_shared((chunk, 65), "float32")
+            k = T.alloc_shared((chunk, 65), "float32")
+            a = T.alloc_shared((chunk, 65), "float32")
+            scale = T.alloc_shared((chunk, 65), "float32")
             rk = T.alloc_shared((chunk, chunk), "float32")
             ra = T.alloc_shared((chunk, chunk), "float32")
-            for t, j in T.Parallel(chunk, dv):
-                p = T.alloc_var("float32")
-                p = P[h, c, t, dk + j]
-                for d in T.serial(dk):
-                    p += P[h, c, t, d] * Entering[h, c, d, j]
-                pred[t, j] = p
+            base = T.alloc_fragment((chunk, columns), "float32")
+            for t, j in T.Parallel(chunk, columns):
+                col = tile * columns + j
+                if col < dv:
+                    v[t, j] = V[h, c, t, col]
+                    pred[t, j] = Pred[h, c, t, col]
             for q in T.serial(queries):
-                # The diagonal is included here, unlike the prediction solve.
-                for t, i in T.Parallel(chunk, chunk):
-                    if i <= t:
-                        x = T.alloc_var("float32", init=0.0)
-                        y = T.alloc_var("float32", init=0.0)
-                        for d in T.serial(dk):
-                            s = Scale[h, c, d, t]
-                            w = T.exp(s - Scale[h, c, d, i]) if log_space else s
-                            r = R[h, c, t, q, d] * w
-                            x += r * K[h, c, d, i]
-                            y += r * A[h, c, d, i]
-                        rk[t, i] = x
-                        ra[t, i] = y
-                for t, j in T.Parallel(chunk, dv):
-                    total = T.alloc_var("float32", init=0.0)
-                    for d in T.serial(dk):
-                        s = Scale[h, c, d, t]
-                        w = T.exp(s) if log_space else s
-                        total += R[h, c, t, q, d] * w * Entering[h, c, d, j]
-                    for i in T.serial(t + 1):
-                        total += rk[t, i] * V[h, c, i, j] - ra[t, i] * pred[i, j]
-                    Reads[h, c, t, q, j] = total
+                T.clear(base)
+                T.clear(rk)
+                T.clear(ra)
+                for block in T.serial(dk // 64):
+                    # All queries share the same resident tile at rank 64.
+                    if dk > 64 or q == 0:
+                        for d, j in T.Parallel(64, columns):
+                            col = tile * columns + j
+                            if col < dv:
+                                entering[d, j] = Entering[h, c, block * 64 + d, col]
+                        for t, d in T.Parallel(chunk, 64):
+                            row = block * 64 + d
+                            k[t, d] = K[h, c, t, row]
+                            a[t, d] = A[h, c, t, row]
+                            scale[t, d] = Scale[h, c, t, row]
+                    for t, d in T.Parallel(chunk, 64):
+                        x = R[h, c, t, q, block * 64 + d]
+                        r[t, d] = x if log_space else x * scale[t, d]
+                    # Inclusive of the current write, unlike the prediction solve.
+                    for t, i in T.Parallel(chunk, chunk):
+                        if i <= t:
+                            x = T.alloc_var("float32", init=0.0)
+                            y = T.alloc_var("float32", init=0.0)
+                            for d in T.unroll(64):
+                                z = r[t, d]
+                                if log_space:
+                                    z = z * T.exp(scale[t, d] - scale[i, d])
+                                x += z * k[i, d]
+                                y += z * a[i, d]
+                            rk[t, i] += x
+                            ra[t, i] += y
+                    if log_space:
+                        for t, d in T.Parallel(chunk, 64):
+                            r[t, d] *= T.exp(scale[t, d])
+                    for t, j in T.Parallel(chunk, columns):
+                        for d in T.unroll(64):
+                            base[t, j] += r[t, d] * entering[d, j]
+                for t, j in T.Parallel(chunk, columns):
+                    col = tile * columns + j
+                    if col < dv:
+                        total = T.alloc_var("float32")
+                        total = base[t, j]
+                        for i in T.serial(t + 1):
+                            total += rk[t, i] * v[i, j] - ra[t, i] * pred[i, j]
+                        Reads[h, c, t, q, col] = total
 
     return kernel
 
@@ -568,11 +638,7 @@ def _tile_wy_reads(u, v, eta, lw, delta, r, state, log_space, factors, start):
     streams, steps, chunk, dk = u.shape
     queries, dv = r.size(-2), v.size(-1)
     p = u.new_empty(streams, steps, chunk, dk + dv)
-    k, a, scale = u.new_empty(3, streams, steps, dk, chunk).unbind()
-    affine = u.new_empty(streams, steps, dk, dk + dv)
-    entering = u.new_empty(streams, steps, dk, dv)
-    final = u.new_empty(streams, dk, dv)
-    out = u.new_empty(streams, steps, chunk, queries, dv)
+    k, a, scale = u.new_empty(3, *u.shape).unbind()
     effective = factors is not None
     if not effective:
         factors = u.new_empty(0, steps, chunk, 2)
@@ -583,17 +649,21 @@ def _tile_wy_reads(u, v, eta, lw, delta, r, state, log_space, factors, start):
         _dplr_chunk_kernel(chunk, dk, dv, log_space, delta is not None)(
             u.contiguous(), v, eta.contiguous(), lw.contiguous(),
             u.new_empty(0, steps, chunk, dk) if delta is None else delta.contiguous(),
-            k, a, scale, p, affine,
+            k, a, scale, p,
         )
-        _dplr_boundary_kernel(chunk, dk, dv, effective)(
-            affine, state.contiguous(), factors, start.flatten().contiguous(),
-            entering, final, counts,
+        pred = u.new_empty(v.shape)
+        entering = u.new_empty(streams, steps, dk, dv)
+        final = u.new_empty(streams, dk, dv)
+        _dplr_boundary_kernel(chunk, dk, dv, effective, log_space)(
+            k, a, scale, v, p, state.contiguous(), factors, start.flatten().contiguous(),
+            entering, pred, final, counts,
         )
+        del p
+        out = u.new_empty(streams, steps, chunk, queries, dv)
         _dplr_read_kernel(chunk, dk, dv, queries, log_space)(
-            r.contiguous(), v, k, a, scale, p, entering, out,
+            r.contiguous(), v, k, a, scale, pred, entering, out,
         )
     return out, final, counts.flatten(1)
-
 
 
 def _wy_reads(u, v, k, a, scale, r, state, log_space):
@@ -631,14 +701,15 @@ def _wy_reads(u, v, k, a, scale, r, state, log_space):
             upper=False, unitriangular=True,
         )
         ps, pv = solved.split((dk, vs.size(-1)), -1)
-        transition = torch.diag_embed(e[:, :, -1]) - a_end.mT @ ps
-        bias = k_end.mT @ vs - a_end.mT @ pv
-        entering = []
+        entering, predictions = [], []
         for i in range(us.size(1)):
             entering.append(state)
-            state = torch.baddbmm(bias[:, i], transition[:, i], state)
+            p = torch.baddbmm(pv[:, i], ps[:, i], state)
+            predictions.append(p)
+            state = (e[:, i, -1, :, None] * state + k_end[:, i].mT @ vs[:, i]
+                     - a_end[:, i].mT @ p)
         initial = torch.stack(entering, dim=1)
-        pred = pv + ps @ initial
+        pred = torch.stack(predictions, dim=1)
         out = r_bar.flatten(2, 3) @ initial + rk.flatten(2, 3) @ vs - ra.flatten(2, 3) @ pred
         outputs.append(out.unflatten(2, (chunk, -1)))
     return torch.cat(outputs, 1), state
@@ -1063,7 +1134,7 @@ class MicroHeadDPLR(nn.Module):
 
     @torch.no_grad()
     def prepare_decode_cache(self):
-        """Pack frozen FP32 GEMVs once per model, outside the checkpoint and request cache."""
+        """Pack frozen FP32 projections for prefill and decode outside the checkpoint."""
         if self._decode_cache is not None:
             return self._decode_cache
 
@@ -1104,7 +1175,7 @@ class MicroHeadDPLR(nn.Module):
         )
         return self._decode_cache
 
-    def _folded_projections(self, key, q, cache):
+    def _folded_projections(self, key, q, cache, *, log_decay=False):
         projected = torch.einsum("bgd,gmdk->bgmk", key.float(), cache.key_weight) + cache.key_bias
         key, dw, *direction = projected[..., :-2].split(self.rank, -1)
         u = F.normalize(key, dim=-1)
@@ -1114,7 +1185,7 @@ class MicroHeadDPLR(nn.Module):
         delta = self._erase_delta(direction[0], u, lw, eta) if direction else None
         query = torch.einsum("bhd,hmdk->bhmk", q.float(), cache.query_weight) + cache.query_bias
         r = F.normalize(query, dim=-1) * self.scale.float()[None, :, None, None]
-        return u, eta, lw.exp(), delta, r
+        return u, eta, lw if log_decay else lw.exp(), delta, r
 
     @torch.no_grad()
     def decode_step_fast(
@@ -1642,14 +1713,21 @@ class MicroHeadDPLR(nn.Module):
 
     @torch.no_grad()
     def chunk_prefill_reads(
-        self, key, value, query, *, chunk=32, state_dtype=torch.float16, count_mode="raw",
+        self, key, value, query, *, chunk=None, state_dtype=torch.float16, count_mode="raw",
         initial_state=None, initial_count=None, valid=None, use_kernel=None,
     ):
         """Inclusive WY reads with the same layouts and uncapped counts as sequential_reads.
 
         Carry FP32 (FP64 for double storage) through all chunks. Only the returned
         state is rounded. Pass state_dtype=float32 between consecutive prompt slabs.
+        Prefer 32 tokens, shortening to 16 when that enables factored decay.
         """
+        # The logit clamp bounds -log(w) independently of the multiscale initialization.
+        # Limit both prefix factors to exp(+/-12), without synchronizing on tensor data.
+        max_decay = (math.log1p(math.exp(self.w_logit_max))
+                     if self.w_logit_max <= 0.5 else math.inf)
+        if chunk is None:
+            chunk = 16 if 16 * max_decay <= 12 < 32 * max_decay else 32
         if chunk < 1:
             raise ValueError("chunk must be positive")
         batched = key.ndim == 4
@@ -1672,14 +1750,24 @@ class MicroHeadDPLR(nn.Module):
         if batched:
             key = key.transpose(0, 1).flatten(1, 2)
             query = query.flatten(0, 1)
-        u, eta, lw, delta = self.writes(_pad_rows(key, 1), dtype=dtype)
-        r = self.reads(_pad_rows(query), dtype=dtype)
+        folded = (not self.training and dtype == torch.float32
+                  and self.mode in ("kda", "ortho_dplr", "dir_dplr"))
+        if folded:
+            u, eta, lw, delta, r = self._folded_projections(
+                key.transpose(0, 1), query, self.prepare_decode_cache(), log_decay=True,
+            )
+            r = r.unflatten(1, (groups, -1)).permute(1, 3, 0, 2, 4)
+        else:
+            u, eta, lw, delta = self.writes(_pad_rows(key, 1), dtype=dtype)
+            r = self.reads(_pad_rows(query), dtype=dtype)
         start = _initial_counts(u, initial_count, batch, heads, count_mode)
         state = (u.new_zeros(streams, dk, dv) if initial_state is None else
                  initial_state.reshape(streams, dk, dv).to(dtype))
         tokens = batch * length
 
         def by_stream(x):
+            if folded:
+                return x.unflatten(0, (batch, length)).permute(0, 2, 3, 1, 4).flatten(0, 2)
             return x[:, :tokens].unflatten(1, (batch, length)).transpose(0, 1).flatten(0, 1)
 
         u, eta, lw = map(by_stream, (u, eta, lw))
@@ -1714,11 +1802,9 @@ class MicroHeadDPLR(nn.Module):
         u, eta, lw, v, r = map(chunks, (u, eta, lw, v.to(dtype), r))
         if delta is not None:
             delta = chunks(delta)
-        # Factor K and A only when the inverse prefix is well conditioned.
-        log_space = self.multiscale_decay or chunk * math.log1p(math.exp(self.w_logit_max)) > 16
-        shared_bytes = 4 * chunk * (2 * chunk + dk + dv)
+        log_space = chunk * max_decay > 12
         if (use_kernel is not False and u.is_cuda and dtype == torch.float32
-                and dk in (64, 128, 256) and shared_bytes <= 96 * 1024):
+                and dk in (64, 128, 256) and chunk <= 32 and dv <= 256):
             factors = None if raw else chunks(torch.stack((mass, inc), -1))
             out, state, effective = _tile_wy_reads(
                 u, v, eta, lw, delta, r, state, log_space, factors, start,

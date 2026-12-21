@@ -211,12 +211,6 @@ def test_tilelang_cuda_lowering():
             (base._accumulate_window, (1024, 4)),
             (base._eviction_trace, (2, 1024, 415, 64)),
             (longbench._decode_logz_kernel, (1443,)),
-            (micro_dplr._dplr_chunk_kernel, (32, 64, 64, False)),
-            (micro_dplr._dplr_chunk_kernel, (32, 256, 128, True, False)),
-            (micro_dplr._dplr_boundary_kernel, (32, 64, 64, False)),
-            (micro_dplr._dplr_boundary_kernel, (32, 256, 128, True)),
-            (micro_dplr._dplr_read_kernel, (32, 64, 64, 4, False)),
-            (micro_dplr._dplr_read_kernel, (32, 128, 32, 2, True)),
             (micro_dplr._decode_writes_kernel, (2, 4, 256, 64, "bfloat16", "dir_dplr", 0., 1.)),
             (micro_dplr._decode_writes_kernel, (2, 2, 64, 128, "float32", "ortho_dplr", -3., 1.)),
             (micro_dplr._decode_writes_kernel, (2, 2, 64, 256, "float32", "kda", -3., 1.)),
@@ -235,6 +229,20 @@ def test_tilelang_cuda_lowering():
                                            "float16", True, "raw", True)),
             (micro_dplr._recurrent_kernel, (2, 4, 4, 64, 64, "bfloat16", "float16",
                                            "float16", True, "neff_unit", True)),
+        ]:
+            assert tilelang.lower(fn.get_tir(*args), target=target).kernel_source
+
+
+@pytest.mark.parametrize("chunk", [16, 32])
+@pytest.mark.parametrize("dk,dv,queries", [(64, 64, 4), (128, 32, 2), (256, 256, 4)])
+@pytest.mark.parametrize("log_space", [False, True])
+def test_tilelang_prefill_lowering(chunk, dk, dv, queries, log_space):
+    target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_120"})
+    with target:
+        for fn, args in [
+            (micro_dplr._dplr_chunk_kernel, (chunk, dk, dv, log_space, dk != 256)),
+            (micro_dplr._dplr_boundary_kernel, (chunk, dk, dv, dk != 64, log_space)),
+            (micro_dplr._dplr_read_kernel, (chunk, dk, dv, queries, log_space)),
         ]:
             assert tilelang.lower(fn.get_tir(*args), target=target).kernel_source
 
@@ -366,21 +374,57 @@ def test_chunk_prefill_fp64(mode, rank, multiscale, count_mode):
         assert torch.equal(counts, count[:, None] + valid.cumsum(1))
 
 
-@pytest.mark.parametrize("length,chunk,multiscale", [(0, 32, False), (73, 32, False),
-                                                     (165, 160, True)])
+@pytest.mark.parametrize("saturate", [False, True])
 @torch.no_grad()
-def test_chunk_prefill_fp32_carry(length, chunk, multiscale):
+def test_chunk_prefill_multiscale_factored(saturate):
     torch.manual_seed(318)
-    net = _serving_net("dir_dplr", 64, multiscale_decay=multiscale,
-                       w_logit_max=0.0 if multiscale else -3.0)
-    if multiscale:
+    net = _serving_net("dir_dplr", 64, multiscale_decay=True, w_logit_max=0.0)
+    if saturate:
+        net.w_bias.fill_(20)  # w = 0.5 throughout the first two complete chunks.
+    batch, length = 2, 257
+    k, v = torch.randn(2, batch, 2, length, 64)
+    q = torch.randn(batch, length, 4, 64)
+    state = torch.randn(batch, 4, 64, 32) * 0.1
+    valid = torch.rand(batch, length) > 0.2
+    valid[:, :32] = True
+    opts = dict(initial_state=state, initial_count=7, valid=valid, use_kernel=False)
+    ref = net.sequential_reads(k, v, q, compute_dtype=torch.float64,
+                               state_dtype=torch.float64, **opts)
+    for dtype, tol in [(torch.float32, 1e-5), (torch.float64, 1e-11)]:
+        with (
+            patch.object(micro_dplr, "_wy_reads", wraps=micro_dplr._wy_reads) as wy,
+            patch.object(net, "writes", wraps=net.writes) as writes,
+            patch.object(net, "reads", wraps=net.reads) as reads,
+        ):
+            result = net.chunk_prefill_reads(k, v, q, state_dtype=dtype, **opts)
+        assert wy.call_args.args[0].size(2) == 16
+        assert wy.call_args.args[-1] is False
+        assert writes.call_count == reads.call_count == int(dtype == torch.float64)
+        for actual, expected in zip(result, ref, strict=True):
+            assert (actual - expected).abs().max().item() < tol
+
+
+@pytest.mark.parametrize("length,chunk,w_logit_max,log_space", [
+    (0, 32, -3.0, False), (73, 32, -3.0, False), (73, 32, 0.0, True),
+    (73, 8, 1.0, True), (165, 160, 0.0, True),
+])
+@torch.no_grad()
+def test_chunk_prefill_fp32_carry(length, chunk, w_logit_max, log_space):
+    torch.manual_seed(318)
+    net = _serving_net("dir_dplr", 64, multiscale_decay=w_logit_max >= 0,
+                       w_logit_max=w_logit_max)
+    if w_logit_max >= 0:
         net.w_bias.fill_(20)  # exp(-160 * log(2)) underflows in FP32.
     k, v = torch.randn(2, 2, length, 64)
     q = torch.randn(length, 4, 64)
     state = torch.randn(4, 64, 32) * 0.1
     opts = dict(initial_state=state, initial_count=9, use_kernel=False)
     ref = net.sequential_reads(k, v, q, state_dtype=torch.float32, **opts)
-    out, final, counts = net.chunk_prefill_reads(k, v, q, chunk=chunk, **opts)
+    with patch.object(micro_dplr, "_wy_reads", wraps=micro_dplr._wy_reads) as wy:
+        out, final, counts = net.chunk_prefill_reads(k, v, q, chunk=chunk, **opts)
+    if length:
+        assert wy.call_args.args[0].size(2) == chunk
+        assert wy.call_args.args[-1] is log_space
     torch.testing.assert_close(out, ref[0], rtol=3e-4, atol=3e-5)
     assert final.dtype == torch.float16
     torch.testing.assert_close(final.float(), ref[1], rtol=6e-4, atol=3e-6)
@@ -566,7 +610,7 @@ def test_tilelang_rounded_reads_and_writeback_observer(length, dtype):
 
 @requires_cuda
 @pytest.mark.parametrize("mode,rank,count_mode", [
-    ("ortho_dplr", 64, "raw"), ("dir_dplr", 128, "neff_eta"),
+    ("ortho_dplr", 64, "raw"), ("dir_dplr", 64, "neff_eta"), ("dir_dplr", 128, "neff_eta"),
     ("kda", 256, "neff_unit"), ("ortho_dplr", 64, "neff_unit_groupmean"),
 ])
 @torch.no_grad()
@@ -585,7 +629,8 @@ def test_tilelang_chunk_prefill(mode, rank, count_mode):
                 state_dtype=torch.float32, valid=valid)
     ref = net.sequential_reads(k, v, q, **opts, use_kernel=False)
     with patch.object(micro_dplr, "_dplr_read_kernel", wraps=micro_dplr._dplr_read_kernel) as read:
-        result = net.chunk_prefill_reads(k, v, q, **opts, use_kernel=True)
+        chunk = 32 if count_mode == "neff_unit_groupmean" else None
+        result = net.chunk_prefill_reads(k, v, q, **opts, chunk=chunk, use_kernel=True)
         read.assert_called_once()
     for actual, expected in zip(result, ref, strict=True):
         torch.testing.assert_close(actual, expected, rtol=3e-4, atol=3e-5)
