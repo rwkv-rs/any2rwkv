@@ -1,6 +1,7 @@
 """KV-group shared micro-head orthogonal-erase DPLR and byte-matched LESS positive baselines."""
 
 import math
+from typing import NamedTuple
 
 import tilelang
 import tilelang.language as T
@@ -246,7 +247,7 @@ def _key_dot(vector, matrix):
     compile_flags=["--fmad=false"],
 )
 def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
-                      initial_dtype, has_delta, count_mode, masked=False):
+                      initial_dtype, has_delta, count_mode, masked=False, decode=False):
     batch, length, rows = T.dynamic("batch, length, rows")
     heads = groups * blocks
     # A lane computes four contiguous keys of the CUDA batched GEMV. At dk=256
@@ -295,7 +296,7 @@ def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
                     state[p, j] = T.cast(Initial[b, h, k, col], "float32")
                 else:
                     state[p, j] = 0.0
-            for t in T.serial(length):
+            for t in T.serial(1 if decode else length):
                 row = b * length + t
                 eta = Eta[h, row]
                 if masked:
@@ -309,7 +310,7 @@ def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
                     for j in T.unroll(4):
                         k = (p * lanes + lane) * 4 + j
                         u[p, j] = U[h, row, k]
-                        w = T.exp(LogW[h, row, k])
+                        w = LogW[h, row, k] if decode else T.exp(LogW[h, row, k])
                         if masked:
                             w = T.if_then_else(Valid[b, t], w, 1.0)
                         state[p, j] *= w
@@ -369,6 +370,281 @@ def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
     return kernel
 
 
+def _initial_counts(x, count, batch, heads, count_mode):
+    if count_mode not in _COUNT_MODES:
+        raise ValueError(f"Unsupported count_mode {count_mode!r}; expected {_COUNT_MODES}")
+    width = 1 if count_mode == "raw" else heads
+    dtype = torch.long if count_mode == "raw" else x.dtype
+    if count is None:
+        return x.new_zeros(batch, width, dtype=dtype)
+    return torch.as_tensor(count, device=x.device, dtype=dtype).reshape(-1, width).expand(batch, -1)
+
+
+@tilelang.jit
+def _dplr_chunk_kernel(chunk, dk, dv, log_space, has_delta=True):
+    streams, steps = T.dynamic("streams, steps")
+    width = dk + dv
+
+    @T.prim_func
+    def kernel(
+        U: T.Tensor((streams, steps, chunk, dk), "float32"),
+        V: T.Tensor((streams, steps, chunk, dv), "float32"),
+        Eta: T.Tensor((streams, steps, chunk, 1), "float32"),
+        LogW: T.Tensor((streams, steps, chunk, dk), "float32"),
+        Delta: T.Tensor((streams if has_delta else 0, steps, chunk, dk), "float32"),
+        K: T.Tensor((streams, steps, dk, chunk), "float32"),
+        A: T.Tensor((streams, steps, dk, chunk), "float32"),
+        Scale: T.Tensor((streams, steps, dk, chunk), "float32"),
+        P: T.Tensor((streams, steps, chunk, width), "float32"),
+        Affine: T.Tensor((streams, steps, dk, width), "float32"),
+    ):
+        with T.Kernel(steps, streams, threads=256) as (c, h):
+            lower = T.alloc_shared((chunk, chunk), "float32")
+            force = T.alloc_shared((chunk, chunk), "float32")
+            coeff = T.alloc_shared((chunk, width), "float32")
+            # Store time contiguously for the pairwise dots in both parallel stages.
+            for d in T.Parallel(dk):
+                ell = T.alloc_var("float32", init=0.0)
+                for t in T.serial(chunk):
+                    ell += LogW[h, c, t, d]
+                    key = Eta[h, c, t, 0] * U[h, c, t, d]
+                    a = key + Delta[h, c, t, d] if has_delta else key
+                    inv = 1.0 if log_space else T.exp(-ell)
+                    K[h, c, d, t] = key * inv
+                    A[h, c, d, t] = a * inv
+                    Scale[h, c, d, t] = ell if log_space else T.exp(ell)
+            T.sync_threads()
+            for t, i in T.Parallel(chunk, chunk):
+                if i < t:
+                    erase = T.alloc_var("float32", init=0.0)
+                    write = T.alloc_var("float32", init=0.0)
+                    for d in T.serial(dk):
+                        s = Scale[h, c, d, t]
+                        w = T.exp(s - Scale[h, c, d, i]) if log_space else s
+                        x = U[h, c, t, d] * w
+                        erase += x * A[h, c, d, i]
+                        write += x * K[h, c, d, i]
+                    lower[t, i] = erase
+                    force[t, i] = write
+
+            # Forward substitution is independent across all dk + dv RHS columns.
+            for j in T.Parallel(width):
+                for t in T.serial(chunk):
+                    rhs = T.alloc_var("float32", init=0.0)
+                    if j < dk:
+                        s = Scale[h, c, j, t]
+                        rhs = U[h, c, t, j] * (T.exp(s) if log_space else s)
+                    for i in T.serial(t):
+                        if j >= dk:
+                            rhs += force[t, i] * V[h, c, i, j - dk]
+                        rhs -= lower[t, i] * coeff[i, j]
+                    coeff[t, j] = rhs
+                    P[h, c, t, j] = rhs
+
+            # Concatenate [T_c | B_c] with the same column order as [P_s | P_v].
+            for d, j in T.Parallel(dk, width):
+                end = Scale[h, c, d, chunk - 1]
+                e = T.exp(end) if log_space else end
+                total = T.alloc_var("float32")
+                total = T.if_then_else(d == j, e, 0.0)
+                for i in T.serial(chunk):
+                    w = T.exp(end - Scale[h, c, d, i]) if log_space else e
+                    if j >= dk:
+                        total += w * K[h, c, d, i] * V[h, c, i, j - dk]
+                    total -= w * A[h, c, d, i] * coeff[i, j]
+                Affine[h, c, d, j] = total
+
+    return kernel
+
+
+@tilelang.jit
+def _dplr_boundary_kernel(chunk, dk, dv, effective):
+    streams, steps = T.dynamic("streams, steps")
+    columns = 8
+    n = streams if effective else 0
+
+    @T.prim_func
+    def kernel(
+        Affine: T.Tensor((streams, steps, dk, dk + dv), "float32"),
+        Initial: T.Tensor((streams, dk, dv), "float32"),
+        Factors: T.Tensor((n, steps, chunk, 2), "float32"),
+        Start: T.Tensor((n,), "float32"),
+        Entering: T.Tensor((streams, steps, dk, dv), "float32"),
+        Final: T.Tensor((streams, dk, dv), "float32"),
+        Counts: T.Tensor((n, steps, chunk), "float32"),
+    ):
+        with T.Kernel(T.ceildiv(dv, columns), streams, threads=128) as (tile, h):
+            state = T.alloc_shared((dk, columns), "float32")
+            transition = T.alloc_shared((dk, 33), "float32")
+            nxt = T.alloc_fragment((dk, columns), "float32")
+            count = T.alloc_var("float32")
+            if effective:
+                count = Start[h]
+            for d, j in T.Parallel(dk, columns):
+                col = tile * columns + j
+                if col < dv:
+                    state[d, j] = Initial[h, d, col]
+            for c in T.serial(steps):
+                for d, j in T.Parallel(dk, columns):
+                    col = tile * columns + j
+                    if col < dv:
+                        Entering[h, c, d, col] = state[d, j]
+                        nxt[d, j] = Affine[h, c, d, dk + col]
+                # Load each transition stripe once for all eight value columns.
+                for stripe in T.serial(dk // 32):
+                    for d, i in T.Parallel(dk, 32):
+                        transition[d, i] = Affine[h, c, d, 32 * stripe + i]
+                    for d, j in T.Parallel(dk, columns):
+                        for i in T.unroll(32):
+                            nxt[d, j] += transition[d, i] * state[32 * stripe + i, j]
+                for d, j in T.Parallel(dk, columns):
+                    state[d, j] = nxt[d, j]
+                if effective:
+                    if tile == 0 and T.get_thread_binding() == 0:
+                        for t in T.serial(chunk):
+                            count = count * Factors[h, c, t, 0] + Factors[h, c, t, 1]
+                            Counts[h, c, t] = count
+            for d, j in T.Parallel(dk, columns):
+                col = tile * columns + j
+                if col < dv:
+                    Final[h, d, col] = state[d, j]
+
+    return kernel
+
+
+@tilelang.jit
+def _dplr_read_kernel(chunk, dk, dv, queries, log_space):
+    streams, steps = T.dynamic("streams, steps")
+
+    @T.prim_func
+    def kernel(
+        R: T.Tensor((streams, steps, chunk, queries, dk), "float32"),
+        V: T.Tensor((streams, steps, chunk, dv), "float32"),
+        K: T.Tensor((streams, steps, dk, chunk), "float32"),
+        A: T.Tensor((streams, steps, dk, chunk), "float32"),
+        Scale: T.Tensor((streams, steps, dk, chunk), "float32"),
+        P: T.Tensor((streams, steps, chunk, dk + dv), "float32"),
+        Entering: T.Tensor((streams, steps, dk, dv), "float32"),
+        Reads: T.Tensor((streams, steps, chunk, queries, dv), "float32"),
+    ):
+        with T.Kernel(steps, streams, threads=256) as (c, h):
+            pred = T.alloc_shared((chunk, dv), "float32")
+            rk = T.alloc_shared((chunk, chunk), "float32")
+            ra = T.alloc_shared((chunk, chunk), "float32")
+            for t, j in T.Parallel(chunk, dv):
+                p = T.alloc_var("float32")
+                p = P[h, c, t, dk + j]
+                for d in T.serial(dk):
+                    p += P[h, c, t, d] * Entering[h, c, d, j]
+                pred[t, j] = p
+            for q in T.serial(queries):
+                # The diagonal is included here, unlike the prediction solve.
+                for t, i in T.Parallel(chunk, chunk):
+                    if i <= t:
+                        x = T.alloc_var("float32", init=0.0)
+                        y = T.alloc_var("float32", init=0.0)
+                        for d in T.serial(dk):
+                            s = Scale[h, c, d, t]
+                            w = T.exp(s - Scale[h, c, d, i]) if log_space else s
+                            r = R[h, c, t, q, d] * w
+                            x += r * K[h, c, d, i]
+                            y += r * A[h, c, d, i]
+                        rk[t, i] = x
+                        ra[t, i] = y
+                for t, j in T.Parallel(chunk, dv):
+                    total = T.alloc_var("float32", init=0.0)
+                    for d in T.serial(dk):
+                        s = Scale[h, c, d, t]
+                        w = T.exp(s) if log_space else s
+                        total += R[h, c, t, q, d] * w * Entering[h, c, d, j]
+                    for i in T.serial(t + 1):
+                        total += rk[t, i] * V[h, c, i, j] - ra[t, i] * pred[i, j]
+                    Reads[h, c, t, q, j] = total
+
+    return kernel
+
+
+def _tile_wy_reads(u, v, eta, lw, delta, r, state, log_space, factors, start):
+    streams, steps, chunk, dk = u.shape
+    queries, dv = r.size(-2), v.size(-1)
+    p = u.new_empty(streams, steps, chunk, dk + dv)
+    k, a, scale = u.new_empty(3, streams, steps, dk, chunk).unbind()
+    affine = u.new_empty(streams, steps, dk, dk + dv)
+    entering = u.new_empty(streams, steps, dk, dv)
+    final = u.new_empty(streams, dk, dv)
+    out = u.new_empty(streams, steps, chunk, queries, dv)
+    effective = factors is not None
+    if not effective:
+        factors = u.new_empty(0, steps, chunk, 2)
+        start = u.new_empty(0)
+    counts = u.new_empty(factors.size(0), steps, chunk)
+    v = v.contiguous()
+    with torch.cuda.device(u.device):
+        _dplr_chunk_kernel(chunk, dk, dv, log_space, delta is not None)(
+            u.contiguous(), v, eta.contiguous(), lw.contiguous(),
+            u.new_empty(0, steps, chunk, dk) if delta is None else delta.contiguous(),
+            k, a, scale, p, affine,
+        )
+        _dplr_boundary_kernel(chunk, dk, dv, effective)(
+            affine, state.contiguous(), factors, start.flatten().contiguous(),
+            entering, final, counts,
+        )
+        _dplr_read_kernel(chunk, dk, dv, queries, log_space)(
+            r.contiguous(), v, k, a, scale, p, entering, out,
+        )
+    return out, final, counts.flatten(1)
+
+
+
+def _wy_reads(u, v, k, a, scale, r, state, log_space):
+    """Solve (I + L)[P_s, P_v] = [U_bar, F V] in bounded batches of chunks."""
+    streams, steps, chunk, dk = u.shape
+    causal = torch.ones(chunk, chunk, device=u.device, dtype=torch.bool).tril()
+    outputs = []
+    # Bound the temporary pairwise log differences for aggressive decay.
+    span = max(1, (1 << 22) // (streams * chunk * chunk * dk)) if log_space else 32
+    for lo in range(0, steps, span):
+        us, vs, ks, erase, s, rs = (x[:, lo:lo + span] for x in (u, v, k, a, scale, r))
+        e = s.exp() if log_space else s
+        u_bar = us * e
+        r_bar = rs * e.unsqueeze(-2)
+        if log_space:
+            # Never invert a possibly underflowed prefix. Mask the upper triangle
+            # before exponentiation so future writes cannot produce inf * 0.
+            diff = s.unsqueeze(3) - s.unsqueeze(2)
+            decay = diff.masked_fill_(~causal[..., None], -torch.inf).exp_()
+            a_pair, k_pair = erase.unsqueeze(2) * decay, ks.unsqueeze(2) * decay
+            lower = (us.unsqueeze(3) * a_pair).sum(-1)
+            force = (us.unsqueeze(3) * k_pair).sum(-1)
+            ra, rk = rs @ a_pair.mT, rs @ k_pair.mT
+            a_end, k_end = a_pair[:, :, -1], k_pair[:, :, -1]
+        else:
+            lower, force = u_bar @ erase.mT, u_bar @ ks.mT
+            ra = (r_bar.flatten(2, 3) @ erase.mT).unflatten(2, (chunk, -1))
+            rk = (r_bar.flatten(2, 3) @ ks.mT).unflatten(2, (chunk, -1))
+            ra = ra.masked_fill(~causal[:, None], 0)
+            rk = rk.masked_fill(~causal[:, None], 0)
+            a_end, k_end = erase * e[:, :, -1:], ks * e[:, :, -1:]
+
+        solved = torch.linalg.solve_triangular(
+            lower.tril(-1), torch.cat((u_bar, force.tril(-1) @ vs), -1),
+            upper=False, unitriangular=True,
+        )
+        ps, pv = solved.split((dk, vs.size(-1)), -1)
+        transition = torch.diag_embed(e[:, :, -1]) - a_end.mT @ ps
+        bias = k_end.mT @ vs - a_end.mT @ pv
+        entering = []
+        for i in range(us.size(1)):
+            entering.append(state)
+            state = torch.baddbmm(bias[:, i], transition[:, i], state)
+        initial = torch.stack(entering, dim=1)
+        pred = pv + ps @ initial
+        out = r_bar.flatten(2, 3) @ initial + rk.flatten(2, 3) @ vs - ra.flatten(2, 3) @ pred
+        outputs.append(out.unflatten(2, (chunk, -1)))
+    return torch.cat(outputs, 1), state
+
+
+
 def _mass_features(q: torch.Tensor, logz: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
     return torch.cat(
         (
@@ -379,6 +655,260 @@ def _mass_features(q: torch.Tensor, logz: torch.Tensor, counts: torch.Tensor) ->
         ),
         dim=-1,
     )
+
+
+@tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False})
+def _decode_writes_kernel(groups, blocks, width, dk, key_dtype, mode, w_logit_max, gamma_cap):
+    batch = T.dynamic("batch")
+    heads = groups * blocks
+    direction = mode in ("ortho_dplr", "dir_dplr")
+    packed = (3 if direction else 2) * dk + 2
+
+    @T.prim_func
+    def kernel(
+        Key: T.Tensor((batch, groups, width), key_dtype),
+        Weight: T.Tensor((groups, blocks, width, packed), "float32"),
+        Bias: T.Tensor((groups, blocks, packed), "float32"),
+        U: T.Tensor((heads, batch, dk), "float32"),
+        Eta: T.Tensor((heads, batch), "float32"),
+        W: T.Tensor((heads, batch, dk), "float32"),
+        Delta: T.Tensor((heads if direction else 0, batch, dk), "float32"),
+    ):
+        with T.Kernel(blocks, groups, batch, threads=dk) as (m, g, b):
+            h = g * blocks + m
+            proj = T.alloc_shared((packed,), "float32")
+            u = T.alloc_fragment((dk,), "float32")
+            w = T.alloc_fragment((dk,), "float32")
+            tmp = T.alloc_fragment((dk,), "float32")
+            norm = T.alloc_fragment((1,), "float32")
+            for j in T.Parallel(packed):
+                dot = T.alloc_var("float32", init=0.0)
+                for i in T.serial(width):
+                    dot += T.cast(Key[b, g, i], "float32") * Weight[g, m, i, j]
+                proj[j] = dot + Bias[g, m, j]
+            for j in T.Parallel(dk):
+                tmp[j] = proj[j] * proj[j]
+            T.reduce_sum(tmp, norm, dim=0)
+            eta = 1.0 / (1.0 + T.exp(-proj[packed - 2]))
+            for _ in T.Parallel(1):
+                Eta[h, b] = eta
+            for j in T.Parallel(dk):
+                u[j] = proj[j] / T.max(T.sqrt(norm[0]), 1e-12)
+                logit = T.min(T.max(proj[packed - 1] + proj[dk + j], -14.0), w_logit_max)
+                w[j] = T.exp(-T.log1p(T.exp(logit)))
+                U[h, b, j] = u[j]
+                W[h, b, j] = w[j]
+
+            if direction:
+                z = T.alloc_fragment((dk,), "float32")
+                uz = T.alloc_fragment((1,), "float32")
+                z_sq = T.alloc_fragment((1,), "float32")
+                for j in T.Parallel(dk):
+                    tmp[j] = u[j] * proj[2 * dk + j]
+                T.reduce_sum(tmp, uz, dim=0)
+                for j in T.Parallel(dk):
+                    z[j] = proj[2 * dk + j] - u[j] * uz[0]
+                    tmp[j] = z[j] * z[j]
+                T.reduce_sum(tmp, z_sq, dim=0)
+                if mode == "dir_dplr":
+                    # Same weighted Gram matrix and clamps as _directional_delta_bound.
+                    cross = T.alloc_fragment((dk,), "float32")
+                    square = T.alloc_fragment((dk,), "float32")
+                    aa = T.alloc_fragment((1,), "float32")
+                    ab = T.alloc_fragment((1,), "float32")
+                    bb = T.alloc_fragment((1,), "float32")
+                    for j in T.Parallel(dk):
+                        unit = T.if_then_else(z_sq[0] > 1e-24,
+                                              z[j] / T.sqrt(T.max(z_sq[0], 1e-24)), 0.0)
+                        safe = T.min(T.max(T.min(w[j], gamma_cap), 1e-6), 1.0 - 1e-7)
+                        w2 = safe * safe
+                        inv = w2 / T.max(1.0 - w2, 1e-7)
+                        tmp[j] = u[j] * u[j] * inv
+                        cross[j] = u[j] * unit * inv
+                        square[j] = unit * unit * inv
+                    T.reduce_sum(tmp, aa, dim=0)
+                    T.reduce_sum(cross, ab, dim=0)
+                    T.reduce_sum(square, bb, dim=0)
+                    a = T.max(aa[0], 1e-12)
+                    x = eta + 1.0 / a
+                    y = ab[0] / a
+                    zeta = T.max(1.0 + bb[0] - ab[0] * ab[0] / a, 1.0)
+                    bound = (y + T.sqrt(T.max(y * y + x * zeta, 0.0))) / zeta
+                else:
+                    slowest = T.alloc_fragment((1,), "float32")
+                    T.reduce_max(w, slowest, dim=0)
+                    gamma = T.min(slowest[0], gamma_cap)
+                    g2 = gamma * gamma
+                    energy = (1.0 - g2) * (1.0 - g2 * (1.0 - eta))
+                    bound = T.sqrt(T.max(energy, 0.0)) / gamma
+                for j in T.Parallel(dk):
+                    Delta[h, b, j] = bound * z[j] / T.sqrt(1.0 + z_sq[0])
+
+    return kernel
+
+
+@tilelang.jit
+def _decode_reads_kernel(groups, blocks, queries, width, dk, query_dtype, features):
+    batch = T.dynamic("batch")
+    heads = groups * queries
+
+    @T.prim_func
+    def kernel(
+        Query: T.Tensor((batch, heads, width), query_dtype),
+        Weight: T.Tensor((heads, blocks, width, dk), "float32"),
+        Bias: T.Tensor((heads, blocks, dk), "float32"),
+        Scale: T.Tensor((heads,), "float32"),
+        GateQ: T.Tensor((heads, width, features), "float32"),
+        R: T.Tensor((groups, queries, blocks, batch, dk), "float32"),
+        Summary: T.Tensor((batch, heads, features), "float32"),
+    ):
+        with T.Kernel(blocks, heads, batch, threads=dk) as (m, h, b):
+            r = T.alloc_fragment((dk,), "float32")
+            sq = T.alloc_fragment((dk,), "float32")
+            norm = T.alloc_fragment((1,), "float32")
+            for j in T.Parallel(dk):
+                dot = T.alloc_var("float32", init=0.0)
+                for i in T.serial(width):
+                    dot += T.cast(Query[b, h, i], "float32") * Weight[h, m, i, j]
+                r[j] = dot + Bias[h, m, j]
+                sq[j] = r[j] * r[j]
+            T.reduce_sum(sq, norm, dim=0)
+            for j in T.Parallel(dk):
+                R[h // queries, h % queries, m, b, j] = (
+                    r[j] / T.max(T.sqrt(norm[0]), 1e-12) * Scale[h]
+                )
+            if m == 0:
+                for j in T.Parallel(features):
+                    part = T.alloc_var("float32", init=0.0)
+                    for i in T.serial(width):
+                        part += T.cast(Query[b, h, i], "float32") * GateQ[h, i, j]
+                    Summary[b, h, j] = part
+
+    return kernel
+
+
+
+@tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False})
+def _decode_blend_kernel(groups, heads, blocks, dv, count_mode, cap, masked,
+                         decoupled, dynamic, ortho, alpha_local_only, count_free,
+                         zero_read, linear, linear_scale):
+    batch = T.dynamic("batch")
+    gates = 2 if decoupled else 1
+    features = gates + (8 if dynamic else 0)
+    params = 19 if dynamic else 4
+    raw = count_mode == "raw"
+    count_width = 1 if raw else groups * blocks
+    count_dtype = "int64" if raw else "float32"
+    adjust = dynamic and not linear
+    split = decoupled and not linear
+
+    @T.prim_func
+    def kernel(
+        Reads: T.Tensor((batch, heads, blocks, dv), "float32"),
+        Local: T.Tensor((batch, heads, blocks, dv), "float32"),
+        LogZ: T.Tensor((batch, heads), "float32"),
+        Counts: T.Tensor((batch, count_width), count_dtype),
+        Valid: T.Tensor((batch if masked else 0,), "bool"),
+        Summary: T.Tensor((batch, heads, features), "float32"),
+        Gate: T.Tensor((heads, blocks, gates, params), "float32"),
+        Output: T.Tensor((batch, heads, blocks, dv), "float32"),
+    ):
+        with T.Kernel(blocks, heads, batch, threads=dv) as (m, h, b):
+            r = T.alloc_fragment((dv,), "float32")
+            local = T.alloc_fragment((dv,), "float32")
+            tmp = T.alloc_fragment((dv,), "float32")
+            ls = T.alloc_fragment((1,), "float32")
+            dot = T.alloc_fragment((1,), "float32")
+            rs = T.alloc_fragment((1,), "float32")
+            ds = T.alloc_fragment((1,), "float32")
+            coeff = T.alloc_shared((gates,), "float32")
+            for j in T.Parallel(dv):
+                r[j] = Reads[b, h, m, j]
+                local[j] = Local[b, h, m, j]
+            if ortho or adjust:
+                for j in T.Parallel(dv):
+                    tmp[j] = local[j] * local[j]
+                T.reduce_sum(tmp, ls, dim=0)
+            if ortho:
+                for j in T.Parallel(dv):
+                    tmp[j] = r[j] * local[j]
+                T.reduce_sum(tmp, dot, dim=0)
+                for j in T.Parallel(dv):
+                    r[j] -= dot[0] / (ls[0] + 1e-12) * local[j]
+            if adjust:
+                for j in T.Parallel(dv):
+                    tmp[j] = r[j] * r[j]
+                T.reduce_sum(tmp, rs, dim=0)
+                for j in T.Parallel(dv):
+                    tmp[j] = (r[j] - local[j]) * (r[j] - local[j])
+                T.reduce_sum(tmp, ds, dim=0)
+                for j in T.Parallel(dv):
+                    tmp[j] = r[j] * local[j]
+                T.reduce_sum(tmp, dot, dim=0)
+
+            for g in T.Parallel(2 if split else 1):
+                group = h // (heads // groups)
+                count = T.alloc_var("float32", init=0.0)
+                if not count_free:
+                    if raw:
+                        count = T.cast(Counts[b, 0], "float32")
+                    elif count_mode == "neff_unit_groupmean":
+                        for i in T.unroll(blocks):
+                            count += Counts[b, group * blocks + i]
+                        count /= blocks
+                    else:
+                        count = Counts[b, group * blocks + m]
+                    if cap is not None:
+                        count = T.min(count, T.float32(cap))
+                    count = T.log(T.max(count, 1e-6))
+                lz = LogZ[b, h]
+                mass = (Summary[b, h, g] + lz * Gate[h, m, g, 0]
+                        + count * Gate[h, m, g, 1] + Gate[h, m, g, 2])
+                prob = 1.0 / (1.0 + T.exp(-mass))
+                if linear:
+                    coeff[g] = linear_scale * prob
+                else:
+                    gate = T.alloc_var("float32")
+                    gate = prob * Gate[h, m, g, 3]
+                    if adjust:
+                        delta = T.alloc_var("float32", init=0.0)
+                        for i in T.unroll(8):
+                            delta += Summary[b, h, gates + i] * Gate[h, m, g, 4 + i]
+                        rn, ln = T.sqrt(rs[0]), T.sqrt(ls[0])
+                        cos = dot[0] / (T.max(rn, 1e-8) * T.max(ln, 1e-8))
+                        if not alpha_local_only or g != 0:
+                            delta += T.log1p(rn) * Gate[h, m, g, 12]
+                            delta += T.log1p(T.sqrt(ds[0])) * Gate[h, m, g, 14]
+                            delta += cos * Gate[h, m, g, 15]
+                        delta += T.log1p(ln) * Gate[h, m, g, 13]
+                        delta += lz * Gate[h, m, g, 16]
+                        delta += T.tanh(count / 10.0) * Gate[h, m, g, 17] + Gate[h, m, g, 18]
+                        p = T.max(1e-6, T.min(1.0 - 1e-6, gate))
+                        logit = T.log(p / (1.0 - p)) + delta
+                        gate = 1.0 / (1.0 + T.exp(-logit))
+                    coeff[g] = T.min(1.0, T.max(0.0, gate)) if split else gate
+            for j in T.Parallel(dv):
+                # Suppress the contribution only after measuring the real read.
+                read = 0.0 if zero_read else r[j]
+                if split:
+                    out = (1.0 - coeff[0]) * local[j] + coeff[1] * read
+                else:
+                    out = local[j] + coeff[0] * (read - local[j])
+                if masked:
+                    out = T.if_then_else(Valid[b], out, local[j])
+                Output[b, h, m, j] = out
+
+    return kernel
+
+
+
+class _DecodeCache(NamedTuple):
+    key_weight: torch.Tensor
+    key_bias: torch.Tensor
+    query_weight: torch.Tensor
+    query_bias: torch.Tensor
+    summary_weight: torch.Tensor
+    gate: torch.Tensor
 
 
 class MicroHeadDPLR(nn.Module):
@@ -427,6 +957,7 @@ class MicroHeadDPLR(nn.Module):
         self.alpha_local_only = alpha_local_only
         self.w_logit_max = w_logit_max
         self.multiscale_decay = multiscale_decay
+        self._decode_cache = None
 
         # Inherited GroupedState base parameters
         self.key = nn.Parameter(torch.randn(groups, width, rank) / math.sqrt(width))
@@ -513,6 +1044,192 @@ class MicroHeadDPLR(nn.Module):
     def persistent_bytes(self, state_dtype: torch.dtype = torch.float16) -> int:
         return self.groups * self.blocks * self.rank * self.dv * state_dtype.itemsize
 
+    def invalidate_decode_cache(self):
+        """Discard folded projections after modifying frozen weights in place."""
+        self._decode_cache = None
+
+    def train(self, mode=True):
+        if mode:
+            self.invalidate_decode_cache()
+        return super().train(mode)
+
+    def _apply(self, fn, recurse=True):
+        self.invalidate_decode_cache()
+        return super()._apply(fn, recurse)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self.invalidate_decode_cache()
+        super()._load_from_state_dict(*args, **kwargs)
+
+    @torch.no_grad()
+    def prepare_decode_cache(self):
+        """Pack frozen FP32 GEMVs once per model, outside the checkpoint and request cache."""
+        if self._decode_cache is not None:
+            return self._decode_cache
+
+        def expand(x):
+            return x.float()[:, None].expand(-1, self.blocks, -1, -1)
+
+        kw, kb = expand(self.key), expand(self.offset)
+        qw, qb = expand(self.query), expand(self.read_bias)
+        if self.indep_qk_rank:
+            kw = kw + self.k_down.float() @ self.k_up.float()
+            qw = qw + self.q_down.float() @ self.q_up.float()
+            kb, qb = kb + self.k_bias.float(), qb + self.q_bias.float()
+        weights = [kw, self.w_down.float() @ self.w_up.float()]
+        biases = [kb, self.w_bias.float()]
+        if self.mode in ("ortho_dplr", "dir_dplr"):
+            weights.append(self.d_down.float() @ self.d_up.float())
+            biases.append(self.d_bias.float())
+        weights.append(expand(self.control) + self.ctrl_delta.float())
+        biases.append(expand(self.initial) + self.init_delta.float())
+
+        # Each gate has a query dot, three mass coefficients, gain and optional
+        # dynamic features. The query summary is shared across value blocks.
+        summary, gates = [], []
+        for beta in range(1 + self.decoupled_gate):
+            ratio = (self.beta_ratio if beta else self.ratio).float()
+            gain = (self.beta_scale if beta else self.gain).float()
+            summary.append(ratio[:, :self.width, None])
+            params = [ratio[:, None, -3:].expand(-1, self.blocks, -1), gain[..., None]]
+            if self.dynamic_gate:
+                params.append((self.beta_rel_w if beta else self.rel_w).float())
+            gates.append(torch.cat(params, -1))
+        if self.dynamic_gate:
+            summary.append(self.rel_q_proj.float())
+        self._decode_cache = _DecodeCache(
+            torch.cat(weights, -1), torch.cat(biases, -1).squeeze(2),
+            qw.contiguous(), qb.squeeze(2).contiguous(), torch.cat(summary, -1),
+            torch.stack(gates, 2),
+        )
+        return self._decode_cache
+
+    def _folded_projections(self, key, q, cache):
+        projected = torch.einsum("bgd,gmdk->bgmk", key.float(), cache.key_weight) + cache.key_bias
+        key, dw, *direction = projected[..., :-2].split(self.rank, -1)
+        u = F.normalize(key, dim=-1)
+        eta = projected[..., -2:-1].sigmoid()
+        logits = projected[..., -1:] + dw
+        lw = -F.softplus(logits.clamp(-14.0, self.w_logit_max))
+        delta = self._erase_delta(direction[0], u, lw, eta) if direction else None
+        query = torch.einsum("bhd,hmdk->bhmk", q.float(), cache.query_weight) + cache.query_bias
+        r = F.normalize(query, dim=-1) * self.scale.float()[None, :, None, None]
+        return u, eta, lw.exp(), delta, r
+
+    @torch.no_grad()
+    def decode_step_fast(
+        self, evicted_key, evicted_value, q, logz, local, *, state=None, count=None,
+        count_mode="raw", cap=None, readout_mode="learned", linear_scale=0.4,
+        state_dtype=torch.float16, valid=None, use_kernel=None,
+    ):
+        """Return blended output, rounded state and uncapped count for one batched token.
+
+        Keys/values are [B,G,D], query/local [B,H,D]. Singleton time axes from
+        compact serving are also accepted. Rows without an eviction keep local.
+        """
+        if readout_mode not in ("learned", "linear", "zero_read"):
+            raise ValueError(f"Unknown readout mode {readout_mode!r}")
+        cache = self.prepare_decode_cache()
+        batch, groups, blocks = len(q), self.groups, self.blocks
+        heads, dk, dv = groups * blocks, self.rank, self.dv
+        key = evicted_key.reshape(batch, groups, self.width)
+        value = evicted_value.reshape(batch, groups, blocks, dv)
+        q = q.reshape(batch, self.heads, self.width)
+        logz = logz.reshape(batch, self.heads).float()
+        local_blocks = local.reshape(batch, self.heads, blocks, dv).float()
+        start = _initial_counts(cache.key_weight, count, batch, heads, count_mode)
+        if valid is not None:
+            valid = valid.reshape(batch)
+        if state is not None:
+            state = state.reshape(batch, heads, dk, dv)
+        if (use_kernel is not False and key.is_cuda and dk in (64, 128, 256)
+                and dv in (32, 64, 128, 256)
+                and state_dtype in (torch.float16, torch.bfloat16, torch.float32)):
+            with torch.cuda.device(key.device):
+                out, state, counts = self._tile_decode(
+                    cache, key, value, q, logz, local_blocks, state, start, valid, state_dtype,
+                    count_mode, cap, readout_mode, linear_scale,
+                )
+        else:
+            u, eta, w, delta, r = self._folded_projections(key, q, cache)
+            if state is None:
+                state = u.new_zeros(batch, heads, dk, dv)
+            prev = state.float().unflatten(1, (groups, blocks))
+            decayed = w.unsqueeze(-1) * prev
+            pred = _key_dot(u, decayed)
+            write = eta * u
+            erase = write if delta is None else write + delta
+            updated = (decayed + write.unsqueeze(-1) * value.float().unsqueeze(-2)
+                       - erase.unsqueeze(-1) * pred.unsqueeze(-2))
+            if valid is not None:
+                updated = torch.where(valid[:, None, None, None, None], updated, prev)
+            state = updated.flatten(1, 2).to(state_dtype)
+            matrix = state.float().unflatten(1, (groups, blocks)).unsqueeze(2)
+            reads = _key_dot(r.unflatten(1, (groups, -1)), matrix).flatten(1, 2)
+            if count_mode == "raw":
+                counts = start + 1
+            else:
+                mass = _key_dot(u.square(), w.unsqueeze(-1)).flatten(1)
+                counts = mass * start + (eta.flatten(1) if count_mode == "neff_eta" else 1.0)
+            if valid is not None:
+                counts = torch.where(valid[:, None], counts, start)
+            routed = (counts[:, 0].clamp_min(1) if count_mode == "raw" else
+                      counts.unflatten(1, (groups, blocks)))
+            routed = self.format_counts(routed, count_mode=count_mode, clamp_counts=cap)
+            out = self.blend_reads(q, logz, routed, reads, local_blocks,
+                                   readout_mode=readout_mode, linear_scale=linear_scale)
+            if valid is not None:
+                out = torch.where(valid[:, None, None], out, local_blocks.flatten(2))
+        counts = counts[:, 0] if count_mode == "raw" else counts.unflatten(1, (groups, blocks))
+        return out.view_as(local), state, counts
+
+
+    def _tile_decode(self, cache, key, value, q, logz, local, state, start, valid, state_dtype,
+                     count_mode, cap, readout_mode, linear_scale):
+        batch, groups, blocks = len(q), self.groups, self.blocks
+        heads, queries = groups * blocks, self.heads // groups
+        dk, dv = self.rank, self.dv
+        direction = self.mode in ("ortho_dplr", "dir_dplr")
+        features = cache.summary_weight.size(-1)
+        masked = valid is not None
+        valid = valid.contiguous() if masked else key.new_empty(0, dtype=torch.bool)
+        u = local.new_empty(heads, batch, dk)
+        eta = local.new_empty(heads, batch)
+        w = torch.empty_like(u)
+        delta = torch.empty_like(u) if direction else u[:0]
+        r = local.new_empty(groups, queries, blocks, batch, dk)
+        summary = local.new_empty(batch, self.heads, features)
+        reads = local.new_empty(local.shape)
+        out = local.new_empty(local.shape)
+        final = local.new_empty(batch, heads, dk, dv, dtype=state_dtype)
+        counts = start.new_empty(start.shape)
+
+        def dtype(tensor):
+            return str(tensor.dtype).removeprefix("torch.")
+
+        _decode_writes_kernel(
+            groups, blocks, self.width, dk, dtype(key), self.mode, self.w_logit_max, self.gamma_cap,
+        )(key.contiguous(), cache.key_weight, cache.key_bias, u, eta, w, delta)
+        _decode_reads_kernel(groups, blocks, queries, self.width, dk, dtype(q), features)(
+            q.contiguous(), cache.query_weight, cache.query_bias, self.scale.float(),
+            cache.summary_weight, r, summary,
+        )
+        _recurrent_kernel(
+            groups, blocks, queries, dk, dv, dtype(value), dtype(final),
+            None if state is None else dtype(state), direction, count_mode, masked, True,
+        )(
+            u, value.contiguous().unsqueeze(2), eta, w, delta, r,
+            final[:0] if state is None else state.contiguous(), start.contiguous(), valid[:, None],
+            reads.view(batch, 1, groups, queries, blocks, dv), final, counts[:, None],
+        )
+        _decode_blend_kernel(
+            groups, self.heads, blocks, dv, count_mode, cap, masked, self.decoupled_gate,
+            self.dynamic_gate, self.ortho_read, self.alpha_local_only, self.count_free,
+            self.zero_read or readout_mode == "zero_read", readout_mode == "linear", linear_scale,
+        )(reads, local.contiguous(), logz.contiguous(), counts, valid, summary, cache.gate, out)
+        return out, final, counts
+
+
     def writes(
         self, key: torch.Tensor, *, dtype: torch.dtype = torch.float32,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -560,20 +1277,7 @@ class MicroHeadDPLR(nn.Module):
                 torch.einsum("gtd,gbdr,gbrk->gbtk", kf, self.d_down.to(dtype), self.d_up.to(dtype))
                 + self.d_bias.to(dtype)
             )
-            z_perp = z - u * (u * z).sum(dim=-1, keepdim=True)
-            z_sq = z_perp.square().sum(dim=-1, keepdim=True)
-            if self.mode == "dir_dplr":
-                z_norm = z_sq.clamp_min(1e-24).sqrt()
-                z_unit = torch.where(z_sq > 1e-24, z_perp / z_norm, torch.zeros_like(z_perp))
-                w_eff = log_w.exp().clamp_max(self.gamma_cap)
-                smax = self._directional_delta_bound(w_eff, u, z_unit, eta)
-                delta = smax * z_perp / torch.sqrt(1.0 + z_sq)
-            else:
-                # The energy bound needs an upper bound on every decay. The paper's
-                # archived runs used a slightly smaller cap for the slowest channels.
-                gamma = log_w.max(dim=-1, keepdim=True).values.exp().clamp_max(self.gamma_cap)
-                dmax = self._delta_bound(gamma, eta)
-                delta = dmax * z_perp / torch.sqrt(1.0 + z_sq)
+            delta = self._erase_delta(z, u, log_w, eta)
 
         return (
             u.flatten(0, 1),
@@ -581,6 +1285,20 @@ class MicroHeadDPLR(nn.Module):
             log_w.flatten(0, 1),
             None if delta is None else delta.flatten(0, 1),
         )
+
+    def _erase_delta(self, z, u, log_w, eta):
+        z_perp = z - u * (u * z).sum(dim=-1, keepdim=True)
+        z_sq = z_perp.square().sum(dim=-1, keepdim=True)
+        if self.mode == "dir_dplr":
+            z_norm = z_sq.clamp_min(1e-24).sqrt()
+            z_unit = torch.where(z_sq > 1e-24, z_perp / z_norm, torch.zeros_like(z_perp))
+            w_eff = log_w.exp().clamp_max(self.gamma_cap)
+            bound = self._directional_delta_bound(w_eff, u, z_unit, eta)
+        else:
+            # Archived runs used a slightly smaller cap for the slowest channels.
+            gamma = log_w.max(dim=-1, keepdim=True).values.exp().clamp_max(self.gamma_cap)
+            bound = self._delta_bound(gamma, eta)
+        return bound * z_perp / torch.sqrt(1.0 + z_sq)
 
     @staticmethod
     def _delta_bound(gamma, eta):
@@ -818,12 +1536,15 @@ class MicroHeadDPLR(nn.Module):
     def sequential_reads(
         self, key, value, query, *, state_dtype=torch.float16, count_mode="raw", use_triton=None,
         use_kernel: bool | None = None, initial_state=None, initial_count=None, valid=None,
+        compute_dtype=torch.float32,
     ):
         """Read after each rounded write. An optional leading batch axis is preserved.
 
         Keys and values are [G,T,D], queries [T,H,D], state [G*blocks,dk,dv].
         Raw counts are [T], effective counts [T,G,blocks], both uncapped.
         False entries in valid [B,T] preserve both the state and the count.
+        For a double-precision oracle set both compute_dtype and state_dtype to float64.
+        Storage precision alone retains the original FP32 arithmetic.
         """
         if count_mode not in _COUNT_MODES:
             raise ValueError(f"Unsupported count_mode {count_mode!r}; expected {_COUNT_MODES}")
@@ -837,22 +1558,17 @@ class MicroHeadDPLR(nn.Module):
             key = key.transpose(0, 1).flatten(1, 2)
             query = query.flatten(0, 1)
         tokens = batch * length
-        u, eta, log_w, delta = self.writes(_pad_rows(key, 1))
-        r = self.reads(_pad_rows(query))
+        u, eta, log_w, delta = self.writes(_pad_rows(key, 1), dtype=compute_dtype)
+        r = self.reads(_pad_rows(query), dtype=compute_dtype)
         heads, rows, dk = u.shape
         value = value.reshape(batch, groups, length, blocks, dv)
         reads = u.new_empty(batch, length, self.heads, blocks, dv)
         raw = count_mode == "raw"
-        count_width = 1 if raw else heads
-        count_dtype = torch.long if raw else torch.float32
-        if initial_count is None:
-            start = u.new_zeros(batch, count_width, dtype=count_dtype)
-        else:
-            start = torch.as_tensor(initial_count, device=u.device, dtype=count_dtype)
-            start = start.reshape(-1, count_width).expand(batch, -1)
-        counts = start.new_empty(batch, length, count_width)
+        start = _initial_counts(u, initial_count, batch, heads, count_mode)
+        counts = start.new_empty(batch, length, start.size(1))
         if (
             use_kernel is not False and use_triton is not False and u.is_cuda and length > 0
+            and compute_dtype == torch.float32
             and state_dtype in (torch.float16, torch.bfloat16, torch.float32)
             and dk in (64, 128, 256) and dv % 4 == 0
             and torch.Tensor.to is _ORIG_TENSOR_TO  # Preserve per-write observers.
@@ -884,7 +1600,7 @@ class MicroHeadDPLR(nn.Module):
             u, eta, log_w = map(streams, (u, eta, log_w))
             if delta is not None:
                 delta = streams(delta)
-            v = value.float().transpose(2, 3).flatten(0, 2)
+            v = value.to(compute_dtype).transpose(2, 3).flatten(0, 2)
             r = r[:, :, :tokens].unflatten(2, (batch, length)).permute(2, 0, 1, 3, 4, 5)
             state = (u.new_zeros(batch * heads, dk, dv, dtype=state_dtype)
                      if initial_state is None else initial_state.reshape(batch * heads, dk, dv))
@@ -898,7 +1614,7 @@ class MicroHeadDPLR(nn.Module):
                 w_bar = _key_dot(u.square(), log_w.exp().unsqueeze(-1)).squeeze(-1)
                 n_cur = start.flatten()
             for t in range(length):
-                decayed = log_w[:, t].exp().unsqueeze(-1) * state.float()
+                decayed = log_w[:, t].exp().unsqueeze(-1) * state.to(compute_dtype)
                 u_t = u[:, t]
                 pred = _key_dot(u_t, decayed)
                 key_t = eta[:, t] * u_t
@@ -908,7 +1624,7 @@ class MicroHeadDPLR(nn.Module):
                 if valid is not None:
                     nxt = torch.where(active[:, t, None, None], nxt, state)
                 state = nxt.to(state_dtype)
-                st = state.float().unflatten(0, (batch, groups, blocks))
+                st = state.to(compute_dtype).unflatten(0, (batch, groups, blocks))
                 result = _key_dot(r[:, :, :, t], st.unsqueeze(3))
                 reads[:, t] = result.transpose(2, 3).flatten(1, 2)
                 if not raw:
@@ -922,6 +1638,112 @@ class MicroHeadDPLR(nn.Module):
         counts = counts.squeeze(-1) if raw else counts.unflatten(-1, (groups, blocks))
         if not batched:
             return reads[0], state, counts[0]
+        return reads, state, counts
+
+    @torch.no_grad()
+    def chunk_prefill_reads(
+        self, key, value, query, *, chunk=32, state_dtype=torch.float16, count_mode="raw",
+        initial_state=None, initial_count=None, valid=None, use_kernel=None,
+    ):
+        """Inclusive WY reads with the same layouts and uncapped counts as sequential_reads.
+
+        Carry FP32 (FP64 for double storage) through all chunks. Only the returned
+        state is rounded. Pass state_dtype=float32 between consecutive prompt slabs.
+        """
+        if chunk < 1:
+            raise ValueError("chunk must be positive")
+        batched = key.ndim == 4
+        batch = key.size(0) if batched else 1
+        length = key.size(-2)
+        groups, blocks, dk, dv = self.groups, self.blocks, self.rank, self.dv
+        heads = groups * blocks
+        streams = batch * heads
+        dtype = torch.float64 if state_dtype == torch.float64 else torch.float32
+        steps = (length + chunk - 1) // chunk
+        if not steps:
+            shape = (batch,) if batched else ()
+            reads = key.new_empty(*shape, 0, self.heads, blocks, dv, dtype=dtype)
+            state = (key.new_zeros(*shape, heads, dk, dv, dtype=state_dtype)
+                     if initial_state is None else
+                     initial_state.reshape(*shape, heads, dk, dv).to(state_dtype))
+            start = _initial_counts(reads, initial_count, batch, heads, count_mode)
+            tail = () if count_mode == "raw" else (groups, blocks)
+            return reads, state, start.new_empty(*shape, 0, *tail)
+        if batched:
+            key = key.transpose(0, 1).flatten(1, 2)
+            query = query.flatten(0, 1)
+        u, eta, lw, delta = self.writes(_pad_rows(key, 1), dtype=dtype)
+        r = self.reads(_pad_rows(query), dtype=dtype)
+        start = _initial_counts(u, initial_count, batch, heads, count_mode)
+        state = (u.new_zeros(streams, dk, dv) if initial_state is None else
+                 initial_state.reshape(streams, dk, dv).to(dtype))
+        tokens = batch * length
+
+        def by_stream(x):
+            return x[:, :tokens].unflatten(1, (batch, length)).transpose(0, 1).flatten(0, 1)
+
+        u, eta, lw = map(by_stream, (u, eta, lw))
+        if delta is not None:
+            delta = by_stream(delta)
+        v = value.reshape(batch, groups, length, blocks, dv).transpose(2, 3).flatten(0, 2)
+        r = r[:, :, :tokens].unflatten(2, (batch, length)).movedim(2, 0).flatten(0, 2)
+        if valid is not None:
+            valid = valid.reshape(batch, length)
+            skip = ~valid[:, None].expand(-1, heads, -1).reshape(streams, length, 1)
+            u, eta, lw, v = (x.masked_fill(skip, 0) for x in (u, eta, lw, v))
+            if delta is not None:
+                delta = delta.masked_fill(skip, 0)
+
+        def chunks(x):
+            if steps * chunk != length:
+                x = F.pad(x, (0, 0) * (x.ndim - 2) + (0, steps * chunk - length))
+            return x.unflatten(1, (steps, chunk))
+
+        raw = count_mode == "raw"
+        if raw:
+            written = (torch.arange(1, length + 1, device=u.device) if valid is None
+                       else valid.cumsum(1))
+            counts = start + written
+        else:
+            mass = _key_dot(u.square(), lw.exp().unsqueeze(-1)).squeeze(-1)
+            inc = eta[..., 0] if count_mode == "neff_eta" else torch.ones_like(mass)
+            if valid is not None:
+                mass = mass.masked_fill(skip[..., 0], 1)
+                inc = inc.masked_fill(skip[..., 0], 0)
+
+        u, eta, lw, v, r = map(chunks, (u, eta, lw, v.to(dtype), r))
+        if delta is not None:
+            delta = chunks(delta)
+        # Factor K and A only when the inverse prefix is well conditioned.
+        log_space = self.multiscale_decay or chunk * math.log1p(math.exp(self.w_logit_max)) > 16
+        shared_bytes = 4 * chunk * (2 * chunk + dk + dv)
+        if (use_kernel is not False and u.is_cuda and dtype == torch.float32
+                and dk in (64, 128, 256) and shared_bytes <= 96 * 1024):
+            factors = None if raw else chunks(torch.stack((mass, inc), -1))
+            out, state, effective = _tile_wy_reads(
+                u, v, eta, lw, delta, r, state, log_space, factors, start,
+            )
+        else:
+            k = eta * u
+            a = k if delta is None else k + delta
+            scale = lw.cumsum(2)
+            if not log_space:
+                scale, inverse = scale.exp(), (-scale).exp()
+                k, a = k * inverse, a * inverse
+            out, state = _wy_reads(u, v, k, a, scale, r, state, log_space)
+            if not raw:
+                cur = start.flatten()
+                effective = u.new_empty(streams, length)
+                for t in range(length):
+                    cur = mass[:, t] * cur + inc[:, t]
+                    effective[:, t] = cur
+        if not raw:
+            counts = effective[:, :length].view(batch, groups, blocks, length).movedim(-1, 1)
+        reads = out.flatten(1, 2)[:, :length].unflatten(0, (batch, groups, blocks))
+        reads = reads.permute(0, 3, 1, 4, 2, 5).flatten(2, 3)
+        state = state.to(state_dtype).unflatten(0, (batch, heads))
+        if not batched:
+            return reads[0], state[0], counts[0]
         return reads, state, counts
 
     @staticmethod

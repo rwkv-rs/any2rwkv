@@ -1364,6 +1364,116 @@ def test_greedy_compact_prompt_slabs(tiny_lfm3, arm, monkeypatch):
         assert torch.cat(steps, 1).tolist() == targets
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("width", [1412, 1443])
+def test_tilelang_decode_logz(width):
+    torch.manual_seed(515)
+    scores = torch.randn(32, width, device="cuda") * 8
+    scores[::2, width // 2:] = -torch.inf
+    out = scores.new_empty(len(scores))
+    longbench._decode_logz_kernel(width)(scores, out)
+    torch.testing.assert_close(out, scores.logsumexp(-1), rtol=1e-6, atol=2e-6)
+    single = out.new_empty(8)
+    longbench._decode_logz_kernel(width)(scores[:8], single)
+    assert torch.equal(single, out[:8])
+
+
+
+@pytest.mark.parametrize("fast_prefill,fast_decode", [(False, True), (True, False), (True, True)])
+@torch.no_grad()
+def test_compact_fast_serving(tiny_lfm3, fast_prefill, fast_decode, monkeypatch):
+    monkeypatch.setattr(longbench, "WINDOW", 8)
+    spec = micro_eval.P0DeploymentSpec.for_arm(
+        "lfm3", "rwkv384", base_slots=6, cap=3, mode="dir_dplr", decoupled_gate=True,
+    )
+    net = MicroHeadDPLR(1, 2, 64, 1, 64, mode="dir_dplr", decoupled_gate=True).eval()
+    net.d_up.normal_(0, 0.1)
+    net.k_up.normal_(0, 0.1)
+    net.q_up.normal_(0, 0.1)
+    net.rel_w.normal_(0, 0.1)
+    net.beta_rel_w.normal_(0, 0.1)
+    ids = torch.randint(3, 32, (1, 39))
+    pos = torch.arange(40)[None]
+    args = tiny_lfm3, spec, {0: net}
+
+    def run(**options):
+        with longbench.compact_policy(*args, **options) as states:
+            prompt = longbench.prefill_compact(tiny_lfm3, ids, pos, prefill_chunk=13)
+            st = states[0]
+            assert st["count"].item() == 21
+            dtype = torch.float32 if options.get("fast_prefill") else torch.float16
+            assert st["state"].dtype == dtype
+            step = tiny_lfm3(input_ids=ids[:, -1:], position_ids=pos[:, -1:],
+                             cache=prompt.cache, use_cache=True)
+            assert st["state"].dtype == torch.float16
+            assert st["count"].item() == 22
+            return torch.cat((prompt.logits, step.logits), 1)
+
+    with (
+        patch.object(net, "chunk_prefill_reads", wraps=net.chunk_prefill_reads) as prefill,
+        patch.object(net, "decode_step_fast", wraps=net.decode_step_fast) as decode,
+    ):
+        baseline = run()
+        prefill.assert_not_called()
+        decode.assert_not_called()
+        actual = run(fast_prefill=fast_prefill, fast_decode=fast_decode)
+        assert prefill.call_count == (2 if fast_prefill else 0)
+        assert decode.call_count == int(fast_decode)
+        if fast_prefill:
+            assert prefill.call_args.kwargs["initial_state"].dtype == torch.float32
+        if fast_decode:
+            assert decode.call_args.kwargs["state"].dtype == torch.float16
+    # Compare like-for-like arithmetic independently of per-token FP16 writeback drift.
+    expected = baseline
+    if fast_prefill:
+        with patch.object(net, "chunk_prefill_reads", net.sequential_reads):
+            expected = run(fast_prefill=True)
+        torch.testing.assert_close(actual, baseline, rtol=2e-4, atol=1e-4)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("arm,count_mode", [("zero_read_384", "neff_unit_groupmean"),
+                                           ("kda384", "raw"), ("scale415_fit", "raw")])
+@torch.no_grad()
+def test_fast_compact_mixed_rows(arm, count_mode, monkeypatch):
+    monkeypatch.setattr(longbench, "WINDOW", 8)
+    torch.manual_seed(485)
+    spec = micro_eval.P0DeploymentSpec.for_arm(
+        "qwen", arm, base_slots=6, count_mode=count_mode, cap=3,
+    )
+    net = MicroHeadDPLR(1, 2, 64, 2, 64, mode=spec.mode).eval()
+    net.rel_w.normal_(0, 0.2)
+    net.ratio.normal_(0, 0.1)
+    length = spec.slots + 4 + 8 + 6
+    mask = torch.arange(length) >= torch.tensor([0, 5, 6, 9])[:, None]
+    x = torch.randn(4, length + 1, 4, 64)
+
+    def run(fast):
+        st = {}
+        outputs = []
+        # A singleton carrying an explicit mask still uses the decode projection path.
+        last = torch.tensor([[True], [True], [True], [False]]) if arm == "kda384" else None
+        for slab, valid in [(x[:, :-1], mask), (x[:, -1:], last)]:
+            outputs.append(longbench._compact_stream(
+                net, spec.slots, spec.cap, spec, st, *slab.split((2, 1, 1), 2),
+                mask=valid, fast_prefill=fast, fast_decode=fast,
+            ))
+        return torch.cat(outputs, 1), st
+
+    expected, ref = run(False)
+    actual, st = run(True)
+    torch.testing.assert_close(actual, expected, rtol=5e-4, atol=2e-4)
+    torch.testing.assert_close(st["count"], ref["count"])
+    assert not st["count"][-1].any()
+    if spec.local_only:
+        assert "state" not in st and net._decode_cache is None
+    else:
+        assert net._decode_cache is not None
+        assert not st["state"][-1].any()
+        assert st["state"].dtype == torch.float16
+
+
+
 @pytest.mark.parametrize("chunk", [None, 7])
 def test_p0_hardware_cached_decode(tiny_lfm3, monkeypatch, chunk):
     monkeypatch.setattr(longbench, "WINDOW", 8)

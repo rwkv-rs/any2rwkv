@@ -19,6 +19,7 @@ from any2rwkv.tmix import (
     micro_dplr,
     sequential_dplr_scan,
 )
+from paper.experiments import longbench
 from paper.experiments.grouped import GroupedState
 from paper.experiments.micro_eval import boundary_blend, exact_swa_full, window_targets
 
@@ -209,6 +210,23 @@ def test_tilelang_cuda_lowering():
         for fn, args in [
             (base._accumulate_window, (1024, 4)),
             (base._eviction_trace, (2, 1024, 415, 64)),
+            (longbench._decode_logz_kernel, (1443,)),
+            (micro_dplr._dplr_chunk_kernel, (32, 64, 64, False)),
+            (micro_dplr._dplr_chunk_kernel, (32, 256, 128, True, False)),
+            (micro_dplr._dplr_boundary_kernel, (32, 64, 64, False)),
+            (micro_dplr._dplr_boundary_kernel, (32, 256, 128, True)),
+            (micro_dplr._dplr_read_kernel, (32, 64, 64, 4, False)),
+            (micro_dplr._dplr_read_kernel, (32, 128, 32, 2, True)),
+            (micro_dplr._decode_writes_kernel, (2, 4, 256, 64, "bfloat16", "dir_dplr", 0., 1.)),
+            (micro_dplr._decode_writes_kernel, (2, 2, 64, 128, "float32", "ortho_dplr", -3., 1.)),
+            (micro_dplr._decode_writes_kernel, (2, 2, 64, 256, "float32", "kda", -3., 1.)),
+            (micro_dplr._decode_reads_kernel, (2, 4, 4, 256, 64, "bfloat16", 10)),
+            (micro_dplr._decode_blend_kernel, (2, 8, 4, 64, "neff_unit_groupmean", 3, True,
+                                              True, True, True, True, False, False, False, 0.4)),
+            (micro_dplr._decode_blend_kernel, (2, 4, 2, 32, "raw", None, False,
+                                              False, False, False, False, True, True, True, 0.4)),
+            (micro_dplr._recurrent_kernel, (2, 4, 4, 64, 64, "bfloat16", "float16",
+                                           "float16", True, "raw", True, True)),
             (micro_dplr._recurrent_kernel, (2, 4, 4, 64, 64, "bfloat16", "float16",
                                            None, False, "raw")),
             (micro_dplr._recurrent_kernel, (2, 2, 4, 256, 128, "float32", "bfloat16",
@@ -303,6 +321,184 @@ def test_masked_batched_writes(mode, count_mode):
         torch.testing.assert_close(counts[i], history[keep.cumsum(0)], rtol=0, atol=0)
 
 
+def _serving_net(mode, rank, **options):
+    net = MicroHeadDPLR(2, 4, 64, 2, rank, mode, **options).eval()
+    with torch.no_grad():
+        for name in ("w_up", "d_up", "k_up", "q_up", "k_bias", "q_bias", "d_bias",
+                     "ctrl_delta", "init_delta", "control", "ratio", "beta_ratio",
+                     "rel_w", "beta_rel_w"):
+            if hasattr(net, name):
+                getattr(net, name).normal_(0, 0.08)
+        net.scale.uniform_(0.4, 1.4)
+        net.gain.uniform_(0.7, 1.2)
+        if net.decoupled_gate:
+            net.beta_scale.uniform_(0.7, 1.2)
+    return net
+
+
+@pytest.mark.parametrize("mode", ["ortho_dplr", "dir_dplr", "kda"])
+@pytest.mark.parametrize("rank,multiscale", [(64, True), (128, True), (256, False)])
+@pytest.mark.parametrize("count_mode", ["raw", "neff_unit", "neff_unit_groupmean", "neff_eta"])
+@torch.no_grad()
+def test_chunk_prefill_fp64(mode, rank, multiscale, count_mode):
+    torch.manual_seed(317)
+    net = _serving_net(mode, rank, multiscale_decay=multiscale,
+                       w_logit_max=0.0 if multiscale else -3.0)
+    batch, length = 2, 37
+    k, v = torch.randn(2, batch, 2, length, 64, dtype=torch.float64)
+    q = torch.randn(batch, length, 4, 64, dtype=torch.float64)
+    valid = torch.rand(batch, length) > 0.3
+    valid[0] = False
+    valid[1, -1] = True
+    state = torch.randn(batch, 4, rank, 32, dtype=torch.float64)
+    count = (torch.tensor([7, 11]) if count_mode == "raw" else
+             torch.rand(batch, 2, 2, dtype=torch.float64) + 1)
+    opts = dict(initial_state=state, initial_count=count, valid=valid, count_mode=count_mode,
+                state_dtype=torch.float64, use_kernel=False)
+    ref = net.sequential_reads(k, v, q, compute_dtype=torch.float64, **opts)
+    out, final, counts = net.chunk_prefill_reads(k, v, q, chunk=16, **opts)
+    assert out.dtype == final.dtype == torch.float64
+    for actual, expected in zip((out, final, counts), ref, strict=True):
+        assert (actual - expected).abs().max().item() < 1e-11
+    assert torch.equal(final[0], state[0])
+    assert torch.equal(counts[0], count[0].expand_as(counts[0]))
+    if count_mode == "raw":
+        assert torch.equal(counts, count[:, None] + valid.cumsum(1))
+
+
+@pytest.mark.parametrize("length,chunk,multiscale", [(0, 32, False), (73, 32, False),
+                                                     (165, 160, True)])
+@torch.no_grad()
+def test_chunk_prefill_fp32_carry(length, chunk, multiscale):
+    torch.manual_seed(318)
+    net = _serving_net("dir_dplr", 64, multiscale_decay=multiscale,
+                       w_logit_max=0.0 if multiscale else -3.0)
+    if multiscale:
+        net.w_bias.fill_(20)  # exp(-160 * log(2)) underflows in FP32.
+    k, v = torch.randn(2, 2, length, 64)
+    q = torch.randn(length, 4, 64)
+    state = torch.randn(4, 64, 32) * 0.1
+    opts = dict(initial_state=state, initial_count=9, use_kernel=False)
+    ref = net.sequential_reads(k, v, q, state_dtype=torch.float32, **opts)
+    out, final, counts = net.chunk_prefill_reads(k, v, q, chunk=chunk, **opts)
+    torch.testing.assert_close(out, ref[0], rtol=3e-4, atol=3e-5)
+    assert final.dtype == torch.float16
+    torch.testing.assert_close(final.float(), ref[1], rtol=6e-4, atol=3e-6)
+    assert torch.equal(counts, ref[2])
+
+
+@torch.no_grad()
+def test_frozen_decode_cache_lifetime():
+    net = MicroHeadDPLR().eval()
+    checkpoint = net.state_dict()
+    cache = net.prepare_decode_cache()
+    assert cache is net.prepare_decode_cache()
+    assert cache.key_weight.shape == (2, 4, 256, 194)
+    assert cache.query_weight.shape == (8, 4, 256, 64)
+    assert all(t.dtype == torch.float32 and not t.requires_grad for t in cache)
+    assert net.state_dict().keys() == checkpoint.keys()
+    net.train()
+    assert net._decode_cache is None
+    net.k_bias.add_(1)
+    other = net.eval().prepare_decode_cache()
+    torch.testing.assert_close(other.key_bias[..., :64], cache.key_bias[..., :64] + 1)
+    net.invalidate_decode_cache()
+    assert net._decode_cache is None
+    net.prepare_decode_cache()
+    net.load_state_dict(checkpoint)
+    assert net._decode_cache is None
+    net.prepare_decode_cache()
+    net.double()
+    assert net._decode_cache is None
+
+
+def _decode_reference(net, key, value, q, logz, local, state, count, count_mode, readout_mode,
+                      valid, state_dtype):
+    reads, final, counts = net.sequential_reads(
+        key.unsqueeze(2), value.unsqueeze(2), q[:, None], initial_state=state,
+        initial_count=count, count_mode=count_mode, valid=None if valid is None else valid[:, None],
+        state_dtype=state_dtype, use_kernel=False,
+    )
+    routed = net.format_counts(counts[:, 0], count_mode=count_mode, clamp_counts=3)
+    ref = net.blend_reads(q, logz, routed, reads[:, 0], local.unflatten(-1, (2, 32)),
+                          readout_mode=readout_mode, linear_scale=0.27)
+    if valid is not None:
+        ref = torch.where(valid[:, None, None], ref, local)
+    return ref, final, counts[:, 0]
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+@pytest.mark.parametrize("mode,rank,count_mode,readout_mode,options", [
+    ("ortho_dplr", 64, "raw", "learned", {}),
+    ("dir_dplr", 128, "neff_eta", "learned",
+     dict(decoupled_gate=True, ortho_read=True, alpha_local_only=True)),
+    ("kda", 256, "neff_unit_groupmean", "learned", dict(decoupled_gate=True)),
+    ("dir_dplr", 64, "neff_unit", "zero_read", dict(decoupled_gate=True, count_free=True)),
+    ("ortho_dplr", 128, "raw", "linear", dict(indep_qk_rank=0, dynamic_gate=False)),
+    ("dir_dplr", 64, "raw", "learned", dict(ortho_read=True, zero_read=True)),
+    ("kda", 64, "raw", "learned", dict(decoupled_gate=True, dynamic_gate=False)),
+])
+@torch.no_grad()
+def test_folded_decode(batch, mode, rank, count_mode, readout_mode, options):
+    torch.manual_seed(319)
+    net = _serving_net(mode, rank, w_logit_max=0.0, multiscale_decay=True, **options)
+    key, value = torch.randn(2, batch, 2, 64)
+    q, local = torch.randn(2, batch, 4, 64)
+    logz = torch.randn(batch, 4)
+    state = torch.randn(batch, 4, rank, 32) * 0.1
+    count = torch.arange(batch) + 5 if count_mode == "raw" else torch.rand(batch, 2, 2) * 6
+    valid = torch.tensor([True, False, True, True])[:batch]
+    # Compare every projected channel even if zero_read hides it in the output.
+    cache = net.prepare_decode_cache()
+    u, eta, w, delta, r = net._folded_projections(key, q, cache)
+    ref_u, ref_eta, ref_lw, ref_delta = net.writes(key.transpose(0, 1))
+    for actual, expected in [(u, ref_u), (eta, ref_eta), (w, ref_lw.exp()), (delta, ref_delta)]:
+        if expected is None:
+            assert actual is None
+        else:
+            assert (actual.flatten(1, 2) - expected.transpose(0, 1)).abs().max() < 1e-5
+    rq = net.reads(q).permute(2, 0, 3, 1, 4).flatten(1, 2)
+    assert (r - rq).abs().max() < 1e-5
+    args = key, value, q, logz, local
+    opts = dict(state=state, count=count, valid=valid, count_mode=count_mode,
+                state_dtype=torch.float32, readout_mode=readout_mode)
+    ref = _decode_reference(net, *args, **opts)
+    with patch.object(net, "writes", side_effect=AssertionError("unfolded projection")):
+        result = net.decode_step_fast(*args, **opts, cap=3, linear_scale=0.27, use_kernel=False)
+    for actual, expected in zip(result, ref, strict=True):
+        assert (actual - expected).abs().max().item() < 1e-5
+    assert torch.equal(result[1][~valid], state[~valid])
+    assert torch.equal(result[2][~valid], count[~valid])
+    assert torch.equal(result[0][~valid], local[~valid])
+
+
+
+@pytest.mark.parametrize("batch", [1, 4])
+@torch.no_grad()
+def test_decode_fp16_write_before_read(batch):
+    """Unit gate and first-row projections expose the persistent state in the output."""
+    torch.manual_seed(322)
+    net = MicroHeadDPLR(dynamic_gate=False).eval()
+    net.gain.fill_(2)
+    key = torch.zeros(batch, 2, 256)
+    q = torch.zeros(batch, 8, 256)
+    state = None
+    count = None
+    for step in range(3):
+        value = torch.randn_like(key)
+        ref, expected, _ = net.sequential_reads(
+            key[:, :, None], value[:, :, None], q[:, None], initial_state=state,
+            initial_count=count, use_kernel=False,
+        )
+        out, state, count = net.decode_step_fast(
+            key, value, q, q[..., 0], q, state=state, count=count, use_kernel=False,
+        )
+        assert state.dtype == torch.float16 and state.nbytes == batch * 65536
+        assert torch.equal(state, expected)
+        assert torch.equal(out, ref[:, 0].flatten(2))
+        assert torch.equal(count, torch.full((batch,), step + 1))
+
+
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA",
 )
@@ -366,6 +562,72 @@ def test_tilelang_rounded_reads_and_writeback_observer(length, dtype):
         observer.summarize(ref_state, length, 0, {})
     torch.testing.assert_close(out, ref, atol=0, rtol=0)
     torch.testing.assert_close(state, ref_state, atol=0, rtol=0)
+
+
+@requires_cuda
+@pytest.mark.parametrize("mode,rank,count_mode", [
+    ("ortho_dplr", 64, "raw"), ("dir_dplr", 128, "neff_eta"),
+    ("kda", 256, "neff_unit"), ("ortho_dplr", 64, "neff_unit_groupmean"),
+])
+@torch.no_grad()
+def test_tilelang_chunk_prefill(mode, rank, count_mode):
+    torch.manual_seed(320)
+    multi = count_mode != "raw"
+    net = _serving_net(mode, rank, multiscale_decay=multi, w_logit_max=0.0 if multi else -3.).cuda()
+    k, v = torch.randn(2, 2, 2, 67, 64, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(2, 67, 4, 64, device="cuda")
+    state = torch.randn(2, 4, rank, 32, device="cuda") * 0.1
+    count = (torch.arange(2, device="cuda") + 1 if not multi else
+             torch.rand(2, 2, 2, device="cuda"))
+    valid = torch.rand(2, 67, device="cuda") > 0.3
+    valid[0] = False
+    opts = dict(initial_state=state, initial_count=count, count_mode=count_mode,
+                state_dtype=torch.float32, valid=valid)
+    ref = net.sequential_reads(k, v, q, **opts, use_kernel=False)
+    with patch.object(micro_dplr, "_dplr_read_kernel", wraps=micro_dplr._dplr_read_kernel) as read:
+        result = net.chunk_prefill_reads(k, v, q, **opts, use_kernel=True)
+        read.assert_called_once()
+    for actual, expected in zip(result, ref, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=3e-4, atol=3e-5)
+    assert torch.equal(result[1][0], state[0])
+    if not multi:
+        assert torch.equal(result[2], ref[2])
+
+
+@requires_cuda
+@pytest.mark.parametrize("mode,rank,count_mode,readout_mode,options", [
+    ("ortho_dplr", 64, "raw", "learned", {}),
+    ("dir_dplr", 128, "neff_eta", "learned",
+     dict(ortho_read=True, decoupled_gate=True, alpha_local_only=True)),
+    ("kda", 256, "neff_unit_groupmean", "zero_read", dict(decoupled_gate=True)),
+    ("kda", 64, "neff_unit", "linear", dict(dynamic_gate=False, count_free=True)),
+])
+@torch.no_grad()
+def test_tilelang_fused_decode(mode, rank, count_mode, readout_mode, options):
+    torch.manual_seed(321)
+    net = _serving_net(mode, rank, multiscale_decay=True, w_logit_max=0.0, **options).cuda()
+    k, v = torch.randn(2, 4, 2, 64, device="cuda", dtype=torch.bfloat16)
+    q, local = torch.randn(2, 4, 4, 64, device="cuda")
+    logz = torch.randn(4, 4, device="cuda")
+    state = torch.randn(4, 4, rank, 32, device="cuda", dtype=torch.float16) * 0.1
+    count = (torch.arange(4, device="cuda") + 5 if count_mode == "raw"
+             else torch.rand(4, 2, 2, device="cuda") * 5)
+    valid = torch.tensor([True, False, True, True], device="cuda")
+    opts = dict(state=state, count=count, valid=valid, count_mode=count_mode,
+                state_dtype=torch.float16, readout_mode=readout_mode)
+    args = k, v, q, logz, local
+    ref = _decode_reference(net, *args, **opts)
+    with patch.object(micro_dplr, "_decode_blend_kernel",
+                      wraps=micro_dplr._decode_blend_kernel) as blend:
+        out, final, counts = net.decode_step_fast(
+            *args, **opts, cap=3, linear_scale=0.27, use_kernel=True,
+        )
+        blend.assert_called_once()
+    torch.testing.assert_close(out, ref[0], rtol=5e-4, atol=3e-4)
+    torch.testing.assert_close(final, ref[1], rtol=1e-3, atol=2e-5)
+    torch.testing.assert_close(counts, ref[2], rtol=3e-5, atol=3e-6)
+    assert torch.equal(out[1], local[1]) and torch.equal(final[1], state[1])
+
 
 
 def test_chronological_targets_recover_dense_attention():

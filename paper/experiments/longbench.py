@@ -14,6 +14,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import tilelang
+import tilelang.language as T
 import torch
 import torch.multiprocessing as mp
 from safetensors.torch import load_file
@@ -217,8 +219,20 @@ def evaluate(args):
                 print(json.dumps(record, allow_nan=False), file=target, flush=True)
 
 
-def _compact_readout(net, st, spec, key, value, q, logz, local, valid):
+def _compact_readout(net, st, spec, key, value, q, logz, local, valid, *,
+                     fast_prefill: bool = False, fast_decode: bool = False, decode=False):
     """Scan each row independently and blend only queries that caused a write."""
+    # Fast prefill carries FP32 across slabs. Round once on entry to decode.
+    if decode and fast_prefill and "state" in st and st["state"].dtype == torch.float32:
+        st["state"] = st["state"].half()
+    if decode and fast_decode and not spec.local_only:
+        out, state, st["count"] = net.decode_step_fast(
+            key, value, q, logz, local, state=st.get("state"), count=st.get("count"),
+            count_mode=spec.count_mode, cap=spec.cap, readout_mode=spec.readout_mode,
+            linear_scale=spec.linear_scale, valid=valid,
+        )
+        st["state"] = state.squeeze(0)
+        return out
     blocks = local.unflatten(-1, (net.blocks, net.dv))
     if spec.local_only:
         reads = torch.zeros_like(blocks)
@@ -226,9 +240,12 @@ def _compact_readout(net, st, spec, key, value, q, logz, local, valid):
                  if valid is None else valid.cumsum(1))
         counts = steps + (st["count"][:, None] if "count" in st else 0)
     else:
-        reads, state, counts = net.sequential_reads(
+        chunked = fast_prefill and not decode
+        scan = net.chunk_prefill_reads if chunked else net.sequential_reads
+        reads, state, counts = scan(
             key, value, q, count_mode=spec.count_mode, initial_state=st.get("state"),
             initial_count=st.get("count"), valid=valid,
+            state_dtype=torch.float32 if chunked else torch.float16,
         )
         st["state"] = state.squeeze(0)
     st["count"] = counts[:, -1].clone()
@@ -242,7 +259,34 @@ def _compact_readout(net, st, spec, key, value, q, logz, local, valid):
     return out if valid is None else torch.where(valid[..., None, None], out, local)
 
 
-def blockwise_decode_step(net, st, q, k, v, *, cap=None, spec=None):
+@tilelang.jit
+def _decode_logz_kernel(width):
+    rows = T.dynamic("rows")
+    padded = (width + 127) // 128 * 128
+
+    @T.prim_func
+    def kernel(
+        Scores: T.Tensor((rows, width), "float32"),
+        LogZ: T.Tensor((rows,), "float32"),
+    ):
+        with T.Kernel(rows, threads=128) as row:
+            scores = T.alloc_fragment((padded,), "float32")
+            maximum = T.alloc_fragment((1,), "float32")
+            total = T.alloc_fragment((1,), "float32")
+            for j in T.Parallel(padded):
+                scores[j] = T.if_then_else(j < width, Scores[row, j], -T.infinity("float32"))
+            T.reduce_max(scores, maximum, dim=0)
+            for j in T.Parallel(padded):
+                scores[j] = T.exp(scores[j] - maximum[0])
+            T.reduce_sum(scores, total, dim=0)
+            for _ in T.Parallel(1):
+                LogZ[row] = maximum[0] + T.log(total[0])
+
+    return kernel
+
+
+def blockwise_decode_step(net, st, q, k, v, *, cap=None, spec=None,
+                          fast_prefill: bool = False, fast_decode: bool = False):
     """Advance a batch, including rows that have not yet filled their bank."""
     evicted = []
     partial = st.get("mixed", False)
@@ -254,18 +298,26 @@ def blockwise_decode_step(net, st, q, k, v, *, cap=None, spec=None):
     # Keep the reduction width and float4 alignment independent of the row's
     # batch index, including the 1443-slot cache.
     rows = scores.flatten(0, 2)
-    cols, extra = -rows.size(1) % 4, max(0, 32 - len(rows))
-    aligned = (torch.nn.functional.pad(rows, (0, cols, 0, extra), value=-torch.inf)
-               if cols or extra else rows)
-    logz = aligned.logsumexp(-1)[:len(rows)].view(len(q), 1, -1)
+    if fast_decode and not spec.local_only and rows.is_cuda:
+        logz = rows.new_empty(len(rows))
+        with torch.cuda.device(rows.device):
+            _decode_logz_kernel(rows.size(1))(rows.contiguous(), logz)
+    else:
+        cols, extra = -rows.size(1) % 4, max(0, 32 - len(rows))
+        aligned = (torch.nn.functional.pad(rows, (0, cols, 0, extra), value=-torch.inf)
+                   if cols or extra else rows)
+        logz = aligned.logsumexp(-1)[:len(rows)]
+    logz = logz.view(len(q), 1, -1)
     valid = (st["cache"][0][:, None] > st["cache"][1].size(2)) if partial else None
     if len(q) == 1:
         evicted = [x.unsqueeze(0) for x in evicted]
-    return _compact_readout(net, st, spec, *evicted, q, logz, local, valid)
+    return _compact_readout(net, st, spec, *evicted, q, logz, local, valid, decode=True,
+                            fast_prefill=fast_prefill, fast_decode=fast_decode)
 
 
 def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
-                              hidden_states, position_embeddings, spec=None, **kwargs):
+                              hidden_states, position_embeddings, spec=None,
+                              fast_prefill: bool = False, fast_decode: bool = False, **kwargs):
     idx = layer.layer_idx
     batch, length = hidden_states.shape[:2]
     cache = kwargs.get("cache", kwargs.get("past_key_values"))
@@ -300,18 +352,21 @@ def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
     else:
         mask = None
     q, k, v, gate = projections(layer, hidden_states, position_embeddings)
-    out = _compact_stream(net, slots, cap, spec, st, q, k, v, mask=mask)
+    out = _compact_stream(net, slots, cap, spec, st, q, k, v, mask=mask,
+                          fast_prefill=fast_prefill, fast_decode=fast_decode)
     return layer.o_proj((out * gate.float()).flatten(2).to(hidden_states)), None
 
 
-def _compact_stream(net, slots, cap, spec, st, q, k, v, mask=None):
+def _compact_stream(net, slots, cap, spec, st, q, k, v, mask=None, *,
+                    fast_prefill: bool = False, fast_decode: bool = False):
     previous = st.get("cache")
     capacity = slots + WINDOW + SINKS
     seen = st.get("seen", 0 if previous is None else capacity)
     st["seen"] = seen + q.size(1)
     st["mixed"] = st.get("mixed", False) or (mask is not None)
     if q.size(1) == 1 and mask is None and seen >= capacity:
-        return blockwise_decode_step(net, st, q, k, v, cap=cap, spec=spec)
+        return blockwise_decode_step(net, st, q, k, v, cap=cap, spec=spec,
+                                     fast_prefill=fast_prefill, fast_decode=fast_decode)
 
     local, logz, trace, geom, start = retain(
         q, k, v, slots=slots, window=WINDOW, sinks=SINKS, cache=previous, mask=mask,
@@ -331,7 +386,8 @@ def _compact_stream(net, slots, cap, spec, st, q, k, v, mask=None):
             )
         local[:, start:] = _compact_readout(
             net, st, spec, key, value, q[:, start:], logz[:, start:], local[:, start:],
-            valid if st["mixed"] else None,
+            valid if st["mixed"] else None, decode=q.size(1) == 1,
+            fast_prefill=fast_prefill, fast_decode=fast_decode,
         )
     st["geom"] = geom
     st["cache"] = pack_cache(
@@ -342,7 +398,8 @@ def _compact_stream(net, slots, cap, spec, st, q, k, v, mask=None):
 
 
 @contextmanager
-def compact_policy(model, spec, nets, *, gqa_layers=None):
+def compact_policy(model, spec, nets, *, gqa_layers=None,
+                   fast_prefill: bool = False, fast_decode: bool = False):
     """Keep compact KV and recurrent states private to each generation request."""
     layer_states = {}
     with ExitStack() as stack:
@@ -351,8 +408,11 @@ def compact_policy(model, spec, nets, *, gqa_layers=None):
             for i in global_attention_layers(model) if gqa_layers is None else gqa_layers:
                 layer = model.model.layers[i].self_attn
                 net = None if spec.arm in ("kv384", "kv415") else nets[i]
+                if fast_decode and net is not None and not spec.local_only:
+                    net.prepare_decode_cache()
                 fn = partial(compact_blockwise_forward, layer, net, spec.slots, spec.cap,
-                             layer_states, spec=spec)
+                             layer_states, spec=spec, fast_prefill=fast_prefill,
+                             fast_decode=fast_decode)
                 stack.enter_context(patch.object(layer, "forward", fn))
         yield layer_states
 
@@ -373,7 +433,8 @@ def prefill_compact(model, ids, positions, *, prefill_chunk=None, attention_mask
 
 @torch.no_grad()
 def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None,
-                   prefill_chunk: int | None = None):
+                   prefill_chunk: int | None = None, fast_prefill: bool = False,
+                   fast_decode: bool = False):
     """Run the legacy modes or a frozen P0 deployment through compact prefill and decode."""
     if spec is None:
         family = "lfm3" if model.config.get_text_config().model_type == "lfm3" else "qwen"
@@ -389,7 +450,8 @@ def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None
         if mode == "decoupled":
             options["decoupled_gate"] = True
         spec = P0DeploymentSpec.for_arm(family, arm, **options)
-    with compact_policy(model, spec, nets, gqa_layers=gqa_layers):
+    with compact_policy(model, spec, nets, gqa_layers=gqa_layers,
+                        fast_prefill=fast_prefill, fast_decode=fast_decode):
         prompt_len = ids.size(1)
         pos = torch.arange(prompt_len, device=ids.device)[None]
         res = prefill_compact(model, ids, pos, prefill_chunk=prefill_chunk)
