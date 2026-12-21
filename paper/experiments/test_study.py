@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+import tilelang
 import torch
 import torch.nn.functional as F
 from transformers.models.lfm3.modeling_lfm3 import (
@@ -23,6 +24,7 @@ from transformers.models.lfm3.modeling_lfm3 import (
 )
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
+from any2rwkv.tmix import base
 from any2rwkv.tmix.base import HybridSwaRwkvAttention, HybridSwaState, _HeavyHitterEvictor
 from any2rwkv.tmix.micro_dplr import MicroHeadDPLR
 from examples.qwen3_5.modeling import (
@@ -204,6 +206,166 @@ def test_chunk_window_totals_and_trace(device, window):
                                 pos.cpu(), mask.cpu(), window, sinks, m)
     for actual, target in zip(trace, ref, strict=True):
         torch.testing.assert_close(actual.cpu(), target, rtol=0, atol=0)
+
+
+def _check_salience_lifetimes(batch, slots, continued, device):
+    heads, window, sinks = 2, 19, 4
+    length = 137 if continued else window + sinks + slots + 73
+    start = torch.arange(batch) * 13 + slots + window + sinks if continued else torch.zeros(
+        batch, dtype=torch.long,
+    )
+    pos = start[:, None] + torch.arange(length)
+    valid = torch.arange(length) < length - torch.arange(batch)[:, None] * 31
+    # Equal incoming scores fill the bank in slot order, then lose every tie.
+    scores = torch.ones(batch, heads, window + length)
+    scores[:, 1] = torch.arange(window + length)
+    old = None
+    if continued:
+        old = torch.ones(batch, heads, slots)
+        # A single low slot is replaced at every step, including 63 -> 64.
+        old[:, 1] = 1000
+        old[:, 1, -1] = -1
+        scores[:, 0, 1] = torch.nextafter(torch.tensor(1.), torch.tensor(2.))
+        scores[:, 0, 63:66] = 2
+    ref = _HeavyHitterEvictor()(
+        scores, None if old is None else SimpleNamespace(sal_score=old),
+        pos, valid, window, sinks, slots,
+    )
+    trace = base._salience_trace_fast(
+        scores.to(device), None if old is None else SimpleNamespace(sal_score=old.to(device)),
+        pos.to(device), valid.to(device), window, sinks, slots,
+    )
+    trace = base._FastSalienceTrace(*(x.cpu() for x in trace))
+    assert trace.source.shape == (batch, heads, (length + 63) // 64, slots + 64)
+    assert trace.source.dtype == torch.int32
+    assert trace.birth.dtype == trace.death.dtype == torch.uint8
+    for name in ("writes", "final", "scores", "win_sal"):
+        torch.testing.assert_close(getattr(trace, name), getattr(ref, name), rtol=0, atol=0)
+    # Compare every source (including old bank and ring) as a multiset per query.
+    for c, first in enumerate(range(0, length, 64)):
+        size = min(64, length - first)
+        u = torch.arange(size)[:, None]
+        keep = (trace.birth[:, :, c, None] <= u) & (u < trace.death[:, :, c, None])
+        live = trace.source[:, :, c, None].expand_as(keep).masked_fill(~keep, -1)
+        expected = ref.candidates[:, :, c, None].expand_as(keep).gather(
+            -1, ref.slots[:, :, c, :size],
+        )
+        assert torch.equal(live.sort().values, F.pad(expected, (0, 64), value=-1).sort().values)
+    queries = torch.arange(length)[None]
+    assert torch.equal(trace.mask(queries), ref.mask(queries))
+    if continued:
+        assert torch.equal(trace.birth[0, 1, 0, slots:], torch.arange(64))
+        assert torch.equal(trace.death[0, 1, 0, slots:], torch.arange(1, 65))
+        assert trace.death[0, 1, 1, -65] == 0
+
+
+@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("slots", [384, 415])
+@pytest.mark.parametrize("continued", [False, True])
+def test_salience_lifetimes(batch, slots, continued):
+    _check_salience_lifetimes(batch, slots, continued, "cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("slots", [384, 415, 447])
+def test_tilelang_eviction_lifetimes(slots):
+    for continued in (False, True):
+        _check_salience_lifetimes(4, slots, continued, "cuda")
+
+
+def test_salience_kernels_lower_on_cpu():
+    target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_120"})
+    with target:
+        for width, groups, slots in [(128, 4, 384), (256, 4, 415), (256, 6, 447)]:
+            geom = (2, groups, width, 1024)
+            scale = width**-0.5
+            for fn, args in (
+                (base._salience_window_kernel, (*geom, 4, slots, scale)),
+                (base._salience_totals_kernel, (*geom, 4, slots, scale)),
+                (base._eviction_trace_fast, (2, 1024, slots)),
+                (base._salience_merge_kernel, (*geom, slots, scale)),
+            ):
+                assert tilelang.lower(fn.get_tir(*args), target=target).kernel_source
+
+
+def _check_fast_salience(width, groups, slots, device):
+    torch.manual_seed(824)
+    batch, heads, window, sinks = 2, 2, 19, 4
+    length = slots + window + sinks + 73
+    data = torch.randn(batch, length, heads * (groups + 2), width, dtype=torch.bfloat16)
+    q, k, v = data.split((heads * groups, heads, heads), 2)
+    mask = torch.ones(batch, length, dtype=torch.bool)
+    mask[1, :5] = False
+    mask[1, 67:99:2] = False
+    mask[1, -9:] = False
+    atol = 3e-5 if device == "cuda" else 2e-6
+    for cuts in ((0, length), (0, 1, 3, 66, 130, 195, length - 41, length)):
+        cache = reference = None
+        for lo, hi in zip(cuts[:-1], cuts[1:], strict=True):
+            slab = [x[:, lo:hi] for x in (q, k, v)]
+            valid = mask[:, lo:hi] if len(cuts) > 2 else None
+            inputs = [x.to(device) for x in slab]
+            ref, z, orig, geom, start = retain(*slab, slots, window, sinks,
+                                              cache=reference, mask=valid)
+            local, log_z, trace, _, first = retain(
+                *inputs, slots, window, sinks, cache=cache, fast=True,
+                mask=None if valid is None else valid.to(device),
+            )
+            assert local.dtype == log_z.dtype == torch.float32
+            assert start == first
+            assert torch.equal(trace.writes.cpu(), orig.writes)
+            assert torch.equal(trace.final.cpu(), orig.final)
+            torch.testing.assert_close(local.cpu(), ref, atol=atol, rtol=1e-5)
+            torch.testing.assert_close(log_z.cpu(), z, atol=atol, rtol=1e-5)
+            opts = dict(window=window, sinks=sinks, return_batched=True)
+            actual = evictions(*inputs[1:], trace, start, cache=cache, **opts)
+            expected = evictions(*slab[1:], orig, start, cache=reference, **opts)
+            for x, y in zip(actual, expected, strict=True):
+                assert torch.equal(x.cpu(), y)
+            reference = pack_cache(geom, *(x.transpose(1, 2) for x in slab[1:]), orig,
+                                   previous=reference)
+            cache = pack_cache(geom, *(x.transpose(1, 2) for x in inputs[1:]), trace,
+                               previous=cache)
+            for x, y in zip(cache[:3], reference[:3], strict=True):
+                assert torch.equal(x.cpu(), y)
+            torch.testing.assert_close(cache[3].cpu(), reference[3], atol=atol, rtol=1e-5)
+
+
+@pytest.mark.parametrize("width,groups,slots", [(128, 4, 384), (256, 4, 415), (256, 6, 447)])
+def test_fast_salience_merge(width, groups, slots):
+    _check_fast_salience(width, groups, slots, "cpu")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("width,groups,slots", [(128, 4, 415), (256, 4, 384), (256, 6, 447)])
+def test_tilelang_fast_salience(width, groups, slots):
+    _check_fast_salience(width, groups, slots, "cuda")
+
+
+@pytest.mark.parametrize("window,sinks", [(1024, 4), (1, 0)])
+def test_fast_salience_causality(window, sinks):
+    torch.manual_seed(659)
+    first = window + sinks
+    length = first + 384 + 17
+    q = torch.randn(1, length, 4, 128)
+    k, v = torch.randn(2, 1, length, 1, 128)
+    # On its first query in the bank the outgoing key dominates the window by
+    # more than the FP32 exponential range. It must be visible immediately.
+    q[..., 0] = 0
+    k[:, sinks, :, 0] = q[:, first, :, 0] = 128
+    args = (q, k, v, 384, window, sinks)
+    local, z, trace, _, _ = retain(*args, fast=True)
+    ref, log_z, original, _, _ = retain(*args)
+    assert torch.equal(trace.writes, original.writes)
+    torch.testing.assert_close(local[:, first], v[:, sinks].expand(-1, 4, -1))
+    torch.testing.assert_close(local, ref, rtol=1e-5, atol=2e-6)
+    torch.testing.assert_close(z, log_z, rtol=1e-5, atol=2e-6)
+    for x in (q, k, v):
+        x[:, -7:].normal_(std=4)
+    changed, z2, later, _, _ = retain(*args, fast=True)
+    assert torch.equal(trace.writes[..., :-7], later.writes[..., :-7])
+    assert torch.equal(local[:, :-7], changed[:, :-7])
+    assert torch.equal(z[:, :-7], z2[:, :-7])
 
 
 @pytest.mark.parametrize(("slots", "group"), [(384, 4), (417, 4), (2996, 4), (5356, 6)])
@@ -1377,6 +1539,27 @@ def test_tilelang_decode_logz(width):
     longbench._decode_logz_kernel(width)(scores[:8], single)
     assert torch.equal(single, out[:8])
 
+
+
+@pytest.mark.parametrize("salience,prefill", [(True, False), (False, True), (True, True)])
+def test_independent_salience_dispatch(tiny_lfm3, monkeypatch, salience, prefill):
+    monkeypatch.setattr(longbench, "WINDOW", 8)
+    spec = micro_eval.P0DeploymentSpec.for_arm("lfm3", "rwkv384", base_slots=6)
+    net = MicroHeadDPLR(1, 2, 64, 1, 64).eval()
+    ids = torch.randint(3, 32, (1, 39))
+    args = (tiny_lfm3, None, {0: net}, ids, set(), 2)
+    with (
+        patch.object(base, "_salience_attention_fast", wraps=base._salience_attention_fast) as fast,
+        patch.object(net, "chunk_prefill_reads", wraps=net.chunk_prefill_reads) as scan,
+    ):
+        ref = longbench.greedy_compact(*args, mode=spec.arm, spec=spec, prefill_chunk=13)
+        fast.assert_not_called()
+        scan.assert_not_called()
+        actual = longbench.greedy_compact(*args, mode=spec.arm, spec=spec, prefill_chunk=13,
+                                          fast_salience=salience, fast_prefill=prefill)
+        assert fast.call_count == (3 if salience else 0)
+        assert scan.call_count == (2 if prefill else 0)
+        assert actual == ref
 
 
 @pytest.mark.parametrize("fast_prefill,fast_decode", [(False, True), (True, False), (True, True)])

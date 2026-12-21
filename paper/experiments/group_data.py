@@ -144,7 +144,7 @@ class _MaskedTrace:
 
 
 def retain(q, k, v, slots=384, window=1024, sinks=4, *, cache=None, mask=None,
-           physical_order=None):
+           physical_order=None, fast: bool = False):
     """Run a slab, returning a query-aligned trace and the first possible write offset."""
     if physical_order is None:
         physical_order = q.device.type == "cpu"
@@ -188,6 +188,7 @@ def retain(q, k, v, slots=384, window=1024, sinks=4, *, cache=None, mask=None,
     ring = cursor[:, None] + torch.arange(-window, n, device=q.device)
     local, logz, trace = HybridSwaRwkvAttention._salience_attention(
         layer, q, *history, pos, mask, previous, ring_order, ring, physical_order=physical_order,
+        fast=fast,
     )
     if mask is not None:
         local = local[rows, destination].masked_fill(~valid[..., None, None], 0)

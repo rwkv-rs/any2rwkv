@@ -236,6 +236,316 @@ def _eviction_trace(heads, window, capacity, chunk):
 _SAL_CHUNK = 64
 
 
+@T.macro
+def _salience_update(logits, value, numerator, maximum, normalizer):
+    """Extend one online softmax with a masked tile, retaining an FP32 numerator."""
+    rows, cols = logits.shape
+    width = value.shape[1]
+    peak = T.alloc_fragment((rows,), "float32")
+    factor = T.alloc_fragment((rows,), "float32")
+    mass = T.alloc_fragment((rows,), "float32")
+    high = T.alloc_fragment((rows, cols), "bfloat16")
+    low = T.alloc_fragment((rows, cols), "bfloat16")
+    T.reduce_max(logits, peak, dim=1)
+    for i in T.Parallel(rows):
+        peak[i] = T.max(peak[i], maximum[i])
+        factor[i] = T.exp(maximum[i] - peak[i])
+        maximum[i] = peak[i]
+    for i, j in T.Parallel(rows, cols):
+        logits[i, j] = T.exp(logits[i, j] - peak[i])
+        high[i, j] = T.cast(logits[i, j], "bfloat16")
+        low[i, j] = T.cast(logits[i, j] - T.cast(high[i, j], "float32"), "bfloat16")
+    T.reduce_sum(logits, mass, dim=1)
+    for i in T.Parallel(rows):
+        normalizer[i] = normalizer[i] * factor[i] + mass[i]
+    for i, d in T.Parallel(rows, width):
+        numerator[i, d] *= factor[i]
+    T.gemm(high, value, numerator, policy=T.GemmWarpPolicy.FullRow)
+    T.gemm(low, value, numerator, policy=T.GemmWarpPolicy.FullRow)
+
+
+@tilelang.jit
+def _salience_window_kernel(heads, groups, width, window, sinks, capacity, scale):
+    batch, length = T.dynamic("batch, length")
+    rows, cols = _SAL_CHUNK, 32
+    query_shape = (batch, length, heads * groups, width)
+    history = (batch, heads, capacity + window + length, width)
+    sink_shape = (batch, heads, max(sinks, 1), width)
+
+    @T.prim_func
+    def kernel(
+        Q: T.Tensor(query_shape, "bfloat16"),
+        K: T.Tensor(history, "bfloat16"),
+        V: T.Tensor(history, "bfloat16"),
+        SinkK: T.Tensor(sink_shape, "bfloat16"),
+        SinkV: T.Tensor(sink_shape, "bfloat16"),
+        Start: T.Tensor((batch,), "int32"),
+        Output: T.Tensor(query_shape, "float32"),
+        Max: T.Tensor(query_shape[:3], "float32"),
+        Sum: T.Tensor(query_shape[:3], "float32"),
+    ):
+        with T.Kernel(T.ceildiv(length, rows), heads * groups, batch, threads=128) as (c, h, b):
+            q = T.alloc_shared((rows, width), "bfloat16")
+            k = T.alloc_shared((cols, width), "bfloat16")
+            v = T.alloc_shared((cols, width), "bfloat16")
+            logits = T.alloc_fragment((rows, cols), "float32")
+            out = T.alloc_fragment((rows, width), "float32")
+            peak = T.alloc_fragment((rows,), "float32")
+            mass = T.alloc_fragment((rows,), "float32")
+            first = c * rows
+            g = h // groups
+            for i, d in T.Parallel(rows, width):
+                q[i, d] = T.if_then_else(first + i < length, Q[b, first + i, h, d], 0)
+            T.clear(out)
+            T.clear(mass)
+            # A finite starting max keeps fully masked tiles at zero mass.
+            T.fill(peak, T.min_value("float32"))
+            # Ring column j denotes absolute position Start + j - window.
+            # Process sinks separately and skip their copies in the ring.
+            end = window + T.min(length, first + rows)
+            begin = T.min(end, T.max(first + 1, window + sinks - Start[b]))
+            for tile in T.serial(-T.ceildiv(sinks, cols), T.ceildiv(end - begin, cols)):
+                offset = T.if_then_else(tile < 0, sinks, begin) + tile * cols
+                for j, d in T.Parallel(cols, width):
+                    col = offset + j
+                    if tile < 0:
+                        k[j, d] = T.if_then_else(col >= 0, SinkK[b, g, col, d], 0)
+                        v[j, d] = T.if_then_else(col >= 0, SinkV[b, g, col, d], 0)
+                    else:
+                        k[j, d] = T.if_then_else(col < end, K[b, g, capacity + col, d], 0)
+                        v[j, d] = T.if_then_else(col < end, V[b, g, capacity + col, d], 0)
+                T.gemm(q, k, logits, transpose_B=True, clear_accum=True,
+                       policy=T.GemmWarpPolicy.FullRow)
+                for i, j in T.Parallel(rows, cols):
+                    t = first + i
+                    col = offset + j
+                    valid = T.if_then_else(tile < 0, col >= 0 and col <= Start[b] + t,
+                                           col > t and col <= t + window)
+                    logits[i, j] = T.if_then_else(valid, logits[i, j] * scale,
+                                                  -T.infinity("float32"))
+                _salience_update(logits, v, out, peak, mass)
+            for i, d in T.Parallel(rows, width):
+                if first + i < length:
+                    Output[b, first + i, h, d] = out[i, d]
+            for i in T.Parallel(rows):
+                if first + i < length:
+                    Max[b, first + i, h] = peak[i]
+                    Sum[b, first + i, h] = mass[i]
+
+    return kernel
+
+
+@tilelang.jit
+def _salience_totals_kernel(heads, groups, width, window, sinks, capacity, scale):
+    batch, length = T.dynamic("batch, length")
+    keys, steps = 64, 8
+    rows = steps * groups
+
+    @T.prim_func
+    def kernel(
+        Q: T.Tensor((batch, length, heads * groups, width), "bfloat16"),
+        K: T.Tensor((batch, heads, capacity + window + length, width), "bfloat16"),
+        Start: T.Tensor((batch,), "int32"),
+        Mask: T.Tensor((batch, length), "bool"),
+        Max: T.Tensor((batch, length, heads * groups), "float32"),
+        Sum: T.Tensor((batch, length, heads * groups), "float32"),
+        Totals: T.Tensor((batch, heads, window + length), "float32"),
+    ):
+        with T.Kernel(T.ceildiv(window + length, keys), heads, batch, threads=128) as (c, h, b):
+            k = T.alloc_shared((keys, width), "bfloat16")
+            q = T.alloc_shared((rows, width), "bfloat16")
+            logits = T.alloc_fragment((keys, rows), "float32")
+            probs = T.alloc_shared((rows, keys), "float32")
+            lane = T.get_thread_binding()
+            source = c * keys + lane
+            score = T.alloc_var("float32", init=0.0)
+            if lane < keys and source < window + length:
+                score = Totals[b, h, source]
+            for j, d in T.Parallel(keys, width):
+                col = c * keys + j
+                k[j, d] = T.if_then_else(col < window + length, K[b, h, capacity + col, d], 0)
+            # Each key owns its entire sum. Visit only queries with lag in [1, W).
+            begin = T.max(0, c * keys - window + 1)
+            end = T.min(length, c * keys + keys - 1)
+            for tile in T.serial(T.ceildiv(end - begin, steps)):
+                first = begin + tile * steps
+                for i, d in T.Parallel(rows, width):
+                    t = first + i // groups
+                    g = h * groups + i % groups
+                    q[i, d] = T.if_then_else(t < length, Q[b, t, g, d], 0)
+                T.gemm(k, q, logits, transpose_B=True, clear_accum=True)
+                for j, i in T.Parallel(keys, rows):
+                    t = first + i // groups
+                    g = h * groups + i % groups
+                    probs[i, j] = T.if_then_else(
+                        t < length, T.exp(logits[j, i] * scale - Max[b, t, g]) / Sum[b, t, g], 0,
+                    )
+                if lane < keys and source >= window + sinks - Start[b]:
+                    for i in T.serial(steps):
+                        t = first + i
+                        if t < length and t < source and source < t + window and Mask[b, t]:
+                            contribution = T.alloc_var("float32", init=0.0)
+                            for r in T.unroll(groups):
+                                contribution += probs[i * groups + r, lane]
+                            score += contribution
+            if lane < keys and source < window + length:
+                Totals[b, h, source] = score
+
+    return kernel
+
+
+@tilelang.jit
+def _eviction_trace_fast(heads, window, capacity):
+    batch, length = T.dynamic("batch, length")
+    chunk = _SAL_CHUNK
+    size = capacity + chunk
+    shape = (batch, heads, T.ceildiv(length, chunk), size)
+    threads = 32 if capacity <= 1024 else 128
+    padded = (capacity + threads - 1) // threads * threads
+
+    @T.prim_func
+    def kernel(
+        Scores: T.Tensor((batch, heads, window + length), "float32"),
+        Old: T.Tensor((batch, heads, capacity), "float32"),
+        Bounds: T.Tensor((batch, 2), "int64"),
+        Writes: T.Tensor((batch, heads, length), "int64"),
+        Source: T.Tensor(shape, "int32"),
+        Birth: T.Tensor(shape, "uint8"),
+        Death: T.Tensor(shape, "uint8"),
+        Final: T.Tensor((batch, heads, capacity), "int64"),
+    ):
+        with T.Kernel(heads, batch, threads=threads) as (h, b):
+            priority = T.alloc_fragment((padded,), "float32")
+            indices = T.alloc_fragment((padded,), "int32")
+            minimum = T.alloc_fragment((1,), "float32")
+            index = T.alloc_fragment((1,), "int32")
+            bank = T.alloc_fragment((padded,), "int32")
+            refresh = T.alloc_var("bool", init=True)
+            layout = T.Fragment((padded,), forward_thread_fn=lambda j: j % threads,
+                                forward_index_fn=lambda j: j // threads)
+            T.annotate_layout({priority: layout, indices: layout, bank: layout})
+            for j in T.Parallel(padded):
+                if j < capacity:
+                    priority[j] = Old[b, h, j]
+                    bank[j] = T.if_then_else(Old[b, h, j] >= 0, j, -1)
+                else:
+                    priority[j] = T.infinity("float32")
+
+            for c in T.serial(T.ceildiv(length, chunk)):
+                for j in T.Parallel(padded):
+                    if j < capacity:
+                        Source[b, h, c, j] = bank[j]
+                        Birth[b, h, c, j] = 0
+                        Death[b, h, c, j] = T.if_then_else(bank[j] >= 0, chunk, 0)
+                for u in T.Parallel(chunk):
+                    Source[b, h, c, capacity + u] = -1
+                    Birth[b, h, c, capacity + u] = 0
+                    Death[b, h, c, capacity + u] = 0
+                T.sync_threads()
+                for u in T.serial(T.min(chunk, length - c * chunk)):
+                    t = c * chunk + u
+                    evict = t >= Bounds[b, 0] and t < Bounds[b, 1]
+                    if refresh:
+                        T.reduce_min(priority, minimum, dim=0)
+                        for j in T.Parallel(padded):
+                            indices[j] = T.if_then_else(priority[j] == minimum[0], j, capacity)
+                        T.reduce_min(indices, index, dim=0)
+                    refresh = evict and Scores[b, h, t] > minimum[0]
+                    if refresh:
+                        for j in T.Parallel(padded):
+                            if j == index[0]:
+                                # The slot's owner closes the previous lifetime, even
+                                # when that candidate was born earlier in this chunk.
+                                old = bank[j]
+                                Writes[b, h, t] = old
+                                if old >= 0:
+                                    prev = T.if_then_else(old < capacity + c * chunk,
+                                                          j, old - c * chunk)
+                                    Death[b, h, c, prev] = u
+                                bank[j] = capacity + t
+                                priority[j] = Scores[b, h, t]
+                                Source[b, h, c, capacity + u] = capacity + t
+                                Birth[b, h, c, capacity + u] = u
+                                Death[b, h, c, capacity + u] = chunk
+                    else:
+                        for _ in T.Parallel(1):
+                            Writes[b, h, t] = T.if_then_else(evict, capacity + t, -1)
+            for j in T.Parallel(padded):
+                if j < capacity:
+                    Final[b, h, j] = bank[j]
+
+    return kernel
+
+
+@tilelang.jit
+def _salience_merge_kernel(heads, groups, width, window, capacity, scale):
+    batch, length = T.dynamic("batch, length")
+    rows, cols = _SAL_CHUNK, 32
+    query_shape = (batch, length, heads * groups, width)
+    history = (batch, heads, capacity + window + length, width)
+    size = capacity + rows
+    shape = (batch, heads, T.ceildiv(length, rows), size)
+
+    @T.prim_func
+    def kernel(
+        Q: T.Tensor(query_shape, "bfloat16"),
+        K: T.Tensor(history, "bfloat16"),
+        V: T.Tensor(history, "bfloat16"),
+        Source: T.Tensor(shape, "int32"),
+        Birth: T.Tensor(shape, "uint8"),
+        Death: T.Tensor(shape, "uint8"),
+        Output: T.Tensor(query_shape, "float32"),
+        Max: T.Tensor(query_shape[:3], "float32"),
+        Sum: T.Tensor(query_shape[:3], "float32"),
+    ):
+        with T.Kernel(T.ceildiv(length, rows), heads * groups, batch, threads=128) as (c, h, b):
+            q = T.alloc_shared((rows, width), "bfloat16")
+            k = T.alloc_shared((cols, width), "bfloat16")
+            v = T.alloc_shared((cols, width), "bfloat16")
+            source = T.alloc_shared((cols,), "int32")
+            birth = T.alloc_shared((cols,), "int32")
+            death = T.alloc_shared((cols,), "int32")
+            logits = T.alloc_fragment((rows, cols), "float32")
+            out = T.alloc_fragment((rows, width), "float32")
+            peak = T.alloc_fragment((rows,), "float32")
+            mass = T.alloc_fragment((rows,), "float32")
+            first = c * rows
+            g = h // groups
+            for i, d in T.Parallel(rows, width):
+                q[i, d] = T.if_then_else(first + i < length, Q[b, first + i, h, d], 0)
+            for i, d in T.Parallel(rows, width):
+                out[i, d] = T.if_then_else(first + i < length, Output[b, first + i, h, d], 0)
+            for i in T.Parallel(rows):
+                peak[i] = T.if_then_else(first + i < length, Max[b, first + i, h], 0)
+                mass[i] = T.if_then_else(first + i < length, Sum[b, first + i, h], 1)
+            for tile in T.serial(T.ceildiv(size, cols)):
+                for j in T.Parallel(cols):
+                    col = tile * cols + j
+                    source[j] = T.if_then_else(col < size, Source[b, g, c, col], -1)
+                    birth[j] = T.if_then_else(col < size, T.cast(Birth[b, g, c, col], "int32"), 0)
+                    death[j] = T.if_then_else(col < size, T.cast(Death[b, g, c, col], "int32"), 0)
+                for j, d in T.Parallel(cols, width):
+                    idx = source[j]
+                    k[j, d] = T.if_then_else(idx >= 0, K[b, g, idx, d], 0)
+                    v[j, d] = T.if_then_else(idx >= 0, V[b, g, idx, d], 0)
+                T.gemm(q, k, logits, transpose_B=True, clear_accum=True,
+                       policy=T.GemmWarpPolicy.FullRow)
+                for i, j in T.Parallel(rows, cols):
+                    valid = birth[j] <= i and i < death[j]
+                    logits[i, j] = T.if_then_else(valid, logits[i, j] * scale,
+                                                  -T.infinity("float32"))
+                _salience_update(logits, v, out, peak, mass)
+            # Reuse the window buffers for the normalized result and log partition.
+            for i, d in T.Parallel(rows, width):
+                if first + i < length:
+                    Output[b, first + i, h, d] = out[i, d] / mass[i]
+            for i in T.Parallel(rows):
+                if first + i < length:
+                    Max[b, first + i, h] = peak[i] + T.log(mass[i])
+
+    return kernel
+
+
 class _SalienceTrace(NamedTuple):
     # Source order is [previous salient slots, chronological ring, current tokens].
     writes: torch.Tensor
@@ -348,6 +658,204 @@ class _HeavyHitterEvictor(nn.Module):
         last = counts[:, None] + (ring - start[:, None] - counts[:, None]) % window
         win_sal = scores.gather(2, last[:, None].expand(-1, heads, -1))
         return _SalienceTrace(writes, candidates, slots, final, score, win_sal)
+
+
+class _FastSalienceTrace(NamedTuple):
+    writes: torch.Tensor
+    source: torch.Tensor
+    birth: torch.Tensor
+    death: torch.Tensor
+    final: torch.Tensor
+    scores: torch.Tensor
+    win_sal: torch.Tensor
+
+    def mask(self, queries):
+        """Sample current-slab sources without expanding all chunks into slots."""
+        b, h, length = self.writes.shape
+        rows = torch.arange(b, device=queries.device)[:, None, None]
+        heads = torch.arange(h, device=queries.device)[None, :, None]
+        tile = (rows, heads, queries[:, None] // _SAL_CHUNK)
+        u = queries[:, None, :, None] % _SAL_CHUNK
+        visible = (self.birth[tile] <= u) & (u < self.death[tile])
+        start = self.final.size(-1) + self.win_sal.size(-1)
+        indices = self.source[tile].long().masked_fill(~visible, -1) - start
+        mask = queries.new_zeros(b, h, queries.size(1), length + 1, dtype=torch.bool)
+        return mask.scatter_(-1, (indices + 1).clamp_min(0), True)[..., 1:]
+
+
+def _eviction_lifetimes_cpu(scores, old, bounds, writes, source, birth, death, final):
+    """Cache the first minimum until replacement, tracking the live candidate per slot."""
+    chunk = _SAL_CHUNK
+    b, heads, length = writes.shape
+    capacity = old.size(-1)
+    for row in range(b):
+        begin, end = bounds[row].tolist()
+        for h in range(heads):
+            priority = old[row, h].tolist()
+            bank = [i if p >= 0 else -1 for i, p in enumerate(priority)]
+            incoming = scores[row, h, :length].tolist()
+            evicted = [-1] * length
+            slot = min(range(capacity), key=priority.__getitem__)
+            for c, first in enumerate(range(0, length, chunk)):
+                candidates = bank + [-1] * chunk
+                born = [0] * (capacity + chunk)
+                died = [chunk if j >= 0 else 0 for j in candidates]
+                for t in range(max(first, begin), min(first + chunk, end)):
+                    if incoming[t] <= priority[slot]:
+                        evicted[t] = capacity + t
+                        continue
+                    u = t - first
+                    old_source = evicted[t] = bank[slot]
+                    if old_source >= 0:
+                        prev = slot if old_source < capacity + first else old_source - first
+                        died[prev] = u
+                    candidates[capacity + u] = bank[slot] = capacity + t
+                    born[capacity + u], died[capacity + u] = u, chunk
+                    priority[slot] = incoming[t]
+                    slot = min(range(capacity), key=priority.__getitem__)
+                source[row, h, c] = source.new_tensor(candidates)
+                birth[row, h, c] = birth.new_tensor(born)
+                death[row, h, c] = death.new_tensor(died)
+            writes[row, h] = writes.new_tensor(evicted)
+            final[row, h] = final.new_tensor(bank)
+
+
+def _salience_trace_fast(scores, previous, pos, mask, window, sink, capacity):
+    """Replay source IDs in [old bank | chronological ring | current slab] order."""
+    b, heads, total = scores.shape
+    length = total - window
+    chunk = _SAL_CHUNK
+    counts = mask.sum(1) if mask is not None else pos.new_full((b,), length)
+    start = pos[:, 0].expand(b)
+    bounds = torch.stack(((window + sink - start).clamp_min(0), counts), -1).long()
+    old = (scores.new_full((b, heads, capacity), -1.) if previous is None
+           else previous.sal_score.contiguous())
+    writes = scores.new_empty((b, heads, length), dtype=torch.long)
+    final = writes.new_empty(b, heads, capacity)
+    shape = (b, heads, (length + chunk - 1) // chunk, capacity + chunk)
+    source = scores.new_empty(shape, dtype=torch.int32)
+    birth = scores.new_empty(shape, dtype=torch.uint8)
+    death = torch.empty_like(birth)
+    if scores.is_cuda:
+        with torch.cuda.device(scores.device):
+            _eviction_trace_fast(heads, window, capacity)(
+                scores, old, bounds, writes, source, birth, death, final,
+            )
+    else:
+        _eviction_lifetimes_cpu(scores, old, bounds, writes, source, birth, death, final)
+    priority = torch.cat((old, scores), -1).gather(2, final.clamp_min(0))
+    priority.masked_fill_(final < 0, -1.)
+    ring = torch.arange(window, device=scores.device)
+    last = counts[:, None] + (ring - start[:, None] - counts[:, None]) % window
+    win_sal = scores.gather(2, last[:, None].expand(-1, heads, -1))
+    return _FastSalienceTrace(writes, source, birth, death, final, priority, win_sal)
+
+
+def _salience_attention_cpu(q, k, v, sink_k, sink_v, pos, mask, previous, ring_pos,
+                            totals, window, sinks, capacity, scale):
+    """FP32 reference for the window statistics, chronological sums and lifetime merge."""
+    b, length, heads, width = q.shape
+    h = k.size(1)
+    groups = heads // h
+    query = q.float().unflatten(2, (h, groups)).transpose(1, 2)
+    k, v = k.float(), v.float()
+    peak = q.new_empty((b, h, length, groups), dtype=torch.float32)
+    mass = torch.empty_like(peak)
+    out = peak.new_empty((*peak.shape, width))
+    chunk = _SAL_CHUNK
+    for first in range(0, length, chunk):
+        end = min(first + chunk, length)
+        slab = slice(first, end)
+        history = slice(capacity + first, capacity + window + end)
+        keys = torch.cat((sink_k.float(), k[:, :, history]), 2)
+        values = torch.cat((sink_v.float(), v[:, :, history]), 2)
+        logits = (query[:, :, slab].flatten(2, 3) @ keys.mT) * scale
+        logits = logits.unflatten(2, (end - first, groups))
+        t = pos[:, slab, None]
+        j = ring_pos[:, None, first:window + end]
+        recent = (j >= sinks) & (j <= t) & (t - j < window)
+        valid = torch.cat((torch.arange(sinks) <= t, recent), -1)
+        logits.masked_fill_(~valid[:, None, :, None], -torch.inf)
+        peak[:, :, slab] = logits.amax(-1)
+        p = (logits - peak[:, :, slab, :, None]).exp()
+        mass[:, :, slab] = p.sum(-1)
+        out[:, :, slab] = (p.flatten(2, 3) @ values).unflatten(2, (end - first, groups))
+        contribution = (p / mass[:, :, slab, :, None]).sum(3)
+        if mask is not None:
+            contribution.masked_fill_(~mask[:, None, slab, None], 0)
+        for u in range(end - first):
+            t = first + u
+            totals[..., t + 1:t + window] += contribution[..., u, sinks + u + 1:sinks + u + window]
+
+    trace = _salience_trace_fast(totals, previous, pos, mask, window, sinks, capacity)
+    for c, first in enumerate(range(0, length, chunk)):
+        size = min(chunk, length - first)
+        slab = slice(first, first + size)
+        idx = trace.source[:, :, c].long().clamp_min(0)
+        u = torch.arange(size)[:, None]
+        visible = (trace.birth[:, :, c, None] <= u) & (u < trace.death[:, :, c, None])
+        logits = (query[:, :, slab].flatten(2, 3) @ _gather_heads(k, idx).mT) * scale
+        logits = logits.unflatten(2, (size, groups)).masked_fill_(~visible.unsqueeze(3), -torch.inf)
+        maximum = torch.maximum(peak[:, :, slab], logits.amax(-1))
+        factor = (peak[:, :, slab] - maximum).exp()
+        p = (logits - maximum[..., None]).exp()
+        numerator = (p.flatten(2, 3) @ _gather_heads(v, idx)).unflatten(2, (size, groups))
+        denominator = mass[:, :, slab] * factor + p.sum(-1)
+        out[:, :, slab] = (out[:, :, slab] * factor[..., None] + numerator) / denominator[..., None]
+        peak[:, :, slab] = maximum + denominator.log()
+    return out.transpose(1, 2).flatten(2, 3), peak.transpose(1, 2).flatten(2, 3), trace
+
+
+@torch.no_grad()
+def _salience_attention_fast(layer, q, k, v, pos, mask, previous, order, ring_pos):
+    b, length, heads, width = q.shape
+    h, groups = layer.num_kv_heads, layer.kv_groups
+    w, s, m = layer.sliding_window_size, layer.attention_sink_size, layer.heavy_hitter_slots
+    scale = layer.attn_scaling
+    offset = torch.arange(s, device=q.device) - pos[:, :1]
+    index = (m + w + offset.clamp(0, length - 1))[:, None].expand(b, h, -1)
+
+    def sinks(x, old):
+        if not s and q.is_cuda:
+            # Avoid zero strides in TileLang's signature. No sink tile reads this view.
+            return x[:, :, :1]
+        current = _gather_heads(x, index)
+        if old is None:
+            return current
+        return torch.where((offset < 0)[:, None, :, None], old, current)
+
+    totals = q.new_zeros((b, h, w + length), dtype=torch.float32)
+    if previous is not None:
+        totals[..., :w] = previous.win_sal.gather(2, order)
+    sink_k = sinks(k, None if previous is None else previous.sink_k)
+    sink_v = sinks(v, None if previous is None else previous.sink_v)
+    if q.is_cuda:
+        with torch.cuda.device(q.device):
+            q, k, v, sink_k, sink_v = (
+                x.to(torch.bfloat16).contiguous() for x in (q, k, v, sink_k, sink_v)
+            )
+            start = pos[:, 0].expand(b).int().contiguous()
+            valid = q.new_ones((b, length), dtype=torch.bool) if mask is None else mask.contiguous()
+            local = q.new_empty(q.shape, dtype=torch.float32)
+            log_z = local.new_empty(b, length, heads)
+            mass = torch.empty_like(log_z)
+            _salience_window_kernel(h, groups, width, w, s, m, scale)(
+                q, k, v, sink_k, sink_v, start, local, log_z, mass,
+            )
+            _salience_totals_kernel(h, groups, width, w, s, m, scale)(
+                q, k, start, valid, log_z, mass, totals,
+            )
+            trace = _salience_trace_fast(totals, previous, pos, mask, w, s, m)
+            _salience_merge_kernel(h, groups, width, w, m, scale)(
+                q, k, v, trace.source, trace.birth, trace.death, local, log_z, mass,
+            )
+    else:
+        local, log_z, trace = _salience_attention_cpu(
+            q, k, v, sink_k, sink_v, pos, mask, previous, ring_pos, totals, w, s, m, scale,
+        )
+    if mask is not None:
+        log_z.masked_fill_(~mask[..., None], 0)
+    return local, log_z, trace
 
 
 class _HeadMLP(nn.Module):
@@ -775,7 +1283,9 @@ class HybridSwaRwkvAttention(GaugeRwkvAttention):
         return writes, trace.writes.transpose(1, 2) >= 0, data
 
     def _salience_attention(self, q, k, v, pos, mask, previous, order, ring_pos, *,
-                            physical_order=False):
+                            physical_order=False, fast: bool = False):
+        if fast:
+            return _salience_attention_fast(self, q, k, v, pos, mask, previous, order, ring_pos)
         b, length = q.shape[:2]
         h, g = self.num_kv_heads, self.kv_groups
         w, s, m = self.sliding_window_size, self.attention_sink_size, self.heavy_hitter_slots

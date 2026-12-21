@@ -317,7 +317,8 @@ def blockwise_decode_step(net, st, q, k, v, *, cap=None, spec=None,
 
 def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
                               hidden_states, position_embeddings, spec=None,
-                              fast_prefill: bool = False, fast_decode: bool = False, **kwargs):
+                              fast_prefill: bool = False, fast_decode: bool = False,
+                              fast_salience: bool = False, **kwargs):
     idx = layer.layer_idx
     batch, length = hidden_states.shape[:2]
     cache = kwargs.get("cache", kwargs.get("past_key_values"))
@@ -353,12 +354,14 @@ def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
         mask = None
     q, k, v, gate = projections(layer, hidden_states, position_embeddings)
     out = _compact_stream(net, slots, cap, spec, st, q, k, v, mask=mask,
-                          fast_prefill=fast_prefill, fast_decode=fast_decode)
+                          fast_prefill=fast_prefill, fast_decode=fast_decode,
+                          fast_salience=fast_salience)
     return layer.o_proj((out * gate.float()).flatten(2).to(hidden_states)), None
 
 
 def _compact_stream(net, slots, cap, spec, st, q, k, v, mask=None, *,
-                    fast_prefill: bool = False, fast_decode: bool = False):
+                    fast_prefill: bool = False, fast_decode: bool = False,
+                    fast_salience: bool = False):
     previous = st.get("cache")
     capacity = slots + WINDOW + SINKS
     seen = st.get("seen", 0 if previous is None else capacity)
@@ -370,6 +373,7 @@ def _compact_stream(net, slots, cap, spec, st, q, k, v, mask=None, *,
 
     local, logz, trace, geom, start = retain(
         q, k, v, slots=slots, window=WINDOW, sinks=SINKS, cache=previous, mask=mask,
+        fast=fast_salience,
     )
     # Physical input length bounds the cursor from above even with left padding.
     start = max(start, capacity - seen)
@@ -399,7 +403,8 @@ def _compact_stream(net, slots, cap, spec, st, q, k, v, mask=None, *,
 
 @contextmanager
 def compact_policy(model, spec, nets, *, gqa_layers=None,
-                   fast_prefill: bool = False, fast_decode: bool = False):
+                   fast_prefill: bool = False, fast_decode: bool = False,
+                   fast_salience: bool = False):
     """Keep compact KV and recurrent states private to each generation request."""
     layer_states = {}
     with ExitStack() as stack:
@@ -412,7 +417,7 @@ def compact_policy(model, spec, nets, *, gqa_layers=None,
                     net.prepare_decode_cache()
                 fn = partial(compact_blockwise_forward, layer, net, spec.slots, spec.cap,
                              layer_states, spec=spec, fast_prefill=fast_prefill,
-                             fast_decode=fast_decode)
+                             fast_decode=fast_decode, fast_salience=fast_salience)
                 stack.enter_context(patch.object(layer, "forward", fn))
         yield layer_states
 
@@ -434,7 +439,7 @@ def prefill_compact(model, ids, positions, *, prefill_chunk=None, attention_mask
 @torch.no_grad()
 def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None,
                    prefill_chunk: int | None = None, fast_prefill: bool = False,
-                   fast_decode: bool = False):
+                   fast_decode: bool = False, fast_salience: bool = False):
     """Run the legacy modes or a frozen P0 deployment through compact prefill and decode."""
     if spec is None:
         family = "lfm3" if model.config.get_text_config().model_type == "lfm3" else "qwen"
@@ -451,7 +456,8 @@ def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None
             options["decoupled_gate"] = True
         spec = P0DeploymentSpec.for_arm(family, arm, **options)
     with compact_policy(model, spec, nets, gqa_layers=gqa_layers,
-                        fast_prefill=fast_prefill, fast_decode=fast_decode):
+                        fast_prefill=fast_prefill, fast_decode=fast_decode,
+                        fast_salience=fast_salience):
         prompt_len = ids.size(1)
         pos = torch.arange(prompt_len, device=ids.device)[None]
         res = prefill_compact(model, ids, pos, prefill_chunk=prefill_chunk)
