@@ -217,11 +217,13 @@ def _pad_rows(x, dim=0, value=0):
     """Keep short projections and reductions on the same FP32 path across batch sizes.
 
     A single vector can select GEMV instead of GEMM, and very few output rows
-    change the CUDA reduction tree. Neither change should affect cached writes.
+    change the CUDA reduction tree. On CPU a scalar sigmoid tail can round
+    differently from the vectorized path at an arbitrary slab boundary.
     """
     rows = x.size(dim)
-    if 0 < rows < 32:
-        return F.pad(x, (0, 0) * (x.ndim - dim - 1) + (0, 32 - rows), value=value)
+    pad = -rows % 32 if rows < 32 or x.device.type == "cpu" else 0
+    if pad:
+        return F.pad(x, (0, 0) * (x.ndim - dim - 1) + (0, pad), value=value)
     return x
 
 
@@ -244,7 +246,7 @@ def _key_dot(vector, matrix):
     compile_flags=["--fmad=false"],
 )
 def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
-                      initial_dtype, has_delta, count_mode):
+                      initial_dtype, has_delta, count_mode, masked=False):
     batch, length, rows = T.dynamic("batch, length, rows")
     heads = groups * blocks
     # A lane computes four contiguous keys of the CUDA batched GEMV. At dk=256
@@ -266,6 +268,7 @@ def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
         Initial: T.Tensor((batch if initial_dtype else 0, heads, dk, dv),
                           initial_dtype or state_dtype),
         Count: T.Tensor((batch, count_width), count_dtype),
+        Valid: T.Tensor((batch if masked else 0, length), "bool"),
         Reads: T.Tensor((batch, length, groups, queries, blocks, dv), "float32"),
         State: T.Tensor((batch, heads, dk, dv), state_dtype),
         Counts: T.Tensor((batch, length, count_width), count_dtype),
@@ -281,6 +284,8 @@ def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
             read = T.alloc_var("float32")
             weight = T.alloc_var("float32")
             count = T.alloc_var("float32")
+            if masked and count_mode == "raw":
+                written = T.alloc_var("int64", init=0)
             if count_mode != "raw":
                 count = Count[b, h]
             for ij in T.unroll(parts * 4):
@@ -293,6 +298,8 @@ def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
             for t in T.serial(length):
                 row = b * length + t
                 eta = Eta[h, row]
+                if masked:
+                    eta = T.if_then_else(Valid[b, t], eta, 0.0)
                 value = T.cast(V[b, group, t, block, col], "float32")
                 pred = 0.0
                 weight = 0.0
@@ -303,6 +310,8 @@ def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
                         k = (p * lanes + lane) * 4 + j
                         u[p, j] = U[h, row, k]
                         w = T.exp(LogW[h, row, k])
+                        if masked:
+                            w = T.if_then_else(Valid[b, t], w, 1.0)
                         state[p, j] *= w
                         partial = T.fma(u[p, j], state[p, j], partial)
                         if count_mode != "raw":
@@ -317,7 +326,11 @@ def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
                     k = (p * lanes + lane) * 4 + j
                     key = eta * u[p, j]
                     erase = key + Delta[h, row, k] if has_delta else key
+                    if masked and has_delta:
+                        erase = T.if_then_else(Valid[b, t], erase, 0.0)
                     updated = state[p, j] + key * value - erase * pred
+                    if masked:
+                        updated = T.if_then_else(Valid[b, t], updated, state[p, j])
                     # Round on every write, before both readout and the next decay.
                     state[p, j] = T.cast(T.cast(updated, state_dtype), "float32")
                 for q in T.unroll(queries):
@@ -335,11 +348,17 @@ def _recurrent_kernel(groups, blocks, queries, dk, dv, value_dtype, state_dtype,
 
                 if count_mode == "raw":
                     if tile == 0 and tid == 0 and h == 0:
-                        Counts[b, t, 0] = Count[b, 0] + t + 1
+                        if masked:
+                            written += T.cast(Valid[b, t], "int64")
+                            Counts[b, t, 0] = Count[b, 0] + written
+                        else:
+                            Counts[b, t, 0] = Count[b, 0] + t + 1
                 elif tile == 0:
                     for i in T.unroll(lanes.bit_length() - 1):
                         weight += T.shfl_xor(weight, lanes >> (i + 1))
-                    count = weight * count + (eta if count_mode == "neff_eta" else 1.0)
+                    updated_count = weight * count + (eta if count_mode == "neff_eta" else 1.0)
+                    count = (T.if_then_else(Valid[b, t], updated_count, count)
+                             if masked else updated_count)
                     if tid == 0:
                         Counts[b, t, h] = count
             for ij in T.unroll(parts * 4):
@@ -639,7 +658,7 @@ class MicroHeadDPLR(nn.Module):
         if readout_mode not in ("learned", "linear", "zero_read"):
             raise ValueError(f"Unknown readout mode {readout_mode!r}")
         n = len(q)
-        if 0 < n < 32:
+        if 0 < n < 32 or (q.device.type == "cpu" and n % 32):
             q, logz = _pad_rows(q), _pad_rows(logz)
             counts = _pad_rows(counts, value=1)
             read_hbd, local_hbd = _pad_rows(read_hbd), _pad_rows(local_hbd)
@@ -798,12 +817,13 @@ class MicroHeadDPLR(nn.Module):
     @torch.no_grad()
     def sequential_reads(
         self, key, value, query, *, state_dtype=torch.float16, count_mode="raw", use_triton=None,
-        use_kernel: bool | None = None, initial_state=None, initial_count=None,
+        use_kernel: bool | None = None, initial_state=None, initial_count=None, valid=None,
     ):
         """Read after each rounded write. An optional leading batch axis is preserved.
 
         Keys and values are [G,T,D], queries [T,H,D], state [G*blocks,dk,dv].
         Raw counts are [T], effective counts [T,G,blocks], both uncapped.
+        False entries in valid [B,T] preserve both the state and the count.
         """
         if count_mode not in _COUNT_MODES:
             raise ValueError(f"Unsupported count_mode {count_mode!r}; expected {_COUNT_MODES}")
@@ -844,13 +864,15 @@ class MicroHeadDPLR(nn.Module):
                     groups, blocks, queries, dk, dv, str(value.dtype).removeprefix("torch."),
                     str(state_dtype).removeprefix("torch."),
                     None if initial_state is None else str(initial.dtype).removeprefix("torch."),
-                    delta is not None, count_mode,
+                    delta is not None, count_mode, valid is not None,
                 )(
                     u.contiguous(), value.contiguous(), eta.squeeze(-1).contiguous(),
                     log_w.contiguous(),
                     u.new_empty(0, rows, dk) if delta is None else delta.contiguous(),
                     r.permute(0, 3, 1, 2, 4).contiguous(),
                     initial.contiguous(), start.contiguous(),
+                    (valid.contiguous() if valid is not None
+                     else u.new_empty(0, length, dtype=torch.bool)),
                     reads.unflatten(2, (groups, queries)), state, counts,
                 )
             if not batched:
@@ -866,8 +888,12 @@ class MicroHeadDPLR(nn.Module):
             r = r[:, :, :tokens].unflatten(2, (batch, length)).permute(2, 0, 1, 3, 4, 5)
             state = (u.new_zeros(batch * heads, dk, dv, dtype=state_dtype)
                      if initial_state is None else initial_state.reshape(batch * heads, dk, dv))
+            if valid is not None:
+                active = valid[:, None].expand(-1, heads, -1).reshape(batch * heads, length)
             if raw:
-                counts = start[:, None] + torch.arange(1, length + 1, device=u.device)[:, None]
+                steps = (torch.arange(1, length + 1, device=u.device) if valid is None
+                         else valid.cumsum(1))
+                counts = start[:, None] + steps[..., None]
             else:
                 w_bar = _key_dot(u.square(), log_w.exp().unsqueeze(-1)).squeeze(-1)
                 n_cur = start.flatten()
@@ -879,13 +905,17 @@ class MicroHeadDPLR(nn.Module):
                 erase = key_t if delta is None else key_t + delta[:, t]
                 nxt = (decayed + key_t.unsqueeze(-1) * v[:, t, None]
                        - erase.unsqueeze(-1) * pred.unsqueeze(1))
+                if valid is not None:
+                    nxt = torch.where(active[:, t, None, None], nxt, state)
                 state = nxt.to(state_dtype)
                 st = state.float().unflatten(0, (batch, groups, blocks))
                 result = _key_dot(r[:, :, :, t], st.unsqueeze(3))
                 reads[:, t] = result.transpose(2, 3).flatten(1, 2)
                 if not raw:
                     inc = eta[:, t, 0] if count_mode == "neff_eta" else 1.0
-                    n_cur = w_bar[:, t] * n_cur + inc
+                    updated_count = w_bar[:, t] * n_cur + inc
+                    n_cur = (updated_count if valid is None else
+                             torch.where(active[:, t], updated_count, n_cur))
                     counts[:, t] = n_cur.view(batch, heads)
             if batched:
                 state = state.unflatten(0, (batch, heads))

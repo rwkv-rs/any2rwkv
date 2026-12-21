@@ -774,7 +774,8 @@ class HybridSwaRwkvAttention(GaugeRwkvAttention):
         data = _Salience(local, log_z, *writes[:2], trace, state)
         return writes, trace.writes.transpose(1, 2) >= 0, data
 
-    def _salience_attention(self, q, k, v, pos, mask, previous, order, ring_pos):
+    def _salience_attention(self, q, k, v, pos, mask, previous, order, ring_pos, *,
+                            physical_order=False):
         b, length = q.shape[:2]
         h, g = self.num_kv_heads, self.kv_groups
         w, s, m = self.sliding_window_size, self.attention_sink_size, self.heavy_hitter_slots
@@ -799,6 +800,8 @@ class HybridSwaRwkvAttention(GaugeRwkvAttention):
         window = (lag >= 0) & (lag < w)
         bank = torch.arange(m, device=q.device)
         ring = torch.arange(s + m, s + m + w + length, device=q.device)
+        if physical_order:
+            physical = torch.arange(w, device=q.device)
 
         def scores(i, end, trace=None):
             # Window column j is evicted at query i+j, so it can later serve
@@ -823,7 +826,19 @@ class HybridSwaRwkvAttention(GaugeRwkvAttention):
             rows = query[:, :, i:end].flatten(2, 3)
             logits = (rows @ _gather_heads(key, sources).mT).unflatten(2, (end - i, g))
             logits = (logits * self.attn_scaling).masked_fill_(~valid.unsqueeze(3), -torch.inf)
-            return logits, sources
+            layout = None
+            if physical_order:
+                # Reduce in decode order. Block boundaries otherwise change both
+                # the number of softmax columns and the position of live sources.
+                recent = w + offsets[:end - i, None] - (pos[:, i:end, None] - physical) % w
+                layout = [sink.expand(b, h, end - i, -1),
+                          (s + recent[:, None]).expand(-1, h, -1, -1)]
+                if trace is not None:
+                    layout[1] = layout[1] + m
+                    layout.append(s + indices)
+                layout = torch.cat(layout, -1)
+                logits = logits.gather(-1, layout.unsqueeze(3).expand(-1, -1, -1, g, -1))
+            return logits, sources, layout
 
         # Accumulate each source in query order, including any carried ring score.
         # The temporary probabilities cover only the current block of queries.
@@ -836,8 +851,11 @@ class HybridSwaRwkvAttention(GaugeRwkvAttention):
                 if w == 1:  # No non-self window entries.
                     break
                 end = min(i + size, length)
-                logits, _ = scores(i, end)
+                logits, _, layout = scores(i, end)
                 probs = logits.softmax(-1).sum(3)
+                if physical_order:
+                    chronological = probs.new_zeros(b, h, end - i, s + w + end - i)
+                    probs = chronological.scatter_(-1, layout, probs)
                 if mask is not None:
                     probs.masked_fill_(~mask[:, None, i:end, None], 0)
                 if probs.is_cuda:
@@ -860,10 +878,19 @@ class HybridSwaRwkvAttention(GaugeRwkvAttention):
             chunks, normalizers = [], []
             for i in range(0, length, block):
                 end = min(i + block, length)
-                logits, sources = scores(i, end, trace)
+                logits, sources, layout = scores(i, end, trace)
                 normalizers.append(logits.logsumexp(-1).transpose(1, 2))
-                local = logits.softmax(-1).flatten(2, 3) @ _gather_heads(value, sources)
-                chunks.append(local.unflatten(2, (end - i, g)).transpose(1, 2))
+                probs = logits.softmax(-1)
+                if physical_order:
+                    # Only materialize a tile of per-query values at a time.
+                    selected = sources.unsqueeze(2).expand(-1, -1, end - i, -1).gather(-1, layout)
+                    for j in range(0, end - i, _SAL_CHUNK):
+                        tile = slice(j, j + _SAL_CHUNK)
+                        local = probs[:, :, tile] @ _gather_heads(value, selected[:, :, tile])
+                        chunks.append(local.transpose(1, 2))
+                else:
+                    local = probs.flatten(2, 3) @ _gather_heads(value, sources)
+                    chunks.append(local.unflatten(2, (end - i, g)).transpose(1, 2))
             local = torch.cat(chunks, 1).flatten(2, 3)
             log_z = torch.cat(normalizers, 1).flatten(2, 3)
             if mask is not None:

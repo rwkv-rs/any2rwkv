@@ -1228,9 +1228,9 @@ def evaluate_p0_lm_eval(model, tok, spec, nets=None, *, split, tokenizer_path=No
 
 @torch.inference_mode()
 def benchmark_p0_hardware(model, deployments, *, prompt_lengths=(8192, 32768), batch_sizes=(1,),
-                          decode_steps=64, repeats=3, vocab_seed=20270104):
+                          decode_steps=64, repeats=3, vocab_seed=20270104, prefill_chunk=None):
     """Time cached model forwards with identical synthetic inputs across deployments."""
-    from .longbench import compact_policy
+    from .longbench import compact_policy, prefill_compact
 
     if decode_steps < 1 or repeats < 1:
         raise ValueError("decode_steps and repeats must be positive")
@@ -1246,17 +1246,21 @@ def benchmark_p0_hardware(model, deployments, *, prompt_lengths=(8192, 32768), b
 
     def measure(ids, positions, spec, nets):
         batch, length = ids.shape
+        # Synthetic prompts are unpadded. Patched Qwen attention supplies its own causal mask.
+        mask = (dict(full_attention=None, linear_attention=None)
+                if spec.model_family == "qwen" and spec.arm != "teacher" else None)
         with compact_policy(model, spec, nets) as states:
             if cuda:
                 torch.cuda.reset_peak_memory_stats(device)
             start = timestamp()
-            output = model(input_ids=ids, position_ids=positions[:, :length],
-                           use_cache=True, logits_to_keep=1)
+            output = prefill_compact(model, ids, positions, prefill_chunk=prefill_chunk,
+                                     attention_mask=mask)
             prefilled = timestamp()
             for step in range(length, length + decode_steps):
                 token = output.logits[:, -1].argmax(-1, keepdim=True)
                 output = model(input_ids=token, position_ids=positions[:, step:step + 1],
-                               cache=output.cache, use_cache=True, logits_to_keep=1)
+                               cache=output.cache, attention_mask=mask, use_cache=True,
+                               logits_to_keep=1)
             end = timestamp()
             peak = torch.cuda.max_memory_allocated(device) if cuda else 0
             live = torch.cuda.memory_allocated(device) if cuda else 0
@@ -1282,6 +1286,8 @@ def benchmark_p0_hardware(model, deployments, *, prompt_lengths=(8192, 32768), b
                              decode_ms_per_tok=step_time * 1000, decode_tok_s=batch / step_time,
                              peak_vram_bytes=max(peak), live_vram_bytes=max(live),
                              state_bytes=max(state)))
+            if prefill_chunk is not None:
+                rows[-1]["prefill_chunk"] = prefill_chunk
     return rows
 
 
@@ -1421,6 +1427,7 @@ def run_p0_evaluation(args):
         report["hardware_rows"] = benchmark_p0_hardware(
             model, deployments, prompt_lengths=args.hw_lengths, batch_sizes=args.hw_batch_sizes,
             decode_steps=args.hw_decode_steps, repeats=args.hw_repeats,
+            prefill_chunk=getattr(args, "hw_prefill_chunk", None),
         )
     args.out.write_text(json.dumps(report, allow_nan=False, indent=2))
 
@@ -1446,6 +1453,7 @@ def main():
     parser.add_argument("--hardware-bench", action="store_true")
     parser.add_argument("--hw-lengths", type=int, nargs="+", default=(8192, 32768))
     parser.add_argument("--hw-batch-sizes", type=int, nargs="+", default=(1,))
+    parser.add_argument("--hw-prefill-chunk", type=int)
     parser.add_argument("--hw-decode-steps", type=int, default=64)
     parser.add_argument("--hw-repeats", type=int, default=3)
     parser.add_argument("--sanity-source", type=Path)

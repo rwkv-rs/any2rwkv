@@ -1,4 +1,4 @@
-"""Compact cache for the two exact policies, starting from a full prefill."""
+"""Compact cache for the two exact policies."""
 
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -31,28 +31,52 @@ def fill(layer, q, k, v, pos):
     return local, pack_cache(layer, keys, values, trace)
 
 
-def pack_cache(layer, keys, values, trace):
+def gather_history(x, indices, previous, cursor, slots, window, sinks):
+    """Resolve [old salient | chronological ring | slab] without copying the slab."""
+    current = indices - slots - window
+    result = _gather_heads(x, current.clamp_min(0))
+    if previous is not None:
+        physical = torch.where(
+            indices < slots, sinks + window + indices,
+            sinks + (cursor[:, None, None] + current) % window,
+        )
+        old = _gather_heads(previous, physical.clamp_min(0))
+        result = torch.where((current < 0)[..., None], old, result)
+    return result.masked_fill((indices < 0)[..., None], 0)
+
+
+def pack_cache(layer, keys, values, trace, *, previous=None, lengths=None):
+    """Pack [sinks | physical ring | salient bank] at each row's final cursor."""
     s, w, m = layer.attention_sink_size, layer.sliding_window_size, layer.heavy_hitter_slots
-    length = keys.size(2)
-    if m:
-        priority = torch.cat((trace.win_sal, trace.scores), -1)
-        top = trace.final - m - w
-    else:
-        priority = keys.new_empty(0)
+    order = getattr(trace, "order", None)
+    if lengths is None and order is not None:
+        lengths = trace.valid.sum(1)
+    start = keys.new_zeros(len(keys), dtype=torch.long) if previous is None else previous[0]
+    cursor = start + (keys.size(2) if lengths is None else lengths)
+    end = cursor[:, None]
+    sink = torch.arange(s, device=keys.device)
     slot = torch.arange(w, device=keys.device)
-    recent = length - 1 - (length - 1 - slot) % w
+    recent = end - 1 - (end - 1 - slot) % w
+    offset = torch.cat((sink.expand(len(keys), -1), recent), 1) - start[:, None]
+    if order is not None:
+        offset = torch.where(offset < 0, offset, order.gather(1, offset.clamp(0, keys.size(2) - 1)))
+    idx = offset[:, None].expand(-1, keys.size(1), -1)
+    priority = torch.cat((trace.win_sal, trace.scores), -1) if m else keys.new_empty(0)
 
-    def pack(x):
-        groups = [x[:, :, :s], x[:, :, recent]]
-        if m:
-            groups.append(_gather_heads(x, top))
-        return torch.cat(groups, 2)
+    def pack(x, old):
+        current = _gather_heads(x, idx.clamp(0, x.size(2) - 1))
+        bank = torch.where((idx < 0)[..., None], 0 if old is None else old[:, :, :s + w], current)
+        bank[:, :, :s].masked_fill_((sink >= end)[:, None, :, None], 0)
+        if not m:
+            return bank
+        salient = gather_history(x, trace.final, old, start, m, w, s)
+        return torch.cat((bank, salient), 2)
 
-    cursor = torch.full((len(keys),), length, dtype=torch.long, device=keys.device)
-    return cursor, pack(keys), pack(values), priority
+    return (cursor, pack(keys, None if previous is None else previous[1]),
+            pack(values, None if previous is None else previous[2]), priority)
 
 
-def step(layer, q, k, v, state, evicted=None):
+def step(layer, q, k, v, state, evicted=None, *, partial=False):
     """Advance independent ring cursors, preserving [G,1,D] evictions for batch one."""
     cursor, keys, values, priority = state
     s, w, m = layer.attention_sink_size, layer.sliding_window_size, layer.heavy_hitter_slots
@@ -62,6 +86,8 @@ def step(layer, q, k, v, state, evicted=None):
         minimum, index = priority[..., w:].min(-1, keepdim=True)
         incoming = priority.gather(2, slot)
         keep = incoming > minimum
+        if partial:
+            keep = keep & (cursor[:, None, None] >= s + w)
         priority.scatter_(2, index + w, torch.where(keep, incoming, minimum))
         target = (index + w + s).unsqueeze(-1).expand(-1, -1, -1, layer.head_size)
         for bank in (keys, values):
@@ -72,8 +98,19 @@ def step(layer, q, k, v, state, evicted=None):
             bank.scatter_(2, target, torch.where(keep.unsqueeze(-1), new, old))
     keys.scatter_(2, ring, k.transpose(1, 2))
     values.scatter_(2, ring, v.transpose(1, 2))
+    if partial and s:
+        sink = (cursor[:, None] == torch.arange(s, device=q.device))[:, None, :, None]
+        for bank, x in ((keys, k), (values, v)):
+            old = bank[:, :, :s]
+            old.copy_(torch.where(sink, x.transpose(1, 2), old))
     query = q[:, 0].unflatten(1, (layer.num_kv_heads, layer.kv_groups))
     scores = (query.float() @ keys.float().mT) * layer.attn_scaling
+    if partial:
+        pos = cursor[:, None]
+        recent = pos - (pos - torch.arange(w, device=q.device)) % w
+        live = torch.cat((torch.arange(s, device=q.device) <= pos, recent >= s), -1)
+        scores[..., :s + w].masked_fill_(~live[:, None, None], -torch.inf)
+        scores[..., s + w:].masked_fill_(priority[..., None, w:] < 0, -torch.inf)
     if m:
         delta = scores[..., :s + w].softmax(-1)[..., s:].sum(2)
         priority[..., :w].add_(delta).scatter_(2, slot, 0)

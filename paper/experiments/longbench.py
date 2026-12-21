@@ -25,7 +25,7 @@ from .check_read import load_pair
 from .compact import compact, pack_cache
 from .compact import step as compact_step
 from .group_data import evictions, global_attention_layers, load_p0_teacher, projections, retain
-from .micro_eval import P0DeploymentSpec, p0_tail
+from .micro_eval import P0DeploymentSpec
 from .sample import sequence_digest, verify_p0_fingerprint
 from .study import capacities
 
@@ -217,23 +217,36 @@ def evaluate(args):
                 print(json.dumps(record, allow_nan=False), file=target, flush=True)
 
 
-def _pack_streams(st, streams):
-    """Join saturated caches once, including rows exactly at the first eviction."""
-    st["geom"] = streams[0]["geom"]
-    st["cache"] = tuple(torch.cat(bank) for bank in zip(
-        *(stream["cache"] for stream in streams), strict=True,
-    ))
-    for name in ("state", "count"):
-        ref = next((row[name] for row in streams if name in row), None)
-        if ref is not None:
-            parts = [row[name] if name in row else torch.zeros_like(ref) for row in streams]
-            st[name] = torch.stack(parts) if name == "state" else torch.cat(parts)
+def _compact_readout(net, st, spec, key, value, q, logz, local, valid):
+    """Scan each row independently and blend only queries that caused a write."""
+    blocks = local.unflatten(-1, (net.blocks, net.dv))
+    if spec.local_only:
+        reads = torch.zeros_like(blocks)
+        steps = (torch.arange(1, q.size(1) + 1, device=q.device)[None].expand(len(q), -1)
+                 if valid is None else valid.cumsum(1))
+        counts = steps + (st["count"][:, None] if "count" in st else 0)
+    else:
+        reads, state, counts = net.sequential_reads(
+            key, value, q, count_mode=spec.count_mode, initial_state=st.get("state"),
+            initial_count=st.get("count"), valid=valid,
+        )
+        st["state"] = state.squeeze(0)
+    st["count"] = counts[:, -1].clone()
+    counts = net.format_counts(counts, count_mode=spec.count_mode, clamp_counts=spec.cap)
+    if valid is not None and spec.count_mode == "raw":
+        counts = counts.clamp_min(1)
+    out = net.blend_reads(
+        *(x.flatten(0, 1) for x in (q, logz, counts, reads, blocks)),
+        readout_mode=spec.readout_mode, linear_scale=spec.linear_scale,
+    ).view_as(local)
+    return out if valid is None else torch.where(valid[..., None, None], out, local)
 
 
 def blockwise_decode_step(net, st, q, k, v, *, cap=None, spec=None):
-    """Advance all saturated streams together, including independent ring evictions."""
+    """Advance a batch, including rows that have not yet filled their bank."""
     evicted = []
-    local, scores = compact_step(st["geom"], q, k, v, st["cache"], evicted)
+    partial = st.get("mixed", False)
+    local, scores = compact_step(st["geom"], q, k, v, st["cache"], evicted, partial=partial)
     if net is None:
         return local
     if spec is None:
@@ -244,24 +257,11 @@ def blockwise_decode_step(net, st, q, k, v, *, cap=None, spec=None):
     cols, extra = -rows.size(1) % 4, max(0, 32 - len(rows))
     aligned = (torch.nn.functional.pad(rows, (0, cols, 0, extra), value=-torch.inf)
                if cols or extra else rows)
-    logz = aligned.logsumexp(-1)[:len(rows)].view(len(q), -1)
+    logz = aligned.logsumexp(-1)[:len(rows)].view(len(q), 1, -1)
+    valid = (st["cache"][0][:, None] > st["cache"][1].size(2)) if partial else None
     if len(q) == 1:
-        return p0_tail(net, spec, *evicted, q[:, 0], logz, local[:, 0], cache=st)[:, None]
-
-    blocks = local[:, 0].unflatten(-1, (net.blocks, net.dv))
-    if spec.local_only:
-        reads = torch.zeros_like(blocks)
-        counts = st["cache"][0] - st["cache"][1].size(2)
-    else:
-        reads, st["state"], counts = net.sequential_reads(
-            *evicted, q, count_mode=spec.count_mode, initial_state=st.get("state"),
-            initial_count=st.get("count"),
-        )
-        reads, counts = reads[:, 0], counts[:, 0]
-    st["count"] = counts
-    counts = net.format_counts(counts, count_mode=spec.count_mode, clamp_counts=spec.cap)
-    return net.blend_reads(q[:, 0], logz, counts, reads, blocks, readout_mode=spec.readout_mode,
-                           linear_scale=spec.linear_scale)[:, None]
+        evicted = [x.unsqueeze(0) for x in evicted]
+    return _compact_readout(net, st, spec, *evicted, q, logz, local, valid)
 
 
 def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
@@ -269,71 +269,76 @@ def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
     idx = layer.layer_idx
     batch, length = hidden_states.shape[:2]
     cache = kwargs.get("cache", kwargs.get("past_key_values"))
-    position = kwargs.get("cache_position")
-    if position is None:
-        position = kwargs.get("position_ids")
     layer_state = layer_states.get(idx, {})
     st = layer_state if batch == 1 else layer_state.get("batch", {})
-    # HF creates a cache per generation. Patched global layers never append KV
-    # to it, so get_seq_length() can stay zero even during a long decode.
-    fresh = (st.get("batch_size") != batch or cache is not st.get("request")
-             or (cache is None and ("cache" in kwargs or "past_key_values" in kwargs)))
-    if not fresh and (length > 1 or (position is not None and position.device.type == "cpu")):
-        fresh = position is None or bool(position.flatten()[0] == 0)
-    if fresh:
+    # Patched global layers never append HF KV. The cache object identifies a
+    # request even when its reported sequence length stays zero across slabs.
+    if (st.get("batch_size") != batch or cache is not st.get("request")
+            or (cache is None and ("cache" in kwargs or "past_key_values" in kwargs))):
         st = dict(request=cache, batch_size=batch)
         layer_states[idx] = st if batch == 1 else {"batch": st}
 
-    q, k, v, gate = projections(layer, hidden_states, position_embeddings)
-    if batch == 1 or "cache" in st:
-        out = _compact_stream(net, slots, cap, spec, st, q, k, v)
+    mask = kwargs.get("attention_mask")
+    positions = kwargs.get("position_ids")
+    if isinstance(mask, torch.Tensor) and mask.ndim == 2:
+        mask = mask[:, -length:].bool().expand(batch, -1)
+    elif (isinstance(mask, torch.Tensor) and mask.ndim == 4 and length > 1
+          and "cache" not in st):
+        # The final causal row exposes all valid prompt keys, including when
+        # an entire leading slab is padding and every position ID is zero.
+        mask = mask[:, 0, -1, -length:].expand(batch, -1)
+        if mask.dtype != torch.bool:
+            mask = mask == 0
+        if positions is not None:
+            mask = mask & (positions >= 0)
+    elif length > 1 and positions is not None and positions.size(0) == batch and batch > 1:
+        # HF left padding repeats position zero. Only the last position and
+        # the previous valid-token count are needed, including on continuation.
+        cursor = st["cache"][0] if "cache" in st else 0
+        lengths = positions[:, -1] + 1 - cursor
+        mask = torch.arange(length, device=positions.device) >= length - lengths[:, None]
     else:
-        # HFLM left-pads prompts. Keep prefixes separate until the shortest
-        # stream fills its bank, then discard the per-request dictionaries.
-        if fresh:
-            st["streams"] = [{} for _ in range(batch)]
-        streams = st["streams"]
-        positions = kwargs.get("position_ids")
-        padding = [0] * batch
-        if fresh and length > 1 and positions is not None and positions.size(0) == batch:
-            padding = (length - 1 - positions[:, -1]).clamp(0, length - 1).tolist()
-        outputs = []
-        for i, pad in enumerate(padding):
-            inputs = (x[i:i + 1, pad:] for x in (q, k, v))
-            result = _compact_stream(net, slots, cap, spec, streams[i], *inputs)
-            outputs.append(torch.nn.functional.pad(result, (0, 0, 0, 0, pad, 0)) if pad else result)
-        out = torch.cat(outputs)
-        if all("cache" in row for row in streams):
-            _pack_streams(st, st.pop("streams"))
+        mask = None
+    q, k, v, gate = projections(layer, hidden_states, position_embeddings)
+    out = _compact_stream(net, slots, cap, spec, st, q, k, v, mask=mask)
     return layer.o_proj((out * gate.float()).flatten(2).to(hidden_states)), None
 
 
-def _compact_stream(net, slots, cap, spec, st, q, k, v):
-    if "cache" in st:
-        if q.size(1) == 1:
-            return blockwise_decode_step(net, st, q, k, v, cap=cap, spec=spec)
-        return torch.cat([
-            blockwise_decode_step(net, st, qt, kt, vt, cap=cap, spec=spec)
-            for qt, kt, vt in zip(q.split(1, 1), k.split(1, 1), v.split(1, 1), strict=True)
-        ], 1)
-    # Short prompts can cross the first eviction while generating.
-    length = q.size(1)
-    if "prefix" in st:
-        q, k, v = (torch.cat(pair, 1) for pair in zip(st.pop("prefix"), (q, k, v), strict=True))
-    local, logz, trace, geom, start = retain(q, k, v, slots=slots, window=WINDOW, sinks=SINKS)
-    if q.size(1) < start:
-        st["prefix"] = (q, k, v)
-    else:
-        st["geom"] = geom
-        st["cache"] = pack_cache(geom, k.transpose(1, 2), v.transpose(1, 2), trace)
+def _compact_stream(net, slots, cap, spec, st, q, k, v, mask=None):
+    previous = st.get("cache")
+    capacity = slots + WINDOW + SINKS
+    seen = st.get("seen", 0 if previous is None else capacity)
+    st["seen"] = seen + q.size(1)
+    st["mixed"] = st.get("mixed", False) or (mask is not None)
+    if q.size(1) == 1 and mask is None and seen >= capacity:
+        return blockwise_decode_step(net, st, q, k, v, cap=cap, spec=spec)
+
+    local, logz, trace, geom, start = retain(
+        q, k, v, slots=slots, window=WINDOW, sinks=SINKS, cache=previous, mask=mask,
+    )
+    # Physical input length bounds the cursor from above even with left padding.
+    start = max(start, capacity - seen)
     if net is not None and q.size(1) > start:
         if spec is None:
             spec = P0DeploymentSpec("qwen", "rwkv384", cap=cap)
-        key, value = (None, None) if spec.local_only else evictions(k, v, trace, start)
-        local[0, start:] = p0_tail(
-            net, spec, key, value, q[0, start:], logz[0, start:], local[0, start:], cache=st,
+        if spec.local_only:
+            key = value = None
+            valid = trace.writes[:, 0, start:] >= 0
+        else:
+            key, value, valid = evictions(
+                k, v, trace, start, cache=previous, slots=slots, window=WINDOW, sinks=SINKS,
+                return_batched=True,
+            )
+        local[:, start:] = _compact_readout(
+            net, st, spec, key, value, q[:, start:], logz[:, start:], local[:, start:],
+            valid if st["mixed"] else None,
         )
-    return local[:, -length:]
+    st["geom"] = geom
+    st["cache"] = pack_cache(
+        geom, k.transpose(1, 2), v.transpose(1, 2), trace, previous=previous,
+        lengths=None if mask is None else mask.sum(1),
+    )
+    return local
 
 
 @contextmanager
@@ -352,8 +357,23 @@ def compact_policy(model, spec, nets, *, gqa_layers=None):
         yield layer_states
 
 
+def prefill_compact(model, ids, positions, *, prefill_chunk=None, attention_mask=None):
+    """Run all prompt slabs in the same policy context, at absolute positions."""
+    chunk = ids.size(1) if prefill_chunk is None else prefill_chunk
+    if chunk < 1:
+        raise ValueError("prefill_chunk must be positive")
+    kwargs = {} if attention_mask is None else dict(attention_mask=attention_mask)
+    for lo in range(0, ids.size(1), chunk):
+        hi = min(lo + chunk, ids.size(1))
+        result = model(input_ids=ids[:, lo:hi], position_ids=positions[:, lo:hi],
+                       use_cache=True, logits_to_keep=1, **kwargs)
+        kwargs["cache"] = result.cache
+    return result
+
+
 @torch.no_grad()
-def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None):
+def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None,
+                   prefill_chunk: int | None = None):
     """Run the legacy modes or a frozen P0 deployment through compact prefill and decode."""
     if spec is None:
         family = "lfm3" if model.config.get_text_config().model_type == "lfm3" else "qwen"
@@ -372,7 +392,7 @@ def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None
     with compact_policy(model, spec, nets, gqa_layers=gqa_layers):
         prompt_len = ids.size(1)
         pos = torch.arange(prompt_len, device=ids.device)[None]
-        res = model(input_ids=ids, position_ids=pos, use_cache=True, logits_to_keep=1)
+        res = prefill_compact(model, ids, pos, prefill_chunk=prefill_chunk)
         cache = res.cache
         nxt = res.logits[:, -1].argmax(-1, keepdim=True)
         output = []

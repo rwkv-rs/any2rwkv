@@ -39,10 +39,11 @@ from paper.experiments.analyze import (
     p0_token_metrics,
     stratified_paired_bootstrap,
 )
-from paper.experiments.compact import compact
+from paper.experiments.compact import compact, pack_cache
 from paper.experiments.eval_group import decode, prefill
 from paper.experiments.group_data import (
     ensure_lfm3_proportional_rope,
+    evictions,
     global_attention_layers,
     p0_byte_budget,
     projections,
@@ -499,7 +500,8 @@ def test_left_padded_compact_decode(device, slots, count_mode, monkeypatch):
         scan.assert_called_once()
         blend.assert_called_once()
         assert scan.call_args.args[0].shape == (4, 1, 1, 64)
-    tail = forward(states, x[:, split + 2:], split + 2, pad, cache)
+    with patch.object(longbench, "compact_step", side_effect=AssertionError("serial prefill")):
+        tail = forward(states, x[:, split + 2:], split + 2, pad, cache)
     actual = torch.cat((prompt, crossing, decoded, tail), 1)
     for i, p in enumerate(pads):
         row, row_states, row_cache = x[i:i + 1, p:], {}, object()
@@ -516,6 +518,189 @@ def test_left_padded_compact_decode(device, slots, count_mode, monkeypatch):
         for ref in (row_states[0], whole_states[0]):
             torch.testing.assert_close(st["state"][i], ref["state"], rtol=0, atol=0)
             torch.testing.assert_close(st["count"][i], ref["count"][0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("length", [63, 64, 65, 1024, 1411, 1412, 1413, 1443, 2048])
+@torch.no_grad()
+def test_compact_prefill_boundaries(length):
+    torch.manual_seed(263)
+    q, k, v = torch.randn(3, 4, length, 1, 8)
+    pad = torch.tensor([1, 0, 4, 37])
+    mask = torch.arange(length) >= pad[:, None]
+    for batch, valid in ((2, None), (4, None), (1, mask[:1]), (2, mask[:2]), (4, mask)):
+        local, logz, trace, geom, start = retain(q[:batch], k[:batch], v[:batch], mask=valid)
+        packed = pack_cache(geom, k[:batch].transpose(1, 2), v[:batch].transpose(1, 2), trace,
+                            lengths=None if valid is None else valid.sum(1))
+        key, value, writes = evictions(k[:batch], v[:batch], trace, start, return_batched=True)
+        selected = trace.mask(torch.tensor([[length - 1]]))
+        for i in range(batch):
+            p = 0 if valid is None else pad[i].item()
+            inputs = [x[i:i + 1, p:] for x in (q, k, v)]
+            ref, z, single, layer, first = retain(*inputs)
+            expected = pack_cache(layer, *(x.transpose(1, 2) for x in inputs[1:]), single)
+            torch.testing.assert_close(local[i:i + 1, p:], ref, rtol=0, atol=0)
+            torch.testing.assert_close(logz[i:i + 1, p:], z, rtol=0, atol=0)
+            assert torch.equal(selected[i:i + 1, ..., p:],
+                               single.mask(torch.tensor([[length - p - 1]])))
+            assert not local[i, :p].any() and not logz[i, :p].any()
+            for bank, target in zip(packed, expected, strict=True):
+                torch.testing.assert_close(bank[i:i + 1], target, rtol=0, atol=0)
+            assert torch.equal(writes[i], torch.arange(writes.size(1)) >= p)
+            for x, y in zip((key, value), evictions(*inputs[1:], single, first), strict=True):
+                torch.testing.assert_close(x[i, :, writes[i]], y, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_compact_matches_chronological_reference():
+    torch.manual_seed(723)
+    length, slots, window, sinks = 295, 17, 64, 4
+    q = torch.randn(1, length, 4, 16)
+    k, v = torch.randn(2, 1, length, 2, 16)
+    local, logz, trace, layer, start = retain(q, k, v, slots, window, sinks)
+    history = [F.pad(x.transpose(1, 2), (0, 0, slots + window, 0)) for x in (k, v)]
+    ref, z, original = HybridSwaRwkvAttention._salience_attention(
+        layer, q, *history, torch.arange(length)[None], None, None, None,
+        torch.arange(-window, length)[None],
+    )
+    torch.testing.assert_close(local, ref, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(logz, z, atol=1e-6, rtol=1e-5)
+    assert torch.equal(trace.final, original.final)
+    assert torch.equal(trace.writes, original.writes)
+    index = original.writes[0, :, start:] - slots - window
+    for x, result in zip((k, v), evictions(k, v, trace, start), strict=True):
+        assert torch.equal(result, x[0, index, torch.arange(2)[:, None]])
+
+
+@pytest.mark.parametrize("slots,chunk", [(384, 256), (415, 512), (384, 1024), (415, 1500),
+                                          (384, 257)])
+@torch.no_grad()
+def test_chunked_compact_history(slots, chunk):
+    """Slabs can start before saturation, during a partial bank, or after wraparound."""
+    torch.manual_seed(631)
+    length = 2048
+    q, k, v = torch.randn(3, 2, length, 1, 8)
+    pad = torch.tensor([0, 579])
+    mask = torch.arange(length) >= pad[:, None]
+    cache = None
+    parts, norms, keys, values, valid = [], [], [], [], []
+    for lo in range(0, length, chunk):
+        slab = slice(lo, lo + chunk)
+        inputs = [x[:, slab] for x in (q, k, v)]
+        local, logz, trace, geom, start = retain(*inputs, slots, cache=cache, mask=mask[:, slab])
+        key, value, writes = evictions(*inputs[1:], trace, start, cache=cache, return_batched=True)
+        cache = pack_cache(geom, *(x.transpose(1, 2) for x in inputs[1:]), trace, previous=cache,
+                           lengths=mask[:, slab].sum(1))
+        parts.append(local)
+        norms.append(logz)
+        keys.append(key)
+        values.append(value)
+        valid.append(writes)
+    for i, p in enumerate(pad.tolist()):
+        inputs = [x[i:i + 1, p:] for x in (q, k, v)]
+        ref, z, trace, geom, start = retain(*inputs, slots)
+        expected = pack_cache(geom, *(x.transpose(1, 2) for x in inputs[1:]), trace)
+        torch.testing.assert_close(torch.cat(parts, 1)[i:i + 1, p:], ref, rtol=0, atol=0)
+        torch.testing.assert_close(torch.cat(norms, 1)[i:i + 1, p:], z, rtol=0, atol=0)
+        for actual, target in zip(cache, expected, strict=True):
+            torch.testing.assert_close(actual[i:i + 1], target, rtol=0, atol=0)
+        keep = torch.cat(valid, 1)[i]
+        expected = evictions(*inputs[1:], trace, start)
+        for stream, target in zip((keys, values), expected, strict=True):
+            torch.testing.assert_close(torch.cat(stream, 2)[i, :, keep], target, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_masked_compact_slabs():
+    torch.manual_seed(233)
+    q = torch.randn(2, 71, 4, 16)
+    k, v = torch.randn(2, 2, 71, 2, 16)
+    mask = torch.rand(2, 71) > 0.25
+    mask[0, :2] = False
+    mask[1, 41:53] = False
+    cache, parts, cuts = None, [], (0, 2, 5, 41, 53, 71)
+    for lo, hi in zip(cuts[:-1], cuts[1:], strict=True):
+        inputs = [x[:, lo:hi] for x in (q, k, v)]
+        valid = mask[:, lo:hi]
+        local, _, trace, geom, start = retain(*inputs, 5, 9, 3, cache=cache, mask=valid)
+        key, value, writes = evictions(*inputs[1:], trace, start, cache=cache, slots=5,
+                                       window=9, sinks=3, return_batched=True)
+        assert not local[~valid].any()
+        assert not key.transpose(1, 2)[~writes].any()
+        assert not value.transpose(1, 2)[~writes].any()
+        before = cache
+        cache = pack_cache(geom, *(x.transpose(1, 2) for x in inputs[1:]), trace,
+                           previous=before, lengths=valid.sum(1))
+        if lo == 41:
+            for old, new in zip(before, cache, strict=True):
+                assert torch.equal(old[1], new[1])
+        parts.append(local)
+    for i, keep in enumerate(mask):
+        inputs = [x[i:i + 1, keep] for x in (q, k, v)]
+        ref, _, trace, geom, _ = retain(*inputs, 5, 9, 3)
+        expected = pack_cache(geom, *(x.transpose(1, 2) for x in inputs[1:]), trace)
+        torch.testing.assert_close(torch.cat(parts, 1)[i, keep], ref[0], rtol=0, atol=0)
+        for actual, target in zip(cache, expected, strict=True):
+            torch.testing.assert_close(actual[i], target[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("arm,mode,count_mode,decoupled", [
+    ("kv415", None, "raw", False),
+    ("rwkv384", "ortho_dplr", "raw", False),
+    ("rwkv384", "ortho_dplr", "neff_unit_groupmean", True),
+    ("rwkv384", "dir_dplr", "raw", True),
+    ("rwkv384", "dir_dplr", "neff_eta", False),
+])
+@torch.no_grad()
+def test_compact_chunked_decode(arm, mode, count_mode, decoupled, monkeypatch):
+    torch.manual_seed(90)
+    monkeypatch.setattr(longbench, "WINDOW", 16)
+    spec = micro_eval.P0DeploymentSpec.for_arm(
+        "qwen", arm, mode=mode or "ortho_dplr", count_mode=count_mode,
+        decoupled_gate=decoupled, cap=3,
+    )
+    net = None
+    if mode:
+        net = MicroHeadDPLR(1, 2, 16, 2, 8, mode, decoupled_gate=decoupled)
+        net.d_bias.normal_()
+        net.ratio.normal_(0, 0.1)
+        net.rel_w.normal_(0, 0.1)
+        if decoupled:
+            net.beta_ratio.normal_(0, 0.1)
+    start = 4 + 16 + spec.slots
+    length = start + 43
+    pad = [0, 42, 43, 45]
+    mask = torch.arange(length) >= torch.tensor(pad)[:, None]
+    tokens = torch.randn(4, length + 4, 4, 16)
+
+    def run(st, x, valid=None):
+        return longbench._compact_stream(net, spec.slots, spec.cap, spec, st,
+                                         *x.split((2, 1, 1), dim=2), mask=valid)
+
+    state, pieces = {}, []
+    cuts = (0, 2, 31, start - 1, start + 17, length)
+    for lo, hi in zip(cuts[:-1], cuts[1:], strict=True):
+        pieces.append(run(state, tokens[:, lo:hi], mask[:, lo:hi]))
+    refs = [{} for _ in pad]
+    actual = torch.cat(pieces, 1)
+    for i, p in enumerate(pad):
+        ref = run(refs[i], tokens[i:i + 1, p:length])
+        torch.testing.assert_close(actual[i:i + 1, p:], ref, atol=0, rtol=0)
+    for t in range(length, length + 5):
+        if t > length:
+            actual = run(state, tokens[:, t - 1:t])
+        for i, row in enumerate(refs):
+            if t > length:
+                ref = run(row, tokens[i:i + 1, t - 1:t])
+                torch.testing.assert_close(actual[i:i + 1], ref, rtol=0, atol=0)
+            for bank, target in zip(state["cache"], row["cache"], strict=True):
+                torch.testing.assert_close(bank[i:i + 1], target, rtol=0, atol=0)
+            if net is None:
+                assert "state" not in state and "count" not in state
+            elif "state" in row:
+                torch.testing.assert_close(state["state"][i], row["state"], rtol=0, atol=0)
+                torch.testing.assert_close(state["count"][i], row["count"][0], rtol=0, atol=0)
+            else:
+                assert not state["state"][i].any() and not state["count"][i].any()
 
 
 class _Tokenizer:
@@ -1134,7 +1319,7 @@ def test_compact_generate_isolates_requests(tiny_lfm3, monkeypatch):
                 assert states[0]["cache"][0].item() == ids.size(1) + 3
                 assert states[0]["count"].item() == ids.size(1) + 3 - (4 + 8 + 6)
             else:
-                assert states[0]["prefix"][0].size(1) == 4
+                assert states[0]["cache"][0].item() == 4
         batch = torch.cat([F.pad(ids, (27 - ids.size(1), 0)) for ids in prompts[:4]])
         generated = tiny_lfm3.generate(batch, attention_mask=batch.ne(0).long(), do_sample=False,
                                        max_new_tokens=4, eos_token_id=None)
@@ -1142,23 +1327,58 @@ def test_compact_generate_isolates_requests(tiny_lfm3, monkeypatch):
         assert states[0]["batch"]["cache"][0].tolist() == [30, 25, 22, 21]
         positions = torch.tensor([[-1, -1], [0, 1]])
         tiny_lfm3(input_ids=batch[:2, :2], position_ids=positions, use_cache=True)
-        assert states[0]["batch"]["streams"][0]["prefix"][0].size(1) == 1
+        assert states[0]["batch"]["cache"][0].tolist() == [0, 2]
     assert not states and layer.forward == original
 
 
-def test_p0_hardware_cached_decode(tiny_lfm3, monkeypatch):
+@pytest.mark.parametrize("arm", ["teacher", "kv415", "rwkv384"])
+def test_greedy_compact_prompt_slabs(tiny_lfm3, arm, monkeypatch):
+    monkeypatch.setattr(longbench, "WINDOW", 8)
+    spec = micro_eval.P0DeploymentSpec.for_arm("lfm3", arm, base_slots=6, mode="dir_dplr",
+                                               decoupled_gate=True)
+    nets = {0: MicroHeadDPLR(1, 2, 64, 1, 64, mode="dir_dplr", decoupled_gate=True)}
+    ids = torch.randint(3, 32, (1, 59))
+    args = (tiny_lfm3, None, nets, ids, set(), 4)
+    whole = longbench.greedy_compact(*args, mode=arm, spec=spec)
+    with patch.object(tiny_lfm3, "forward", wraps=tiny_lfm3.forward) as forward:
+        tokens = longbench.greedy_compact(*args, mode=arm, spec=spec, prefill_chunk=13)
+    assert tokens == whole
+    calls = [call.kwargs for call in forward.call_args_list]
+    assert [c["input_ids"].size(1) for c in calls] == [13, 13, 13, 13, 7, 1, 1, 1]
+    assert torch.equal(torch.cat([c["input_ids"] for c in calls[:5]], 1), ids)
+    assert torch.equal(torch.cat([c["position_ids"] for c in calls], 1), torch.arange(62)[None])
+    assert calls[0].get("cache") is None
+    assert all(c["cache"] is calls[1]["cache"] for c in calls[1:])
+
+    batch = torch.cat((ids, ids.flip(1)))
+    targets = [whole, longbench.greedy_compact(tiny_lfm3, None, nets, batch[1:], set(), 4,
+                                               mode=arm, spec=spec)]
+    positions = torch.arange(62)[None]
+    with torch.no_grad(), longbench.compact_policy(tiny_lfm3, spec, nets):
+        output = longbench.prefill_compact(tiny_lfm3, batch, positions, prefill_chunk=13)
+        steps = [output.logits[:, -1].argmax(-1, keepdim=True)]
+        for pos in range(59, 62):
+            output = tiny_lfm3(input_ids=steps[-1], cache=output.cache, use_cache=True,
+                               position_ids=positions[:, pos:pos + 1], logits_to_keep=1)
+            steps.append(output.logits[:, -1].argmax(-1, keepdim=True))
+        assert torch.cat(steps, 1).tolist() == targets
+
+
+@pytest.mark.parametrize("chunk", [None, 7])
+def test_p0_hardware_cached_decode(tiny_lfm3, monkeypatch, chunk):
     monkeypatch.setattr(longbench, "WINDOW", 8)
     teacher = micro_eval.P0DeploymentSpec.for_arm("lfm3", "teacher")
     spec = micro_eval.P0DeploymentSpec.for_arm("lfm3", "rwkv384", base_slots=6)
     net = MicroHeadDPLR(groups=1, heads=2, width=64, blocks=1, rank=64)
     rows = micro_eval.benchmark_p0_hardware(
         tiny_lfm3, {teacher: {}, spec: {0: net}}, prompt_lengths=(22,), batch_sizes=(1, 2),
-        decode_steps=2, repeats=2,
+        decode_steps=2, repeats=2, prefill_chunk=chunk,
     )
     assert {(r["arm"], r["batch_size"]) for r in rows} == {
         (arm, batch) for arm in ("teacher", "rwkv384") for batch in (1, 2)
     }
     for row in rows:
+        assert row.get("prefill_chunk") == chunk
         assert row["device"] == "cpu" and row["peak_vram_bytes"] == row["live_vram_bytes"] == 0
         assert row["prefill_ms"] > 0 and row["decode_ms_per_tok"] > 0
         assert row["decode_tok_s"] == pytest.approx(row["batch_size"] * 1000 /

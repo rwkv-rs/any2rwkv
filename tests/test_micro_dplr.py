@@ -213,6 +213,10 @@ def test_tilelang_cuda_lowering():
                                            None, False, "raw")),
             (micro_dplr._recurrent_kernel, (2, 2, 4, 256, 128, "float32", "bfloat16",
                                            "bfloat16", True, "neff_eta")),
+            (micro_dplr._recurrent_kernel, (2, 4, 4, 64, 64, "bfloat16", "float16",
+                                           "float16", True, "raw", True)),
+            (micro_dplr._recurrent_kernel, (2, 4, 4, 64, 64, "bfloat16", "float16",
+                                           "float16", True, "neff_unit", True)),
         ]:
             assert tilelang.lower(fn.get_tir(*args), target=target).kernel_source
 
@@ -263,6 +267,40 @@ def test_batched_continuation(device, rank, dv, mode, dtype, count_mode):
     torch.testing.assert_close(torch.cat(parts, 1), ref[0], rtol=0, atol=0)
     torch.testing.assert_close(state, ref[1], rtol=0, atol=0)
     torch.testing.assert_close(torch.cat(counts, 1), ref[2], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["dir_dplr", "ortho_dplr"])
+@pytest.mark.parametrize("count_mode", ["raw", "neff_eta", "neff_unit", "neff_unit_groupmean"])
+@torch.no_grad()
+def test_masked_batched_writes(mode, count_mode):
+    """Skipped writes preserve nonzero carry, even across a wholly padded slab."""
+    torch.manual_seed(304)
+    net = MicroHeadDPLR(2, 4, 16, 2, 8, mode)
+    net.d_bias.normal_()
+    net.w_bias.normal_()
+    key, value = torch.randn(2, 4, 2, 7, 16)
+    query = torch.randn(4, 7, 4, 16)
+    state = torch.randn(4, 4, 8, 8, dtype=torch.float16)
+    count = torch.arange(4) + 3 if count_mode == "raw" else torch.rand(4, 2, 2)
+    valid = torch.tensor([[0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 1, 1, 1, 1],
+                          [1, 0, 1, 1, 0, 1, 0], [1, 1, 1, 1, 1, 1, 1]], dtype=torch.bool)
+    reads, final, counts = net.sequential_reads(
+        key, value, query, valid=valid, count_mode=count_mode,
+        initial_state=state, initial_count=count,
+    )
+    for i, keep in enumerate(valid):
+        if not keep.any():
+            assert torch.equal(final[i], state[i])
+            assert torch.equal(counts[i], count[i].expand_as(counts[i]))
+            continue
+        ref, last, expected = net.sequential_reads(
+            key[i, :, keep], value[i, :, keep], query[i, keep], count_mode=count_mode,
+            initial_state=state[i], initial_count=count[i],
+        )
+        torch.testing.assert_close(reads[i, keep], ref, rtol=0, atol=0)
+        torch.testing.assert_close(final[i], last, rtol=0, atol=0)
+        history = torch.cat((count[i:i + 1], expected))
+        torch.testing.assert_close(counts[i], history[keep.cumsum(0)], rtol=0, atol=0)
 
 
 requires_cuda = pytest.mark.skipif(
