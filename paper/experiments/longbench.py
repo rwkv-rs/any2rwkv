@@ -8,7 +8,7 @@ import random
 import re
 import string
 from collections import Counter
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -231,37 +231,84 @@ def blockwise_decode_step(net, st, q, k, v, *, cap=None, spec=None):
 
 def compact_blockwise_forward(layer, net, slots, cap, layer_states, *,
                               hidden_states, position_embeddings, spec=None, **kwargs):
-    q, k, v, gate = projections(layer, hidden_states, position_embeddings)
     idx = layer.layer_idx
+    batch, length = hidden_states.shape[:2]
+    cache = kwargs.get("cache", kwargs.get("past_key_values"))
+    position = kwargs.get("cache_position")
+    if position is None:
+        position = kwargs.get("position_ids")
+    # Patched global layers never append KV to the HF cache. Its length can stay
+    # zero throughout decode, so the explicit token position takes precedence.
+    fresh = length > 1 or (cache is None and ("cache" in kwargs or "past_key_values" in kwargs))
+    if not fresh and position is not None:
+        fresh = position.flatten()[0].item() == 0
+    elif not fresh and cache is not None:
+        fresh = cache.get_seq_length() == 0
+    if fresh:
+        layer_states.pop(idx, None)
     st = layer_states.setdefault(idx, {})
-    if "cache" in st:
-        out = blockwise_decode_step(net, st, q, k, v, cap=cap, spec=spec)
+    q, k, v, gate = projections(layer, hidden_states, position_embeddings)
+    if batch == 1:
+        out = _compact_stream(net, slots, cap, spec, st, q, k, v)
     else:
-        # Short prompts can cross the first eviction while generating.
-        length = q.size(1)
-        if "prefix" in st:
-            q, k, v = (torch.cat(pair, 1) for pair in zip(st.pop("prefix"), (q, k, v), strict=True))
-        local, logz, trace, geom, start = retain(q, k, v, slots=slots, window=WINDOW, sinks=SINKS)
-        if q.size(1) < start:
-            st["prefix"] = (q, k, v)
-        else:
-            st["geom"] = geom
-            st["cache"] = pack_cache(geom, k.transpose(1, 2), v.transpose(1, 2), trace)
-        if net is not None and q.size(1) > start:
-            if spec is None:
-                spec = P0DeploymentSpec("qwen", "rwkv384", cap=cap)
-            key, value = (None, None) if spec.local_only else evictions(k, v, trace, start)
-            local[0, start:] = p0_tail(
-                net, spec, key, value, q[0, start:], logz[0, start:], local[0, start:], cache=st,
-            )
-        out = local[:, -length:]
+        # The eviction trace and DPLR scan are single-sequence operators.
+        # HFLM left-pads generation batches. Exclude padding from each bank.
+        positions = kwargs.get("position_ids")
+        padding = [0] * batch
+        if length > 1 and positions is not None and positions.size(0) == batch:
+            padding = (length - 1 - positions[:, -1]).clamp(0, length - 1).tolist()
+        outputs = []
+        for i, pad in enumerate(padding):
+            stream = st.setdefault(i, {})
+            inputs = (x[i:i + 1, pad:] for x in (q, k, v))
+            result = _compact_stream(net, slots, cap, spec, stream, *inputs)
+            outputs.append(torch.nn.functional.pad(result, (0, 0, 0, 0, pad, 0)) if pad else result)
+        out = torch.cat(outputs)
     return layer.o_proj((out * gate.float()).flatten(2).to(hidden_states)), None
+
+
+def _compact_stream(net, slots, cap, spec, st, q, k, v):
+    if "cache" in st:
+        return blockwise_decode_step(net, st, q, k, v, cap=cap, spec=spec)
+    # Short prompts can cross the first eviction while generating.
+    length = q.size(1)
+    if "prefix" in st:
+        q, k, v = (torch.cat(pair, 1) for pair in zip(st.pop("prefix"), (q, k, v), strict=True))
+    local, logz, trace, geom, start = retain(q, k, v, slots=slots, window=WINDOW, sinks=SINKS)
+    if q.size(1) < start:
+        st["prefix"] = (q, k, v)
+    else:
+        st["geom"] = geom
+        st["cache"] = pack_cache(geom, k.transpose(1, 2), v.transpose(1, 2), trace)
+    if net is not None and q.size(1) > start:
+        if spec is None:
+            spec = P0DeploymentSpec("qwen", "rwkv384", cap=cap)
+        key, value = (None, None) if spec.local_only else evictions(k, v, trace, start)
+        local[0, start:] = p0_tail(
+            net, spec, key, value, q[0, start:], logz[0, start:], local[0, start:], cache=st,
+        )
+    return local[:, -length:]
+
+
+@contextmanager
+def compact_policy(model, spec, nets, *, gqa_layers=None):
+    """Keep compact KV and recurrent states private to each generation request."""
+    layer_states = {}
+    with ExitStack() as stack:
+        stack.callback(layer_states.clear)
+        if spec.arm != "teacher":
+            for i in global_attention_layers(model) if gqa_layers is None else gqa_layers:
+                layer = model.model.layers[i].self_attn
+                net = None if spec.arm in ("kv384", "kv415") else nets[i]
+                fn = partial(compact_blockwise_forward, layer, net, spec.slots, spec.cap,
+                             layer_states, spec=spec)
+                stack.enter_context(patch.object(layer, "forward", fn))
+        yield layer_states
 
 
 @torch.no_grad()
 def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None):
     """Run the legacy modes or a frozen P0 deployment through compact prefill and decode."""
-    layer_states = {}
     if spec is None:
         family = "lfm3" if model.config.get_text_config().model_type == "lfm3" else "qwen"
         arm = {"original": "teacher", "keep-384": "kv384", "keep-415": "kv415",
@@ -276,14 +323,7 @@ def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None
         if mode == "decoupled":
             options["decoupled_gate"] = True
         spec = P0DeploymentSpec.for_arm(family, arm, **options)
-    with ExitStack() as stack:
-        if spec.arm != "teacher":
-            for i in global_attention_layers(model) if gqa_layers is None else gqa_layers:
-                layer = model.model.layers[i].self_attn
-                net = None if spec.arm in ("kv384", "kv415") else nets[i]
-                fn = partial(compact_blockwise_forward, layer, net, spec.slots, spec.cap,
-                             layer_states, spec=spec)
-                stack.enter_context(patch.object(layer, "forward", fn))
+    with compact_policy(model, spec, nets, gqa_layers=gqa_layers):
         prompt_len = ids.size(1)
         pos = torch.arange(prompt_len, device=ids.device)[None]
         res = model(input_ids=ids, position_ids=pos, use_cache=True, logits_to_keep=1)
@@ -302,7 +342,6 @@ def greedy_compact(model, gqa_layers, nets, ids, stop, limit, *, mode, spec=None
                         use_cache=True, logits_to_keep=1)
             cache = res.cache
             nxt = res.logits[:, -1].argmax(-1, keepdim=True)
-    layer_states.clear()
     return output
 
 

@@ -9,9 +9,11 @@ import hashlib
 import json
 import math
 import time
-from contextlib import ExitStack, contextmanager
+from collections import defaultdict, deque
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from functools import partial
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,7 +25,14 @@ from safetensors.torch import load_file, save_file
 
 from any2rwkv.tmix.micro_dplr import LESSPositiveState, MicroHeadDPLR, chunk_dplr_scan
 
-from .analyze import micro_results, p0_decomposition_metrics, p0_token_metrics
+from .analyze import (
+    P0_MAX_EXTRA_SLOTS,
+    P0_SHARED_START,
+    micro_results,
+    p0_decomposition_metrics,
+    p0_token_metrics,
+    summarize_cot_buckets,
+)
 from .check_read import load_teacher
 from .group_data import (
     evictions,
@@ -40,6 +49,7 @@ from .sample import (
     P0_NATURAL_MANIFEST,
     build_p0_natural_split,
     dataset_fingerprint,
+    load_natural_jsonl,
     paired_lookup_prompts,
     verify_p0_fingerprint,
 )
@@ -52,11 +62,14 @@ ARCHIVE_GAMMA = 1.0 - 1e-6
 
 
 P0_SEEDS = (20270104, 20270105, 20270106)
-P0_SHARED_START = 4 + 1024 + 415
 P0_DEV_LAYER_INDICES = tuple(range(0, 8))
 P0_DEV_READOUT_INDICES = tuple(range(8, 16))
+P0_VT_LENGTHS = {"vt_32k": 32768, "vt_128k": 131072}
+P0_LM_SPLITS = (*P0_VT_LENGTHS, "math500_think", "sanity")
+SANITY_SUITES = ("MMLU", "MMLU-Pro", "HumanEval", "MBPP")
 P0_LOCKED_TEST_SPLITS = frozenset({
     "8k_32", "32k_24", "64k_12", "musique_32", "multifieldqa_32", "id_64_pairs",
+    "128k", *P0_LM_SPLITS, "hardware",
 })
 P0_ARMS = (
     "teacher", "kv384", "kv415", "scale415_transfer", "scale415_fit",
@@ -87,17 +100,29 @@ class P0DeploymentSpec:
     count_free: bool = False
     slots: int = 384
     seed: int = P0_SEEDS[0]
+    base_slots: int = 384
 
     @classmethod
-    def for_arm(cls, family, arm, **options):
-        defaults = dict(slots=415 if "415" in arm else 384)
+    def for_arm(cls, family, arm, *, base_slots=384, **options):
+        slots = base_slots + P0_MAX_EXTRA_SLOTS if "415" in arm else base_slots
+        defaults = dict(slots=slots, base_slots=base_slots)
         if arm == "kda384":
             defaults.update(mode="kda")
         if arm == "scale415_transfer":
             defaults.update(readout_mode="linear")
         elif arm == "scale415_fit":
-            defaults.update(readout_mode="zero_read", cap=8192 - P0_SHARED_START)
+            defaults.update(readout_mode="zero_read", cap=8192 - (4 + 1024 + slots))
         return cls(family, arm, **(defaults | options))
+
+    @property
+    def shared_eviction_start(self):
+        return 4 + 1024 + self.base_slots + P0_MAX_EXTRA_SLOTS
+
+    def report_fields(self):
+        fields = asdict(self)
+        if self.base_slots == 384:
+            del fields["base_slots"]  # Preserve the original P0 plan and checkpoint schema.
+        return fields
 
     @property
     def local_only(self):
@@ -109,7 +134,9 @@ def require_frozen_deployment(spec, split):
         if not isinstance(spec, P0DeploymentSpec):
             raise ValueError(f"{split} requires a frozen P0DeploymentSpec")
         if (spec.model_family not in ("qwen", "lfm3") or spec.arm not in P0_ARMS
-                or spec.slots != (415 if "415" in spec.arm else 384)
+                or isinstance(spec.base_slots, bool) or isinstance(spec.cap, bool)
+                or not isinstance(spec.base_slots, int) or spec.base_slots <= 0
+                or spec.slots != spec.base_slots + (P0_MAX_EXTRA_SLOTS if "415" in spec.arm else 0)
                 or spec.readout_mode not in ("learned", "linear", "zero_read")
                 or spec.count_mode not in ("raw", "neff_unit", "neff_unit_groupmean", "neff_eta")
                 or spec.mode != ("kda" if spec.arm == "kda384" else "ortho_dplr")
@@ -325,7 +352,7 @@ def evaluate_p0_id_pairs(model, prompts, spec, nets=None):
                 target_nll=float(np.mean([r["target_nll"] for r in rows])))
 
 
-def _document_metrics(model, reference, hidden, ids):
+def _document_metrics(model, reference, hidden, ids, *, shared_start=P0_SHARED_START):
     values = []
     for x, y, target in zip(reference.split(256, 1), hidden.split(256, 1),
                             ids.roll(-1, dims=1).split(256, 1), strict=True):
@@ -338,7 +365,8 @@ def _document_metrics(model, reference, hidden, ids):
     bad = (~scores.isfinite()).sum().item()
     if bad:
         return dict(kl=None, nll=None, teacher_nll=None, segments={}, nonfinite_count=bad)
-    return dict(**p0_token_metrics(*scores.cpu().numpy()), nonfinite_count=0)
+    return dict(**p0_token_metrics(*scores.cpu().numpy(), shared_start=shared_start),
+                nonfinite_count=0)
 
 
 @torch.no_grad()
@@ -365,7 +393,8 @@ def evaluate_p0_natural(model, documents, deployments):
             else:
                 with p0_policy(model, spec, nets, diagnostics=diagnostics):
                     hidden = model.model(input_ids=ids, use_cache=False).last_hidden_state
-            stats = _document_metrics(model, reference, hidden, ids)
+            stats = _document_metrics(model, reference, hidden, ids,
+                                      shared_start=spec.shared_eviction_start)
             stability["nonfinite_count"] += stats["nonfinite_count"]
             for d in diagnostics.values():
                 stability["nonfinite_count"] += d.get("nonfinite_count", 0)
@@ -698,7 +727,8 @@ def fit_and_align(args):
                 gpu_count=gpu_count, wall_seconds=elapsed, gpu_minutes=elapsed * gpu_count / 60,
                 peak_vram_bytes=torch.cuda.max_memory_allocated(device) if gpu_count else 0,
             )
-            summary.update(spec=asdict(spec), costs=[asdict(cost)], fingerprints=fingerprints)
+            summary.update(spec=spec.report_fields(), costs=[asdict(cost)],
+                           fingerprints=fingerprints)
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
 
     if chronological:
@@ -1012,6 +1042,209 @@ def evaluate_p0_qa(model, tok, items, spec, nets):
                 truncated=sum(r["truncated"] for r in rows))
 
 
+@contextmanager
+def _record_cot_token_counts():
+    """Match pre-strip token counts to HFLM's answers before it restores request order."""
+    from lm_eval.api.model import CacheHook
+    from lm_eval.models.huggingface import HFLM
+
+    pending = deque()
+    token_counts = defaultdict(deque)
+    generate = HFLM._model_generate
+    add_partial = CacheHook.add_partial
+
+    def record_generate(self, context, *args, **kwargs):
+        cont = generate(self, context, *args, **kwargs)
+        width = context.size(1)
+        mask = kwargs.get("attention_mask")
+        lengths = mask.sum(1).tolist() if mask is not None else [width] * context.size(0)
+        eos, pad = self.tokenizer.eos_token_id, self.tokenizer.pad_token_id
+        for prompt_len, ids in zip(lengths, cont[:, width:].tolist(), strict=True):
+            if eos in ids:
+                gen_len = ids.index(eos) + 1
+            else:
+                while ids and ids[-1] == pad:
+                    ids.pop()
+                gen_len = len(ids)
+            pending.append((int(prompt_len), gen_len))
+        return cont
+
+    def record_partial(self, attr, req, res):
+        if attr == "generate_until" and pending:
+            token_counts[req[0], res].append(pending.popleft())
+        return add_partial(self, attr, req, res)
+
+    with (patch.object(HFLM, "_model_generate", record_generate),
+          patch.object(CacheHook, "add_partial", record_partial)):
+        yield token_counts
+
+
+def extract_cot_rows(lm_eval_result, tok, *, arm, seed, eviction_start=P0_SHARED_START,
+                     task="minerva_math500", metric="math_verify", filter_name="none",
+                     token_counts=None):
+    """Slice lm-eval's logged generations without re-scoring or retaining their text."""
+    rows = []
+    for entry in lm_eval_result["samples"][task]:
+        if entry["filter"] != filter_name:
+            continue
+        prompt = entry["arguments"][0][0]
+        response = entry["resps"][0][0] if "resps" in entry else entry["filtered_resps"][0]
+        counts = token_counts.get((prompt, response)) if token_counts is not None else None
+        if counts:
+            prompt_tokens, gen_tokens = counts.popleft()
+        else:
+            prompt_tokens = len(tok.encode(prompt, add_special_tokens=False))
+            gen_tokens = len(tok.encode(response, add_special_tokens=False))
+        total = prompt_tokens + gen_tokens
+        score = float(entry[metric])
+        rows.append(dict(cluster_id=entry["doc_id"], arm=arm, seed=seed,
+                         prompt_tokens=prompt_tokens, gen_tokens=gen_tokens, total_tokens=total,
+                         eviction_start=eviction_start, eviction_triggered=total > eviction_start,
+                         evicted_tokens=max(0, total - eviction_start), correct=bool(score),
+                         score=score))
+    return rows
+
+
+def extract_ruler_vt_rows(lm_eval_result, *, arm, seed, seq_length):
+    rows = []
+    for entry in lm_eval_result["samples"]["ruler_vt"]:
+        score = float(entry.get(str(seq_length), -1))
+        if score != -1:
+            rows.append(dict(cluster_id=entry["doc_id"], split=f"vt_{seq_length // 1024}k",
+                             seq_length=seq_length, arm=arm, seed=seed, score=score, correct=score))
+    return rows
+
+
+def _sanity_rows(report, arm, suites, *, reference_arm="teacher"):
+    if not isinstance(report, dict):
+        report = json.loads(Path(report).read_text())
+    benchmarks = report["benchmarks"]
+    return [
+        dict(arm=arm, reference_arm=reference_arm, suite=suite, discriminative=False,
+             role="short_context_sanity", score=float(benchmarks[suite]["score"]),
+             count=benchmarks[suite]["count"])
+        for suite in suites if suite in benchmarks
+    ]
+
+
+def import_lm_eval_sanity(source_report, converted_report, *, arm="rwkv384",
+                          reference_arm="teacher", suites=SANITY_SUITES):
+    """Read paired short-context scores from examples/qwen3_5/eval.py reports."""
+    return [
+        row for report, name in ((source_report, reference_arm), (converted_report, arm))
+        for row in _sanity_rows(report, name, suites, reference_arm=reference_arm)
+    ]
+
+
+def evaluate_p0_lm_eval(model, tok, spec, nets=None, *, split, tokenizer_path=None, limit=None,
+                        batch_size=1, max_gen_toks=None, **lm_eval_kwargs):
+    """Run the harness on the live deployment and keep just the paired analysis rows."""
+    from any2rwkv.utils.eval import run_lm_eval
+
+    from .longbench import compact_policy
+
+    require_frozen_deployment(spec, split)
+    tags = dict(arm=spec.arm, seed=spec.seed)
+    with compact_policy(model, spec, nets):
+        if split in P0_VT_LENGTHS:
+            length = P0_VT_LENGTHS[split]
+            try:
+                from lm_eval.tasks import TaskManager
+
+                manager = TaskManager(metadata={
+                    "max_seq_lengths": [length],
+                    "tokenizer": str(tokenizer_path or getattr(tok, "name_or_path", "")),
+                })
+                lm_eval_kwargs.setdefault("max_length", length)
+                result = run_lm_eval(model, tok, tasks=("ruler_vt",), task_manager=manager,
+                                     log_samples=True, limit=limit, batch_size=batch_size,
+                                     **lm_eval_kwargs)
+            except ImportError as exc:
+                if "wonderwords" in str(exc) or "nltk" in str(exc):
+                    raise ImportError("Install lm-eval[ruler] (wonderwords and nltk)") from exc
+                raise
+            return dict(vt_rows=extract_ruler_vt_rows(result, seq_length=length, **tags))
+        if split not in ("math500_think", "sanity"):
+            raise ValueError(f"Unknown lm-eval split: {split}")
+        thinking = split == "math500_think"
+        if thinking:
+            lm_eval_kwargs.setdefault("think_end_token", "</think>")
+            max_gen_toks = max_gen_toks or 16384
+            lm_eval_kwargs.update(max_gen_toks=max_gen_toks, max_length=max_gen_toks + 4096)
+        with (_record_cot_token_counts() if thinking else nullcontext()) as token_counts:
+            result = run_lm_eval(
+                model, tok, benchmarks=("MATH-500",) if thinking else SANITY_SUITES,
+                apply_chat_template=True, enable_thinking=thinking, samples_per_suite=limit or 0,
+                batch_size=batch_size, **lm_eval_kwargs,
+            )
+    if thinking:
+        start = spec.shared_eviction_start
+        rows = extract_cot_rows(result, tok, eviction_start=start, token_counts=token_counts,
+                                **tags)
+        return dict(cot_rows=rows, buckets=summarize_cot_buckets(rows, eviction_start=start))
+    return dict(sanity_rows=[dict(r, seed=spec.seed)
+                             for r in _sanity_rows(result, spec.arm, SANITY_SUITES)])
+
+
+@torch.inference_mode()
+def benchmark_p0_hardware(model, deployments, *, prompt_lengths=(8192, 32768), batch_sizes=(1,),
+                          decode_steps=64, repeats=3, vocab_seed=20270104):
+    """Time cached model forwards with identical synthetic inputs across deployments."""
+    from .longbench import compact_policy
+
+    if decode_steps < 1 or repeats < 1:
+        raise ValueError("decode_steps and repeats must be positive")
+    device = model.device
+    cuda = device.type == "cuda"
+    vocab = model.config.get_text_config().vocab_size
+    rng = torch.Generator(device=device).manual_seed(vocab_seed)
+
+    def timestamp():
+        if cuda:
+            torch.cuda.synchronize(device)
+        return time.perf_counter()
+
+    def measure(ids, positions, spec, nets):
+        batch, length = ids.shape
+        with compact_policy(model, spec, nets) as states:
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(device)
+            start = timestamp()
+            output = model(input_ids=ids, position_ids=positions[:, :length],
+                           use_cache=True, logits_to_keep=1)
+            prefilled = timestamp()
+            for step in range(length, length + decode_steps):
+                token = output.logits[:, -1].argmax(-1, keepdim=True)
+                output = model(input_ids=token, position_ids=positions[:, step:step + 1],
+                               cache=output.cache, use_cache=True, logits_to_keep=1)
+            end = timestamp()
+            peak = torch.cuda.max_memory_allocated(device) if cuda else 0
+            live = torch.cuda.memory_allocated(device) if cuda else 0
+            state_bytes = sum(
+                stream["state"].nbytes for layer in states.values()
+                for stream in ([layer] if batch == 1 else layer.values()) if "state" in stream
+            )
+        return prefilled - start, (end - prefilled) / decode_steps, peak, live, state_bytes
+
+    rows = []
+    for length, batch in product(prompt_lengths, batch_sizes):
+        ids = torch.randint(vocab, (batch, length), generator=rng, device=device)
+        positions = torch.arange(length + decode_steps, device=device)[None]
+        for spec, nets in deployments.items():
+            require_frozen_deployment(spec, "hardware")
+            measure(ids, positions, spec, nets)  # Warm up before sampling.
+            samples = [measure(ids, positions, spec, nets) for _ in range(repeats)]
+            prefill, decode, peak, live, state = zip(*samples, strict=True)
+            step_time = float(np.median(decode))
+            rows.append(dict(arm=spec.arm, seed=spec.seed, prompt_length=length,
+                             batch_size=batch, decode_steps=decode_steps, device=str(device),
+                             prefill_ms=float(np.median(prefill)) * 1000,
+                             decode_ms_per_tok=step_time * 1000, decode_tok_s=batch / step_time,
+                             peak_vram_bytes=max(peak), live_vram_bytes=max(live),
+                             state_bytes=max(state)))
+    return rows
+
+
 def load_p0_deployments(model, plan):
     """Load a JSON list of deployment fields plus a checkpoint directory for each fitted arm."""
     cfg = model.config.get_text_config()
@@ -1034,7 +1267,7 @@ def load_p0_deployments(model, plan):
             if summary.exists():
                 metadata = json.loads(summary.read_text())
                 trained = metadata.get("spec", {})
-                for key in ("seed", "decoupled_gate", "count_free"):
+                for key in ("seed", "decoupled_gate", "count_free", "base_slots"):
                     if key in trained:
                         options.setdefault(key, trained[key])
                 if arm in P0_FIT_ARMS:
@@ -1070,11 +1303,15 @@ def run_p0_evaluation(args):
         raise ValueError("Supply --qwen-tokenizer to select the locked LFM3 QA questions")
     tok = AutoTokenizer.from_pretrained(args.teacher)
     documents = []
+    docs_128k = None
     for split in args.p0_splits:
         for spec in deployments:
             require_frozen_deployment(spec, split)
         if split in P0_NATURAL_MANIFEST:
             documents.extend(build_p0_natural_split(args.datasets, tok, split, family=family))
+        elif split == "128k":
+            docs_128k = load_natural_jsonl(args.natural_128k, tok)
+            documents.extend(docs_128k)
         elif split == "dev":
             heldout = np.load(args.heldout)
             if family == "qwen":
@@ -1082,7 +1319,11 @@ def run_p0_evaluation(args):
             documents.extend(dict(doc_id=i, split=split, source="heldout", domain="dev",
                                   ids=heldout[i]) for i in P0_DEV_READOUT_INDICES)
     report = evaluate_p0_natural(model, documents, deployments)
-    report.update(deployments=[asdict(s) for s in deployments], costs=costs, qa_rows=[],
+    if docs_128k is not None:
+        report.setdefault("fingerprints", {})["128k"] = dataset_fingerprint(
+            d["ids"] for d in docs_128k
+        )
+    report.update(deployments=[s.report_fields() for s in deployments], costs=costs, qa_rows=[],
                   id_rows=[], clusters=[], qa_summary=[], id_summary=[])
     if args.read_diagnostics:
         report["read_diagnostics"] = []
@@ -1107,6 +1348,30 @@ def run_p0_evaluation(args):
             report["id_rows"].extend(result.pop("id_rows"))
             report["clusters"].extend(result.pop("clusters"))
             report["id_summary"].append(dict(arm=spec.arm, seed=spec.seed, **result))
+    if getattr(args, "sanity_source", None):
+        report["sanity_rows"] = import_lm_eval_sanity(
+            args.sanity_source, args.sanity_converted, arm=args.sanity_arm,
+        )
+    for split in P0_LM_SPLITS:
+        if split not in args.p0_splits or (split == "sanity" and "sanity_rows" in report):
+            continue
+        for spec, nets in deployments.items():
+            result = evaluate_p0_lm_eval(
+                model, tok, spec, nets, split=split, tokenizer_path=args.teacher,
+                limit=args.lm_eval_limit, max_gen_toks=args.max_cot_gen,
+                **({"confirm_run_unsafe_code": args.confirm_run_code} if split == "sanity" else {}),
+            )
+            if "buckets" in result:
+                report.setdefault("cot_summary", []).append(
+                    dict(arm=spec.arm, seed=spec.seed, buckets=result.pop("buckets")),
+                )
+            for key, rows in result.items():
+                report.setdefault(key, []).extend(rows)
+    if getattr(args, "hardware_bench", False):
+        report["hardware_rows"] = benchmark_p0_hardware(
+            model, deployments, prompt_lengths=args.hw_lengths, batch_sizes=args.hw_batch_sizes,
+            decode_steps=args.hw_decode_steps, repeats=args.hw_repeats,
+        )
     args.out.write_text(json.dumps(report, allow_nan=False, indent=2))
 
 
@@ -1122,8 +1387,22 @@ def main():
     parser.add_argument("--deployments", type=json.loads,
                         help='JSON list, e.g. [{"arm":"kv415"},{"arm":"rwkv384",'
                              '"checkpoint":"fit","readout_mode":"linear"}]')
-    parser.add_argument("--p0-splits", nargs="+", default=["dev"],
-                        choices=("dev", *P0_NATURAL_MANIFEST, "qa", "id_64_pairs"))
+    parser.add_argument("--p0-splits", nargs="+", choices=(
+        "dev", *P0_NATURAL_MANIFEST, "qa", "id_64_pairs", "128k", *P0_LM_SPLITS,
+    ))
+    parser.add_argument("--natural-128k", type=Path)
+    parser.add_argument("--lm-eval-limit", type=int)
+    parser.add_argument("--max-cot-gen", type=int, default=16384)
+    parser.add_argument("--hardware-bench", action="store_true")
+    parser.add_argument("--hw-lengths", type=int, nargs="+", default=(8192, 32768))
+    parser.add_argument("--hw-batch-sizes", type=int, nargs="+", default=(1,))
+    parser.add_argument("--hw-decode-steps", type=int, default=64)
+    parser.add_argument("--hw-repeats", type=int, default=3)
+    parser.add_argument("--sanity-source", type=Path)
+    parser.add_argument("--sanity-converted", type=Path)
+    parser.add_argument("--sanity-arm", default="rwkv384")
+    parser.add_argument("--confirm-run-code", action="store_true",
+                        help="Allow lm-eval to execute HumanEval/MBPP code")
     parser.add_argument("--read-diagnostics", action="store_true",
                         help="Replay frozen gates on paired development documents")
     parser.add_argument("--datasets", type=Path)
@@ -1152,8 +1431,16 @@ def main():
     parser.add_argument("--run-32k", action="store_true")
     args = parser.parse_args()
     if args.stage == "p0_eval":
+        if args.p0_splits is None:
+            args.p0_splits = [] if args.hardware_bench or args.sanity_source else ["dev"]
         if not args.deployments or not args.out:
             parser.error("P0 evaluation requires --deployments and --out")
+        if bool(args.sanity_source) != bool(args.sanity_converted):
+            parser.error("Supply --sanity-source and --sanity-converted together")
+        if "sanity" in args.p0_splits and not (args.sanity_source or args.confirm_run_code):
+            parser.error("HumanEval and MBPP require --confirm-run-code and HF_ALLOW_CODE_EVAL=1")
+        if "128k" in args.p0_splits and not args.natural_128k:
+            parser.error("Supply --natural-128k for the 128k split")
         if args.read_diagnostics and "dev" not in args.p0_splits:
             parser.error("--read-diagnostics requires dev in --p0-splits")
         if "dev" in args.p0_splits and not args.heldout:

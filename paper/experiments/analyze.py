@@ -9,9 +9,25 @@ from pathlib import Path
 import numpy as np
 
 P0_MAX_EXTRA_SLOTS = 415 - 384
+P0_SHARED_START = 4 + 1024 + 415
 
 
-def p0_token_metrics(kl_per_tok, nll_per_tok, teacher_nll_per_tok, *, shared_start=1443):
+def summarize_cot_buckets(rows, *, eviction_start=P0_SHARED_START):
+    """Summarize one arm by total prompt plus response length."""
+    def summary(subset):
+        hits = [r["correct"] for r in subset]
+        return dict(count=len(hits), accuracy=float(np.mean(hits)) if hits else None)
+
+    return dict(
+        all=summary(rows),
+        no_eviction=summary(r for r in rows if r["total_tokens"] <= eviction_start),
+        evicted_any=summary(r for r in rows if r["total_tokens"] > eviction_start),
+        evicted_2k=summary(r for r in rows if r["total_tokens"] > max(eviction_start, 2048)),
+        evicted_4k=summary(r for r in rows if r["total_tokens"] > max(eviction_start, 4096)),
+    )
+
+
+def p0_token_metrics(kl_per_tok, nll_per_tok, teacher_nll_per_tok, *, shared_start=P0_SHARED_START):
     """KL includes the last prediction. NLL excludes only the document's last position."""
     kl, nll, teacher = (np.asarray(x, dtype=float).reshape(-1) for x in
                         (kl_per_tok, nll_per_tok, teacher_nll_per_tok))
@@ -143,6 +159,38 @@ def p0_decomposition_metrics(
                 decomposition_error=(error.square().sum() - split_energy).abs().item())
 
 
+def _paired(rows, ref, metric, *, candidate, strata_key="domain", **opts):
+    relevant = [r for r in rows if r["arm"] in (candidate, ref)]
+    if not relevant or any(r.get(metric) is None for r in relevant):
+        return None
+    natural_metric = metric in ("kl", "nll")
+    unit = "doc_id" if natural_metric else "cluster_id"
+    a, b = ({(r.get(strata_key), r[unit]) for r in relevant if r["arm"] == arm}
+            for arm in (candidate, ref))
+    if a != b:
+        return None
+    if natural_metric:
+        return stratified_paired_bootstrap(relevant, candidate, ref, metric, **opts)
+    return clustered_paired_bootstrap(
+        relevant, candidate, ref, metric, strata_key=strata_key, **opts,
+    )
+
+
+def _gate(details):
+    states = {d["status"] for d in details.values()}
+    status = next((s for s in ("fail", "missing", "inconclusive") if s in states), "pass")
+    return dict(status=status if states else "missing", comparisons=details)
+
+
+def _nonregression(rows, metric, controls, *, strata_key=None, **opts):
+    comparisons = {}
+    for ref in controls:
+        stats = _paired(rows, ref, metric, strata_key=strata_key, **opts)
+        status = "missing" if stats is None else ("pass" if stats["diff"] >= 0 else "fail")
+        comparisons[ref] = dict(status=status, stats=stats)
+    return _gate(comparisons)
+
+
 def evaluate_p0_acceptance(
     report, *, candidate="rwkv384", primary_scale="scale415_fit", ppl_tol=0.005,
     n_boot=10000, seed=20270104,
@@ -152,38 +200,17 @@ def evaluate_p0_acceptance(
     Natural rows carry split, domain, doc_id, arm, seed, kl and nll. QA and ID rows carry
     cluster_id, arm and f1 or correct. Stability includes nonfinite_count and byte accounting.
     """
-    opts = dict(n_boot=n_boot, seed=seed)
+    opts = dict(candidate=candidate, n_boot=n_boot, seed=seed)
     natural = defaultdict(list)
     for r in report.get("rows", report.get("natural_rows", [])):
         natural[r["split"].split("_")[0].lower()].append(r)
     controls = ("kv415", primary_scale)
 
-    def paired(rows, ref, metric, *, strata_key="domain"):
-        relevant = [r for r in rows if r["arm"] in (candidate, ref)]
-        if not relevant or any(r.get(metric) is None for r in relevant):
-            return None
-        natural_metric = metric in ("kl", "nll")
-        unit = "doc_id" if natural_metric else "cluster_id"
-        a, b = ({(r.get(strata_key), r[unit]) for r in relevant if r["arm"] == arm}
-                for arm in (candidate, ref))
-        if a != b:
-            return None
-        if natural_metric:
-            return stratified_paired_bootstrap(rows, candidate, ref, metric, **opts)
-        return clustered_paired_bootstrap(
-            relevant, candidate, ref, metric, strata_key=strata_key, **opts,
-        )
-
-    def gate(details):
-        states = {d["status"] for d in details.values()}
-        status = next((s for s in ("fail", "missing", "inconclusive") if s in states), "pass")
-        return dict(status=status if states else "missing", comparisons=details)
-
     def kl_gate(refs):
         results = {}
         for ref in refs:
-            primary = paired(natural["32k"], ref, "kl")
-            long = paired(natural["64k"], ref, "kl")
+            primary = _paired(natural["32k"], ref, "kl", **opts)
+            long = _paired(natural["64k"], ref, "kl", **opts)
             if primary is None or long is None:
                 status = "missing"
             elif long["diff"] >= 0 or primary["ci95"][0] > 0:
@@ -193,13 +220,13 @@ def evaluate_p0_acceptance(
             else:
                 status = "pass"
             results[ref] = {"status": status, "32k": primary, "64k": long}
-        return gate(results)
+        return _gate(results)
 
     tolerance = math.log(1.0 + ppl_tol)
     ppl = {}
     for length in sorted((natural.keys() | {"32k", "64k"}) - {"dev"}):
         for ref in controls:
-            stats = paired(natural[length], ref, "nll")
+            stats = _paired(natural[length], ref, "nll", **opts)
             status = "missing"
             if stats:
                 upper = stats["ci95"][1]
@@ -208,17 +235,9 @@ def evaluate_p0_acceptance(
                 status = "pass" if upper <= tolerance or at_limit else "fail"
             ppl[f"{length}/{ref}"] = dict(status=status, stats=stats)
 
-    def nonregression(rows, metric, *, strata_key):
-        comparisons = {}
-        for ref in controls:
-            stats = paired(rows, ref, metric, strata_key=strata_key)
-            status = "missing" if stats is None else ("pass" if stats["diff"] >= 0 else "fail")
-            comparisons[ref] = dict(status=status, stats=stats)
-        return gate(comparisons)
-
-    qa = nonregression(report.get("qa_rows", []), "f1", strata_key="task")
+    qa = _nonregression(report.get("qa_rows", []), "f1", controls, strata_key="task", **opts)
     ids = report.get("id_rows", [])
-    recall = nonregression(ids, "correct", strata_key=None)
+    recall = _nonregression(ids, "correct", controls, **opts)
     # Retention is trajectory dependent, so report each arm on its own subsets.
     recall["by_retention"] = {}
     for arm in (candidate, *controls):
@@ -255,13 +274,141 @@ def evaluate_p0_acceptance(
         status = "fail"
     gates = dict(
         kl_budget_win=kl_gate(("kv415", "scale415_transfer", "scale415_fit")),
-        kl_vs_kda=kl_gate(("kda384",)), ppl_tolerance=dict(**gate(ppl), threshold=tolerance),
+        kl_vs_kda=kl_gate(("kda384",)), ppl_tolerance=dict(**_gate(ppl), threshold=tolerance),
         qa_f1_nonregression=qa, id_acc_nonregression=recall,
         stability_and_budget=dict(status=status, nonfinite_count=bad, state_bytes=state,
                                   budget_bytes=budget, wall_seconds=wall_seconds,
                                   within_30min_budget=in_time),
     )
     return dict(accepted=all(g["status"] == "pass" for g in gates.values()), **gates)
+
+
+def _cot_gate(rows, controls, *, candidate, **opts):
+    # Generation lengths vary by arm. Compare the same questions in both arms,
+    # selecting the evicted subset once on the candidate's trajectory.
+    evicted = {r["cluster_id"] for r in rows if r["arm"] == candidate and r["eviction_triggered"]}
+    matched = [r for r in rows if r["cluster_id"] in evicted
+               and (r["arm"] != candidate or r["eviction_triggered"])]
+    subsets = dict(all=rows, evicted_any=matched)
+    gate = _gate({
+        name: _nonregression(subset, "correct", controls, candidate=candidate, **opts)
+        for name, subset in subsets.items()
+    })
+    gate["buckets"] = {}
+    for arm in (candidate, *controls):
+        arm_rows = [r for r in rows if r["arm"] == arm]
+        if arm_rows:
+            gate["buckets"][arm] = summarize_cot_buckets(
+                arm_rows, eviction_start=arm_rows[0].get("eviction_start", P0_SHARED_START),
+            )
+    return gate
+
+
+def _extrapolation_gate(report, controls, ppl, vt, **opts):
+    rows = [r for r in report.get("rows", report.get("natural_rows", []))
+            if r["split"].split("_")[0].lower() == "128k"]
+    cand_rows = [r for r in rows if r["arm"] == opts["candidate"]]
+    bad = sum(r.get("nonfinite_count", 0) + sum(
+        d.get("nonfinite_count", 0) for d in r.get("diagnostics", {}).values()
+    ) for r in cand_rows)
+    comparisons = dict(vt_128k=vt, nonfinite=dict(
+        status=("fail" if bad else "pass") if cand_rows else "missing", nonfinite_count=bad,
+    ))
+    for ref in controls:
+        kl = _paired(rows, ref, "kl", **opts)
+        status = "missing" if kl is None else ("pass" if kl["diff"] < 0 else "fail")
+        comparisons[f"kl/{ref}"] = dict(status=status, stats=kl)
+        # P0 already computes the NLL upper bound for every supplied natural length.
+        comparisons[f"ppl/{ref}"] = ppl.get(f"128k/{ref}", dict(status="missing"))
+    return _gate(comparisons)
+
+
+def _sanity_gate(rows, candidate, tolerance):
+    ref = next((r.get("reference_arm", "teacher") for r in rows if r["arm"] == candidate),
+               "teacher")
+    suites = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        if r["arm"] in (candidate, ref):
+            suites[r["suite"]][r["arm"]].append(r["score"])
+    comparisons = {}
+    for suite, pair in suites.items():
+        if not pair[candidate] or not pair[ref]:
+            comparisons[suite] = dict(status="missing")
+            continue
+        score, reference = (float(np.mean(pair[arm])) for arm in (candidate, ref))
+        drop = (reference - score) / reference if reference else 0.0
+        passed = drop <= tolerance + math.ulp(1.0)
+        comparisons[suite] = dict(status="pass" if passed else "fail", score=score,
+                                  reference=reference, relative_drop=drop)
+    return dict(**_gate(comparisons), role="short_context_sanity", discriminative=False,
+                reference_arm=ref, threshold=tolerance)
+
+
+def _hardware_gate(rows, candidate, controls, max_prefill_ratio, max_decode_slowdown,
+                   max_vram_ratio):
+    cases = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        if r["arm"] in (candidate, *controls):
+            cases[r["prompt_length"], r["batch_size"]][r["arm"]].append(r)
+    comparisons = {}
+    for (length, batch), case in cases.items():
+        for ref in controls:
+            key = f"{length}/{batch}/{ref}"
+            if not case[candidate] or not case[ref]:
+                comparisons[key] = dict(status="missing")
+                continue
+
+            def ratio(metric):
+                a, b = (float(np.median([r[metric] for r in case[arm]]))
+                        for arm in (candidate, ref))
+                return a / b if b > 0 else None
+
+            prefill = ratio("prefill_ms")
+            decode = ratio("decode_ms_per_tok")
+            vram = ratio("peak_vram_bytes")
+            if prefill is None or decode is None:
+                status = "missing"
+            elif (prefill <= max_prefill_ratio and decode <= max_decode_slowdown
+                  and (vram is None or vram <= max_vram_ratio)):
+                status = "pass"
+            else:
+                status = "fail"
+            comparisons[key] = dict(status=status, prefill_ratio=prefill, decode_slowdown=decode,
+                                    vram_ratio=vram)
+    return _gate(comparisons)
+
+
+def evaluate_tiered_acceptance(
+    report, *, tier="l1", candidate="rwkv384", primary_scale="scale415_fit", ppl_tol=0.005,
+    sanity_tol=0.015, max_prefill_ratio=1.15, max_decode_slowdown=1.15, max_vram_ratio=1.05,
+    n_boot=10000, seed=20270104,
+):
+    """Extend the six P0 gates cumulatively with L1 tracking and L2 deployment checks."""
+    if tier not in ("p0", "l1", "l2"):
+        raise ValueError(f"Unknown evaluation tier: {tier}")
+    opts = dict(candidate=candidate, n_boot=n_boot, seed=seed)
+    gates = evaluate_p0_acceptance(report, primary_scale=primary_scale, ppl_tol=ppl_tol, **opts)
+    gates.pop("accepted")
+    controls = ("kv415", primary_scale)
+
+    def vt(split):
+        rows = [r for r in report.get("vt_rows", []) if r["split"] == split]
+        return _nonregression(rows, "score", controls, **opts)
+
+    if tier in ("l1", "l2"):
+        gates["vt_32k_nonregression"] = vt("vt_32k")
+    if tier == "l2":
+        gates["cot_math_nonregression"] = _cot_gate(report.get("cot_rows", []), controls, **opts)
+        gates["extrapolation_128k"] = _extrapolation_gate(
+            report, controls, gates["ppl_tolerance"]["comparisons"], vt("vt_128k"), **opts,
+        )
+        gates["short_context_sanity"] = _sanity_gate(report.get("sanity_rows", []),
+                                                    candidate, sanity_tol)
+        gates["hardware_overhead"] = _hardware_gate(
+            report.get("hardware_rows", []), candidate, controls, max_prefill_ratio,
+            max_decode_slowdown, max_vram_ratio,
+        )
+    return dict(tier=tier, accepted=all(g["status"] == "pass" for g in gates.values()), **gates)
 
 
 def interval(values, seed=20270104):
@@ -804,16 +951,21 @@ def micro_results(path, manifest_path=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--p0"]:
+    if "--p0" in sys.argv[1:]:
         import argparse
 
-        parser = argparse.ArgumentParser(description="Evaluate all P0 gates for one model")
+        parser = argparse.ArgumentParser(description="Evaluate acceptance gates for one model")
         parser.add_argument("--p0", type=Path, required=True)
+        parser.add_argument("--tier", choices=("p0", "l1", "l2"), help="Defaults to legacy P0")
         parser.add_argument("--candidate", default="rwkv384")
         parser.add_argument("--primary-scale", default="scale415_fit")
         args = parser.parse_args()
-        verdict = evaluate_p0_acceptance(json.loads(args.p0.read_text()), candidate=args.candidate,
-                                         primary_scale=args.primary_scale)
+        report = json.loads(args.p0.read_text())
+        options = dict(candidate=args.candidate, primary_scale=args.primary_scale)
+        if args.tier is None:
+            verdict = evaluate_p0_acceptance(report, **options)
+        else:
+            verdict = evaluate_tiered_acceptance(report, tier=args.tier, **options)
         print(json.dumps(verdict, indent=2, allow_nan=False))
         sys.exit(0)
     paths = [Path(name) for name in sys.argv[1:]]

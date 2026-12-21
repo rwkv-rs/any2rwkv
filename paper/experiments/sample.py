@@ -21,7 +21,7 @@ CATEGORIES = ("arxiv_cs", "arxiv_math", "arxiv_physics", "github_python")
 _EVAL = "uncheatable-eval-2026-07/data/test-00000-of-00001.parquet"
 _MATH = "Nemotron-SFT-Math-v4/data/train-00010-of-00012.parquet"
 _AGENTIC = "Nemotron-SFT-Agentic-v2/data/search.parquet"
-P0_CAPS = {"8k_32": 8192, "32k_24": 32768, "64k_12": 65536}
+P0_CAPS = {"8k_32": 8192, "32k_24": 32768, "64k_12": 65536, "128k": 131072}
 
 
 def _documents(source, domain, rows, path=_EVAL):
@@ -72,6 +72,26 @@ P0_FINGERPRINTS = {
 
 def sequence_digest(ids) -> str:
     return hashlib.sha256(np.asarray(ids, dtype="<u4").tobytes()).hexdigest()
+
+
+def load_natural_jsonl(path, tok, *, split="128k", cap=None):
+    """Load unpadded documents and hash the exact tokens used for evaluation."""
+    if cap is None:
+        cap = P0_CAPS[split]
+    documents = []
+    with Path(path).open() as source:
+        for line in source:
+            if not line.strip():
+                continue
+            doc = json.loads(line)
+            ids = doc.get("ids")
+            if ids is None:
+                ids = tok.encode(doc["text"], add_special_tokens=False)
+            ids = ids[:cap]
+            documents.append(dict(doc_id=doc["doc_id"], domain=doc["domain"], source=doc["source"],
+                                  split=split, ids=ids, length=len(ids),
+                                  digest=sequence_digest(ids)))
+    return documents
 
 
 def dataset_fingerprint(sequences) -> str:

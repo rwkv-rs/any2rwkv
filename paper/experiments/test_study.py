@@ -4,10 +4,12 @@ import hashlib
 import io
 import json
 import math
+import sys
 from collections import Counter
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -33,6 +35,7 @@ from . import longbench, micro_eval, sample
 from .analyze import (
     clustered_paired_bootstrap,
     evaluate_p0_acceptance,
+    evaluate_tiered_acceptance,
     p0_decomposition_metrics,
     p0_token_metrics,
     stratified_paired_bootstrap,
@@ -400,6 +403,148 @@ def test_p0_manifest_and_fingerprints(monkeypatch):
         sample.verify_p0_fingerprint("qwen", "example", ids[::-1])
 
 
+def test_scaled_slots_and_natural_128k(tiny_lfm3, monkeypatch):
+    qwen = Qwen3_5TextConfig(head_dim=256, num_key_value_heads=4)
+    budget = p0_byte_budget(qwen)
+    assert budget["state_bytes"] == 131072 and budget["extra_slots"] == 31
+    for arm in micro_eval.P0_ARMS:
+        spec = micro_eval.P0DeploymentSpec.for_arm("qwen", arm, base_slots=1536)
+        assert spec.slots == (1567 if "415" in arm else 1536)
+        assert spec.shared_eviction_start == 4 + 1024 + 1567
+        for split in ("128k", "vt_32k", "vt_128k", "math500_think"):
+            micro_eval.require_frozen_deployment(spec, split)
+            with pytest.raises(ValueError, match="Invalid deployment"):
+                micro_eval.require_frozen_deployment(replace(spec, slots=spec.slots - 1), split)
+    docs = [dict(doc_id=1, domain="paper", source="a", ids=[5, 6]),
+            dict(doc_id=2, domain="code", source="b", text="x" * 131073)]
+    data = "\n".join(map(json.dumps, docs)) + "\n\n"
+    monkeypatch.setattr(Path, "open", lambda *args: io.StringIO(data))
+    a, b = sample.load_natural_jsonl("docs.jsonl", _Tokenizer())
+    assert a == dict(**docs[0], split="128k", length=2, digest=sample.sequence_digest([5, 6]))
+    assert b["length"] == 131072 and b["digest"] == sample.sequence_digest([ord("x")] * 131072)
+
+    short_docs = [dict(doc_id=i, source="a", domain="code", ids=ids)
+                  for i, ids in enumerate(([3, 4, 5], [6, 7]))]
+    short_data = "\n".join(map(json.dumps, short_docs))
+    monkeypatch.setattr(micro_eval, "load_p0_teacher", lambda *args: tiny_lfm3)
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda path: _Tokenizer())
+    monkeypatch.setattr(Path, "open", lambda *args: io.StringIO(short_data))
+    args = SimpleNamespace(teacher="tiny", device="cpu", deployments=[dict(arm="teacher")],
+                           p0_splits=["128k"], natural_128k="docs.jsonl", read_diagnostics=False,
+                           out=Mock())
+    micro_eval.run_p0_evaluation(args)
+    report = json.loads(args.out.write_text.call_args.args[0])
+    assert report["fingerprints"]["128k"] == sample.dataset_fingerprint(
+        d["ids"] for d in short_docs
+    )
+
+
+def test_lm_eval_report_slices(monkeypatch):
+    samples = [dict(doc_id=i, arguments=[("abc", {})], resps=[["x" * (length - 3)]],
+                    filtered_resps=["answer"], filter="none", math_verify=int(i % 2 == 0))
+               for i, length in enumerate((1443, 1444, 2048, 2049, 4096, 4097))]
+    samples.append(dict(samples[0], filter="other"))
+    result = dict(samples=dict(minerva_math500=samples))
+    rows = micro_eval.extract_cot_rows(result, _Tokenizer(), arm="rwkv384", seed=1)
+    assert rows[1] == dict(cluster_id=1, arm="rwkv384", seed=1, prompt_tokens=3, gen_tokens=1441,
+                           total_tokens=1444, eviction_start=1443, eviction_triggered=True,
+                           evicted_tokens=1, correct=False, score=0.0)
+    buckets = micro_eval.summarize_cot_buckets(rows)
+    assert buckets["all"] == dict(count=6, accuracy=0.5)
+    assert buckets["no_eviction"] == dict(count=1, accuracy=1)
+    assert buckets["evicted_any"] == dict(count=5, accuracy=0.4)
+    assert buckets["evicted_2k"]["count"] == 3 and buckets["evicted_4k"]["count"] == 1
+    scaled = micro_eval.summarize_cot_buckets(rows, eviction_start=2595)
+    assert scaled["evicted_2k"] == scaled["evicted_any"] == dict(count=2, accuracy=0.5)
+    assert scaled["evicted_4k"]["count"] == 1
+    source = dict(benchmarks={"MMLU": dict(score=0.8, count=100), "GSM8K": {}})
+    converted = dict(benchmarks={"MMLU": dict(score=0.79, count=100)})
+    monkeypatch.setattr(Path, "read_text", lambda path: json.dumps(source))
+    a, b = micro_eval.import_lm_eval_sanity("source.json", converted, reference_arm="source")
+    assert (a["arm"], b["arm"], b["reference_arm"]) == ("source", "rwkv384", "source")
+    assert a["score"] == 0.8 and b["score"] == 0.79 and a["count"] == b["count"] == 100
+    assert not b["discriminative"] and b["role"] == "short_context_sanity"
+
+
+def test_lm_eval_bridge(tiny_lfm3, monkeypatch):
+    tok = _Tokenizer()
+    tok.name_or_path = "test-tokenizer"
+    spec = micro_eval.P0DeploymentSpec.for_arm("lfm3", "kv415", base_slots=1536)
+    runner = Mock()
+    monkeypatch.setitem(sys.modules, "lm_eval.tasks", SimpleNamespace(TaskManager=SimpleNamespace))
+    monkeypatch.setattr("any2rwkv.utils.eval.run_lm_eval", runner)
+    for split, length in (("vt_32k", 32768), ("vt_128k", 131072)):
+        examples = [{"doc_id": i, str(length): v} for i, v in enumerate((-1.0, 0.25))]
+        runner.return_value = dict(samples=dict(ruler_vt=examples))
+        result = micro_eval.evaluate_p0_lm_eval(tiny_lfm3, tok, spec, split=split, limit=2)
+        manager = runner.call_args.kwargs["task_manager"]
+        assert manager.metadata == dict(max_seq_lengths=[length], tokenizer="test-tokenizer")
+        runner.assert_called_with(tiny_lfm3, tok, tasks=("ruler_vt",), task_manager=manager,
+                                  log_samples=True, limit=2, batch_size=1, max_length=length)
+        assert result["vt_rows"] == [dict(cluster_id=1, split=split, seq_length=length,
+                                          arm=spec.arm, seed=spec.seed, score=0.25, correct=0.25)]
+    runner.side_effect = ModuleNotFoundError("No module named 'wonderwords'")
+    with pytest.raises(ImportError, match=r"lm-eval\[ruler\]"):
+        micro_eval.evaluate_p0_lm_eval(tiny_lfm3, tok, spec, split="vt_32k")
+    runner.side_effect = None
+    entry = dict(doc_id=1, filter="none", arguments=[("prompt", {})], resps=[["x" * 2048]],
+                 math_verify=1)
+    runner.return_value = dict(samples=dict(minerva_math500=[entry]))
+    result = micro_eval.evaluate_p0_lm_eval(tiny_lfm3, tok, spec, split="math500_think", limit=3)
+    runner.assert_called_with(tiny_lfm3, tok, benchmarks=("MATH-500",), apply_chat_template=True,
+                              enable_thinking=True, think_end_token="</think>", max_gen_toks=16384,
+                              max_length=20480, samples_per_suite=3, batch_size=1)
+    assert result["cot_rows"][0]["eviction_start"] == spec.shared_eviction_start
+    assert result["buckets"]["no_eviction"]["accuracy"] == 1
+    suites = ("MMLU", "MMLU-Pro", "HumanEval", "MBPP")
+    runner.return_value = dict(benchmarks={s: dict(score=0.9, count=10) for s in suites})
+    result = micro_eval.evaluate_p0_lm_eval(tiny_lfm3, tok, spec, split="sanity",
+                                            batch_size=2, confirm_run_unsafe_code=True)
+    runner.assert_called_with(tiny_lfm3, tok, benchmarks=suites, apply_chat_template=True,
+                              enable_thinking=False, samples_per_suite=0, batch_size=2,
+                              confirm_run_unsafe_code=True)
+    assert [r["suite"] for r in result["sanity_rows"]] == list(suites)
+
+
+def test_cot_raw_lengths_survive_hflm_postprocessing(tiny_lfm3, monkeypatch):
+    from lm_eval.models.huggingface import HFLM
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = ["<pad>", "Q", "<eos>", "<think>Problem:", "step", "</think>", "42", "Problem:"]
+    backend = Tokenizer(WordLevel({word: i for i, word in enumerate(vocab)}))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", eos_token="<eos>")
+    # HFLM sorts the longer prompt first. Only the first answer has an EOS.
+    long = [3] + [4] * 1440 + [5, 6, 2]
+    short = [3, 4, 5, 6]
+    generated = torch.tensor([long + [0], short + [0] * (len(long) + 1 - len(short))])
+    monkeypatch.setattr(tiny_lfm3, "generate", lambda input_ids, **kw:
+                        torch.cat((input_ids, generated), 1))
+
+    def run(model, tokenizer, **kwargs):
+        lm = HFLM(pretrained=model, tokenizer=tokenizer, batch_size=kwargs["batch_size"],
+                  max_length=kwargs["max_length"], enable_thinking=kwargs["enable_thinking"],
+                  think_end_token=kwargs["think_end_token"])
+        requests = [SimpleNamespace(args=(p, {"until": ["Problem:"]})) for p in ("Q", "Q Q")]
+        answers = lm.generate_until(requests, disable_tqdm=True)
+        assert answers == ["42", "42"]
+        return dict(samples=dict(minerva_math500=[
+            dict(doc_id=i, arguments=[req.args], resps=[[answers[i]]], filter="none", math_verify=1)
+            for i, req in enumerate(requests)
+        ]))
+
+    monkeypatch.setattr("any2rwkv.utils.eval.run_lm_eval", run)
+    spec = micro_eval.P0DeploymentSpec.for_arm("lfm3", "teacher")
+    result = micro_eval.evaluate_p0_lm_eval(tiny_lfm3, tok, spec, split="math500_think",
+                                            batch_size=2)
+    a, b = result["cot_rows"]
+    assert (a["prompt_tokens"], a["gen_tokens"], a["eviction_triggered"]) == (1, len(short), False)
+    assert (b["prompt_tokens"], b["gen_tokens"], b["eviction_triggered"]) == (2, len(long), True)
+
+
 def test_p0_balanced_swaps():
     items = sample.paired_lookup_prompts(_Tokenizer(), length=2048)
     assert len(items) == 128 and items[-1]["sample"] == 1114
@@ -445,6 +590,9 @@ def test_p0_locks_costs_and_retention():
     for mutable in (None, {"arm": "rwkv384"}):
         with pytest.raises(ValueError, match="frozen"):
             micro_eval.require_frozen_deployment(mutable, "id_64_pairs")
+    for invalid in (replace(spec, base_slots=True, slots=1), replace(spec, cap=True)):
+        with pytest.raises(ValueError, match="Invalid deployment"):
+            micro_eval.require_frozen_deployment(invalid, "128k")
     for arm in ("scale415_transfer", "scale415_fit"):
         invalid = micro_eval.P0DeploymentSpec.for_arm("qwen", arm, decoupled_gate=True)
         with pytest.raises(ValueError, match="Invalid deployment"):
@@ -503,7 +651,8 @@ def test_p0_segments_and_paired_sampling():
     assert qa_stats["diff"] == 0.5 and qa_stats["ci95"] == [0.5, 0.5]
 
 
-def test_p0_acceptance_hard_gates():
+@pytest.fixture
+def p0_report():
     report = dict(rows=[], qa_rows=[], id_rows=[],
                   stability=dict(nonfinite_count=0, state_bytes=65536, slot_bytes=2056,
                                  extra_slots=31, spare_bytes=1800))
@@ -518,6 +667,11 @@ def test_p0_acceptance_hard_gates():
         report["id_rows"].append(dict(arm=arm, cluster_id=0, correct=True,
                                       target_retained_any_layer=False,
                                       target_evicted_all_layers=True))
+    return report
+
+
+def test_p0_acceptance_hard_gates(p0_report):
+    report = p0_report
 
     def verdict():
         return evaluate_p0_acceptance(report, n_boot=100)
@@ -556,6 +710,76 @@ def test_p0_acceptance_hard_gates():
     report["costs"] = []
     report["rows"] = [r for r in report["rows"] if r["arm"] != "kda384"]
     assert verdict()["kl_vs_kda"]["status"] == "missing" and not verdict()["accepted"]
+
+
+def test_tiered_acceptance(p0_report):
+    report = p0_report
+
+    def verdict(tier="l2"):
+        return evaluate_tiered_acceptance(report, tier=tier, n_boot=50)
+
+    assert verdict("p0") == dict(tier="p0", **evaluate_p0_acceptance(report, n_boot=50))
+    assert verdict("l1")["vt_32k_nonregression"]["status"] == "missing"
+    arms = ("rwkv384", "kv415", "scale415_fit")
+    report["vt_rows"] = [dict(arm=arm, split="vt_32k", cluster_id=0, score=0.6) for arm in arms]
+    assert verdict("l1")["accepted"]
+    report["vt_rows"][0]["score"] = 0.59
+    assert verdict("l1")["vt_32k_nonregression"]["status"] == "fail"
+    report["vt_rows"][0]["score"] = 0.6
+    required = ("cot_math_nonregression", "extrapolation_128k", "short_context_sanity",
+                "hardware_overhead")
+    missing = verdict()
+    assert not missing["accepted"] and all(missing[k]["status"] == "missing" for k in required)
+
+    natural = [dict(r, split="128k", nonfinite_count=0) for r in report["rows"]
+               if r["split"] == "32k_24"]
+    report["rows"].extend(natural)
+    vt = [dict(r, split="vt_128k") for r in report["vt_rows"]]
+    report["vt_rows"].extend(vt)
+    report["cot_rows"] = [
+        dict(arm=arm, cluster_id=i, total_tokens=length, eviction_triggered=i == 1,
+             correct=arm == "rwkv384" or i == 1)
+        for arm in arms for i, length in enumerate((100, 5000))
+    ]
+    report["sanity_rows"] = [dict(arm=arm, suite="MMLU", score=value, count=500)
+                             for arm, value in (("teacher", 0.8), ("rwkv384", 0.788))]
+    report["hardware_rows"] = [
+        dict(arm=arm, prompt_length=8192, batch_size=b, prefill_ms=10, decode_ms_per_tok=2,
+             peak_vram_bytes=100 if b == 1 else 0) for b in (1, 2) for arm in arms
+    ]
+    result = verdict()
+    assert result["accepted"] and result["tier"] == "l2"
+    assert result["cot_math_nonregression"]["buckets"]["rwkv384"]["evicted_4k"]["count"] == 1
+    sanity = result["short_context_sanity"]
+    assert sanity["role"] == "short_context_sanity" and not sanity["discriminative"]
+    json.dumps(result, allow_nan=False)
+    next(r for r in natural if r["arm"] == "kda384")["nonfinite_count"] = 1
+    assert verdict()["extrapolation_128k"]["status"] == "pass"
+
+    report["cot_rows"][1]["correct"] = False
+    cot = verdict()["cot_math_nonregression"]
+    assert cot["status"] == "fail" and cot["comparisons"]["all"]["status"] == "pass"
+    assert cot["comparisons"]["evicted_any"]["status"] == "fail"
+    report["cot_rows"][1].update(correct=True, eviction_triggered=False, total_tokens=100)
+    assert verdict()["cot_math_nonregression"]["status"] == "missing"
+    report["cot_rows"][1].update(eviction_triggered=True, total_tokens=5000)
+    for row, key, value, gate in (
+        (natural[0], "kl", 0.5, "extrapolation_128k"),
+        (natural[0], "nll", 1.1, "extrapolation_128k"),
+        (natural[0], "nonfinite_count", 1, "extrapolation_128k"),
+        (vt[0], "score", 0.59, "extrapolation_128k"),
+        (report["sanity_rows"][1], "score", 0.787, "short_context_sanity"),
+        (report["hardware_rows"][0], "prefill_ms", 11.51, "hardware_overhead"),
+        (report["hardware_rows"][0], "decode_ms_per_tok", 2.31, "hardware_overhead"),
+        (report["hardware_rows"][0], "peak_vram_bytes", 106, "hardware_overhead"),
+    ):
+        old = row[key]
+        row[key] = value
+        result = verdict()
+        assert result[gate]["status"] == "fail" and not result["accepted"]
+        row[key] = old
+    report["hardware_rows"].pop()
+    assert verdict()["hardware_overhead"]["status"] == "missing"
 
 
 def test_p0_conversion_budget_and_slot_ceiling():
@@ -604,12 +828,70 @@ def test_p0_projected_decomposition():
     assert stats["decomposition_error"] < 1e-5
 
 
-def test_p0_fit_and_replay_on_lfm3():
+@pytest.fixture
+def tiny_lfm3():
     torch.manual_seed(15)
     cfg = Lfm3Config(vocab_size=32, hidden_size=32, intermediate_size=32, head_dim=64,
                      num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
                      layer_types=["full_attention"], pad_token_id=0, bos_token_id=1, eos_token_id=2)
-    model = Lfm3ForCausalLM(cfg).eval().requires_grad_(False)
+    return Lfm3ForCausalLM(cfg).eval().requires_grad_(False)
+
+
+@torch.no_grad()
+def test_compact_generate_isolates_requests(tiny_lfm3, monkeypatch):
+    monkeypatch.setattr(longbench, "WINDOW", 8)
+    spec = micro_eval.P0DeploymentSpec.for_arm("lfm3", "rwkv384", base_slots=6)
+    nets = {0: MicroHeadDPLR(groups=1, heads=2, width=64, blocks=1, rank=64)}
+    prompts = [torch.randint(3, 32, (1, length)) for length in (27, 22, 1)]
+    expected = [longbench.greedy_compact(tiny_lfm3, None, nets, ids, set(), 4,
+                                         mode=spec.arm, spec=spec) for ids in prompts]
+    layer = tiny_lfm3.model.layers[0].self_attn
+    original = layer.forward
+    with longbench.compact_policy(tiny_lfm3, spec, nets) as states:
+        for ids, tokens in zip(prompts, expected, strict=True):
+            generated = tiny_lfm3.generate(ids, do_sample=False, max_new_tokens=4,
+                                           eos_token_id=None)
+            assert generated[0, ids.size(1):].tolist() == tokens
+            if ids.size(1) > 1:
+                assert states[0]["cache"][0].item() == ids.size(1) + 3
+                assert states[0]["count"].item() == ids.size(1) + 3 - (4 + 8 + 6)
+            else:
+                assert states[0]["prefix"][0].size(1) == 4
+        batch = torch.cat([prompts[0], F.pad(prompts[1], (5, 0))])
+        generated = tiny_lfm3.generate(batch, attention_mask=batch.ne(0).long(), do_sample=False,
+                                       max_new_tokens=4, eos_token_id=None)
+        assert generated[:, -4:].tolist() == expected[:2]
+        assert [states[0][i]["cache"][0].item() for i in range(2)] == [30, 25]
+        positions = torch.tensor([[-1, -1], [0, 1]])
+        tiny_lfm3(input_ids=batch[:, :2], position_ids=positions, use_cache=True)
+        assert states[0][0]["prefix"][0].size(1) == 1
+    assert not states and layer.forward == original
+
+
+def test_p0_hardware_cached_decode(tiny_lfm3, monkeypatch):
+    monkeypatch.setattr(longbench, "WINDOW", 8)
+    teacher = micro_eval.P0DeploymentSpec.for_arm("lfm3", "teacher")
+    spec = micro_eval.P0DeploymentSpec.for_arm("lfm3", "rwkv384", base_slots=6)
+    net = MicroHeadDPLR(groups=1, heads=2, width=64, blocks=1, rank=64)
+    rows = micro_eval.benchmark_p0_hardware(
+        tiny_lfm3, {teacher: {}, spec: {0: net}}, prompt_lengths=(22,), batch_sizes=(1, 2),
+        decode_steps=2, repeats=2,
+    )
+    assert {(r["arm"], r["batch_size"]) for r in rows} == {
+        (arm, batch) for arm in ("teacher", "rwkv384") for batch in (1, 2)
+    }
+    for row in rows:
+        assert row["device"] == "cpu" and row["peak_vram_bytes"] == row["live_vram_bytes"] == 0
+        assert row["prefill_ms"] > 0 and row["decode_ms_per_tok"] > 0
+        assert row["decode_tok_s"] == pytest.approx(row["batch_size"] * 1000 /
+                                                    row["decode_ms_per_tok"])
+        expected = net.persistent_bytes() * row["batch_size"] if row["arm"] == spec.arm else 0
+        assert row["state_bytes"] == expected
+    json.dumps(rows, allow_nan=False)
+
+
+def test_p0_fit_and_replay_on_lfm3(tiny_lfm3):
+    model = tiny_lfm3
     ids = torch.randint(3, 32, (2, 1476))
     net = MicroHeadDPLR(groups=1, heads=2, width=64, blocks=1, rank=64)
     scale = micro_eval.P0DeploymentSpec.for_arm("lfm3", "scale415_fit")
