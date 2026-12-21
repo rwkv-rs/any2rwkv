@@ -383,6 +383,10 @@ class MicroHeadDPLR(nn.Module):
         decoupled_gate: bool = False,
         zero_read: bool = False,
         count_free: bool = False,
+        ortho_read: bool = False,
+        alpha_local_only: bool = False,
+        w_logit_max: float = -3.0,
+        multiscale_decay: bool = False,
     ):
         super().__init__()
         if width % blocks != 0:
@@ -400,6 +404,10 @@ class MicroHeadDPLR(nn.Module):
         self.decoupled_gate = decoupled_gate
         self.zero_read = zero_read
         self.count_free = count_free
+        self.ortho_read = ortho_read
+        self.alpha_local_only = alpha_local_only
+        self.w_logit_max = w_logit_max
+        self.multiscale_decay = multiscale_decay
 
         # Inherited GroupedState base parameters
         self.key = nn.Parameter(torch.randn(groups, width, rank) / math.sqrt(width))
@@ -414,17 +422,23 @@ class MicroHeadDPLR(nn.Module):
         self.scale = nn.Parameter(torch.ones(heads))
         self.register_buffer("gain", torch.ones(heads, blocks))
 
-        if mode in ("indep_scalar", "kda", "ortho_dplr"):
+        if mode in ("indep_scalar", "kda", "ortho_dplr", "dir_dplr"):
             self.ctrl_delta = nn.Parameter(torch.zeros(groups, blocks, width, 2))
             self.init_delta = nn.Parameter(torch.zeros(groups, blocks, 1, 2))
 
-        if mode in ("kda", "ortho_dplr"):
+        if mode in ("kda", "ortho_dplr", "dir_dplr"):
             r_w = 16
             self.w_down = nn.Parameter(torch.randn(groups, blocks, width, r_w) / math.sqrt(width))
             self.w_up = nn.Parameter(torch.zeros(groups, blocks, r_w, rank))
-            self.w_bias = nn.Parameter(torch.zeros(groups, blocks, 1, rank))
+            w_bias = torch.zeros(groups, blocks, 1, rank)
+            if multiscale_decay:
+                # Spread initial decay logits log-uniformly across fast (w~0.85) to slow (w~0.9997)
+                # relative to the base decay_logit (~-8.0), breaking the flat-decay trap.
+                spread = torch.linspace(0.0, max(0.0, w_logit_max + 8.0), rank)
+                w_bias = spread.view(1, 1, 1, rank).expand(groups, blocks, 1, rank).clone()
+            self.w_bias = nn.Parameter(w_bias)
 
-        if mode == "ortho_dplr":
+        if mode in ("ortho_dplr", "dir_dplr"):
             r_d = 16
             self.d_down = nn.Parameter(torch.randn(groups, blocks, width, r_d) / math.sqrt(width))
             self.d_up = nn.Parameter(torch.zeros(groups, blocks, r_d, rank))
@@ -499,7 +513,7 @@ class MicroHeadDPLR(nn.Module):
         ctrl = (kf @ self.control.to(dtype) + self.initial.to(dtype)).unsqueeze(1).expand(
             g_dim, blocks, length, 2,
         )
-        if self.mode in ("indep_scalar", "kda", "ortho_dplr"):
+        if self.mode in ("indep_scalar", "kda", "ortho_dplr", "dir_dplr"):
             ctrl = (
                 ctrl
                 + torch.einsum("gtd,gbdo->gbto", kf, self.ctrl_delta.to(dtype))
@@ -508,7 +522,7 @@ class MicroHeadDPLR(nn.Module):
         rate_logit, decay_logit = ctrl.unbind(-1)
         eta = rate_logit.sigmoid().unsqueeze(-1)
 
-        if self.mode in ("kda", "ortho_dplr"):
+        if self.mode in ("kda", "ortho_dplr", "dir_dplr"):
             dw = (
                 torch.einsum("gtd,gbdr,gbrk->gbtk", kf, self.w_down.to(dtype), self.w_up.to(dtype))
                 + self.w_bias.to(dtype)
@@ -516,20 +530,28 @@ class MicroHeadDPLR(nn.Module):
             w_logit = decay_logit.unsqueeze(-1) + dw
         else:
             w_logit = decay_logit.unsqueeze(-1).expand(g_dim, blocks, length, self.rank)
-        log_w = -F.softplus(w_logit.clamp(-14.0, -3.0))
+        log_w = -F.softplus(w_logit.clamp(-14.0, self.w_logit_max))
 
         delta = None
-        if self.mode == "ortho_dplr":
+        if self.mode in ("ortho_dplr", "dir_dplr"):
             z = (
                 torch.einsum("gtd,gbdr,gbrk->gbtk", kf, self.d_down.to(dtype), self.d_up.to(dtype))
                 + self.d_bias.to(dtype)
             )
             z_perp = z - u * (u * z).sum(dim=-1, keepdim=True)
-            # The energy bound needs an upper bound on every decay. The paper's
-            # archived runs used a slightly smaller cap for the slowest channels.
-            gamma = log_w.max(dim=-1, keepdim=True).values.exp().clamp_max(self.gamma_cap)
-            dmax = self._delta_bound(gamma, eta)
-            delta = dmax * z_perp / torch.sqrt(1.0 + z_perp.square().sum(dim=-1, keepdim=True))
+            z_sq = z_perp.square().sum(dim=-1, keepdim=True)
+            if self.mode == "dir_dplr":
+                z_norm = z_sq.clamp_min(1e-24).sqrt()
+                z_unit = torch.where(z_sq > 1e-24, z_perp / z_norm, torch.zeros_like(z_perp))
+                w_eff = log_w.exp().clamp_max(self.gamma_cap)
+                smax = self._directional_delta_bound(w_eff, u, z_unit, eta)
+                delta = smax * z_perp / torch.sqrt(1.0 + z_sq)
+            else:
+                # The energy bound needs an upper bound on every decay. The paper's
+                # archived runs used a slightly smaller cap for the slowest channels.
+                gamma = log_w.max(dim=-1, keepdim=True).values.exp().clamp_max(self.gamma_cap)
+                dmax = self._delta_bound(gamma, eta)
+                delta = dmax * z_perp / torch.sqrt(1.0 + z_sq)
 
         return (
             u.flatten(0, 1),
@@ -542,6 +564,20 @@ class MicroHeadDPLR(nn.Module):
     def _delta_bound(gamma, eta):
         g2 = gamma * gamma
         return ((1.0 - g2) * (1.0 - g2 * (1.0 - eta))).clamp_min(0.0).sqrt() / gamma
+
+    @staticmethod
+    def _directional_delta_bound(w, u, z_unit, eta):
+        """Exact O(d) directional energy bound s_max(D, u, z, eta) verified in Lean 4."""
+        w_safe = w.clamp(1e-6, 1.0 - 1e-7)
+        w2 = w_safe * w_safe
+        h_inv = w2 / (1.0 - w2).clamp_min(1e-7)
+        a = (u * u * h_inv).sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        b = (u * z_unit * h_inv).sum(dim=-1, keepdim=True)
+        c = (z_unit * z_unit * h_inv).sum(dim=-1, keepdim=True)
+        A = eta + 1.0 / a
+        B = b / a
+        C = (1.0 + c - (b * b) / a).clamp_min(1.0)
+        return (B + (B * B + A * C).clamp_min(0.0).sqrt()) / C
 
     @torch.no_grad()
     def write_diagnostics(
@@ -642,18 +678,26 @@ class MicroHeadDPLR(nn.Module):
                 fn, ln, dn, cos, lz, lc, torch.ones_like(fn),
             ], dim=-1)
 
-            def adjust(gate, weights):
-                delta_logit = (x * weights[None]).sum(-1)
+            def adjust(gate, weights, feat=x):
+                delta_logit = (feat * weights[None]).sum(-1)
                 return (torch.logit(gate.clamp(1e-6, 1.0 - 1e-6)) + delta_logit).sigmoid()
 
         alpha = base_p * self.gain
         if self.dynamic_gate:
-            alpha = adjust(alpha, self.rel_w)
+            if self.alpha_local_only:
+                zero_col = torch.zeros_like(fn)
+                x_alpha = torch.cat([
+                    q_low.unsqueeze(2).expand(-1, -1, self.blocks, -1),
+                    zero_col, ln, zero_col, zero_col, lz, lc, torch.ones_like(fn),
+                ], dim=-1)
+                alpha = adjust(alpha, self.rel_w, x_alpha)
+            else:
+                alpha = adjust(alpha, self.rel_w, x)
         if not self.decoupled_gate:
             return alpha[:n]
         beta = probability(self.beta_ratio) * self.beta_scale
         if self.dynamic_gate:
-            beta = adjust(beta, self.beta_rel_w)
+            beta = adjust(beta, self.beta_rel_w, x)
         if self.zero_read or readout_mode == "zero_read":
             beta = torch.zeros_like(beta)
         return alpha[:n].clamp(0, 1), beta[:n].clamp(0, 1)
@@ -691,11 +735,16 @@ class MicroHeadDPLR(nn.Module):
                 query, logz, counts, r, local, readout_mode=readout_mode, linear_scale=linear_scale,
             )
 
+        if self.ortho_read and read_intervention != "zero":
+            reads = self.intervene_reads(reads, local, "ortho")
         if freeze_gate:
             gate = gates(reads)
         if readout_mode == "zero_read" or self.zero_read:
             read_intervention = "zero"
-        reads = self.intervene_reads(reads, local, read_intervention, permute_reads)
+        if read_intervention != "none":
+            reads = self.intervene_reads(reads, local, read_intervention, permute_reads)
+            if self.ortho_read and read_intervention == "permute":
+                reads = self.intervene_reads(reads, local, "ortho")
         if not freeze_gate:
             gate = gates(reads)
         if isinstance(gate, tuple):

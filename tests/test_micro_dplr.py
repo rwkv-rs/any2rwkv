@@ -418,7 +418,6 @@ def test_count_free_gradients_and_frozen_interventions():
         assert a[..., -2].count_nonzero() == 0
     per_block = torch.rand(11, 1, 2)
     torch.testing.assert_close(g, net.effective_gates(q, z, per_block, reads, blocks))
-
     donor = torch.randn_like(reads, dtype=torch.float64)
     orthogonal = reads - F.normalize(blocks, dim=-1) * (
         reads * F.normalize(blocks, dim=-1)
@@ -455,3 +454,50 @@ def test_asymmetric_write_diagnostics():
     stats = kda.write_diagnostics(key, state=torch.tensor([torch.nan, torch.inf, 1.0]))
     assert stats["nonfinite_count"] == 2
     assert stats["delta_over_eta_mean"] == stats["delta_over_dmax_mean"] == 0
+
+
+def test_directional_dplr_bound_gradients_and_ortho_read():
+    torch.manual_seed(31)
+    net = MicroHeadDPLR(
+        groups=1, heads=2, width=32, blocks=2, rank=16, mode="dir_dplr",
+        w_logit_max=0.0, multiscale_decay=True, decoupled_gate=True,
+        ortho_read=True, alpha_local_only=True,
+    )
+    k, v = torch.randn(2, 1, 12, 32)
+    q, local = torch.randn(2, 12, 2, 32)
+    z = torch.randn(12, 2)
+    out, _ = net.parallel_blend(k, v, q, z, local, chunk=6)
+    out.square().mean().backward()
+    assert torch.isfinite(net.d_up.grad).all() and net.d_up.grad.abs().max() > 0
+    assert torch.isfinite(net.d_bias.grad).all() and net.d_bias.grad.abs().max() > 0
+
+    counts = torch.arange(1, 13)
+    blocks = local.unflatten(-1, (2, 16))
+    with torch.no_grad():
+        net.rel_w.normal_(0, 0.3)
+        net.beta_rel_w.normal_(0, 0.3)
+        r1 = torch.randn_like(blocks)
+        r2 = torch.zeros_like(blocks)
+        a1, _ = net.effective_gates(q, z, counts, r1, blocks)
+        a2, _ = net.effective_gates(q, z, counts, r2, blocks)
+        torch.testing.assert_close(a1, a2, atol=0, rtol=0)
+
+        net.d_bias.normal_(0, 2.0)
+        u, eta, log_w, delta = net.writes(k)
+        w = log_w.exp()
+        dmax = net._delta_bound(w.amax(-1, keepdim=True), eta)
+        assert delta.norm(dim=-1, keepdim=True).mean() > dmax.mean()
+        S = torch.randn(2, 16, 16, dtype=torch.float64)
+        for t in range(12):
+            SD = S * w[:, t].double().unsqueeze(1)
+            p = torch.einsum("hvk,hk->hv", SD, u[:, t].double())
+            vt = torch.randn(2, 16, dtype=torch.float64)
+            et = eta[:, t, 0].double()
+            S_next = (
+                SD + et[:, None, None] * (vt - p).unsqueeze(-1) * u[:, t].double().unsqueeze(1)
+                - p.unsqueeze(-1) * delta[:, t].double().unsqueeze(1)
+            )
+            lhs = S_next.square().sum((-1, -2))
+            rhs = S.square().sum((-1, -2)) + et * vt.square().sum(-1)
+            assert (lhs <= rhs + 1e-9).all()
+            S = S_next
