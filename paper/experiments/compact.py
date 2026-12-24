@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb
 
 from any2rwkv.tmix.base import _gather_heads
+from any2rwkv.tmix.micro_dplr import BinaryDPLRJournal
 
 from .interventions import mixers
 
@@ -76,6 +77,104 @@ def step(layer, q, k, v, state, evicted=None):
         priority[..., :w].add_(delta).index_fill_(2, slot, 0)
     cursor.add_(1)
     return (scores.softmax(-1) @ values.float()).flatten(1, 2).unsqueeze(1), scores
+
+
+class CompactDraftTree:
+    """Read-only, binary MTP expansion from a full batch-one compact cache.
+
+    Pass the state dict used by longbench.blockwise_decode_step. Each advance
+    consumes projected Q/K/V in sibling order; the caller selects the tokens.
+    This experiment uses the default raw-count, learned readout. It never
+    commits a branch. Advance the accepted tokens normally before reset().
+    """
+
+    def __init__(self, net, st, levels=2):
+        self.journal = BinaryDPLRJournal(net, st["state"], levels)
+        self.reset(st)
+
+    def reset(self, st):
+        layer = st["geom"]
+        s, w, m = layer.attention_sink_size, layer.sliding_window_size, layer.heavy_hitter_slots
+        cursor, keys, values, priority = st["cache"]
+        capacity = s + w + m
+        if m <= 0 or w < self.journal.levels:
+            raise ValueError("the write levels must fit in the window with ranked slots")
+        if (keys.shape != (1, 2, capacity, 256) or values.shape != keys.shape
+                or priority.shape != (1, 2, w + m) or cursor.shape != (1,)
+                or st["count"].numel() != 1):
+            raise ValueError("expected a single compact bank with a raw count")
+        tensors = (cursor, values, priority, st["state"], st["count"])
+        if any(x.device != keys.device for x in tensors):
+            raise ValueError("compact and recurrent caches must share one device")
+        if cursor.item() < capacity:
+            raise ValueError("prefill the entire compact bank before expansion")
+        self.journal.reset(st["state"])
+        self.sinks, self.window, self.scale = s, w, layer.attn_scaling
+        self.cursor, self.count = cursor, st["count"].reshape(1)
+        self.root = (keys[0], values[0])
+        self.priority = priority
+        self.order = torch.arange(capacity, device=keys.device)[None, None].expand(1, 2, -1)
+        self.history = None
+
+    @torch.no_grad()
+    def advance(self, q, k, v):
+        """Return blended [children, 8, 256] outputs before the outer gate."""
+        n = len(self.order)
+        if self.journal.level >= self.journal.levels:
+            raise ValueError("draft journal capacity exceeded")
+        children_count = 2 * n
+        if (q.shape != (children_count, 8, 256) or k.shape != (children_count, 2, 256)
+                or v.shape != k.shape):
+            raise ValueError(f"expected {children_count} children in sibling order")
+        if any(x.device != self.cursor.device for x in (q, k, v)):
+            raise ValueError("draft inputs must be on the cache device")
+        s, w = self.sinks, self.window
+        slot = (self.cursor + self.journal.level) % w
+        minimum, index = self.priority[..., w:].min(-1, keepdim=True)
+        incoming = self.priority.index_select(-1, slot)
+        dest = torch.where(incoming > minimum, index + w + s, slot + s)
+        # No second wrap: every eviction still points into the immutable root.
+        old = self.order.gather(-1, dest).squeeze(-1)
+        group = torch.arange(2, device=q.device)[:, None]
+        key, value = (x[group, old.T] for x in self.root)
+        reads = self.journal.advance(key, value, q)
+
+        # Copy only scalar scores and indices per child. K/V stay at the root
+        # or in the short suffix carried by the current frontier.
+        priority = self.priority.scatter(2, index + w, torch.maximum(incoming, minimum))
+        order = self.order.scatter(2, dest, (slot + s).expand_as(dest))
+        order.index_fill_(2, slot + s, order.size(2) + self.journal.level - 1)
+        self.order = order.repeat_interleave(2, dim=0)
+        # [K/V, child, group, suffix, channel], matching query's batch axes.
+        new = torch.stack((k, v)).float().unsqueeze(-2)
+        if self.history is not None:
+            new = torch.cat((self.history.repeat_interleave(2, dim=1), new), dim=-2)
+        self.history = new
+
+        def grouped(x):
+            return x.transpose(0, 1).reshape(2, children_count * 4, -1)
+
+        def children(x):
+            return x.view(2, children_count, 4, -1).transpose(0, 1)
+
+        query = q.float().reshape(children_count, 2, 4, 256)
+        scores = children(grouped(query) @ self.root[0].float().mT)
+        suffix = query @ new[0].mT
+        packed = torch.cat((scores, suffix), dim=-1) * self.scale
+        indices = self.order.unsqueeze(2).expand(-1, -1, 4, -1)
+        logits = packed.gather(-1, indices)
+        mass = torch.zeros_like(packed).scatter_(-1, indices, logits.softmax(-1))
+        capacity = self.order.size(2)
+        local = children(grouped(mass[..., :capacity]) @ self.root[1].float())
+        local = local + mass[..., capacity:] @ new[1]
+        delta = logits[..., :s + w].softmax(-1)[..., s:].sum(2)
+        self.priority = priority.repeat_interleave(2, dim=0)
+        self.priority[..., :w].add_(delta).index_fill_(2, slot, 0)
+        count = (self.count + self.journal.level).expand(children_count)
+        return self.journal.net.blend_reads(
+            q, logits.logsumexp(-1).flatten(1), count, reads,
+            local.reshape(children_count, 8, 4, 64),
+        )
 
 
 def forward(layer, hidden, v_first=None, *, cache, **kwargs):

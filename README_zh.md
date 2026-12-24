@@ -157,3 +157,28 @@ examples/qwen3_5/scripts/eval_qwen35.sh \
 
 脚本使用完全一致的评测设置对比原始模型和转换模型。通过 `--source-only`
 生成原始模型的评测报告，通过 `--source-report` 在后续评测中复用该报告。
+
+## 二叉树 MTP 草稿实验（持续迭代中）
+
+[`CompactDraftTree`](paper/experiments/compact.py) 从一份 Qwen `rwkv384` 紧凑缓存展开候选树。
+该实验需显式调用，默认生成路径保持不变。要求缓存已填满、递归状态为连续的 FP16 张量，
+并使用原始淘汰计数和无计数上限的 `ortho_dplr` 学习式读出。
+
+```python
+from paper.experiments.compact import CompactDraftTree
+
+# net 和 st 与 longbench.blockwise_decode_step 的输入相同。
+tree = CompactDraftTree(net, st, levels=2)
+for q, k, v in projected_levels:  # 先 2 个子节点，再 4 个，兄弟节点相邻
+    mixed = tree.advance(q, k, v)  # 外层门控之前的 [子节点数, 8, 256]
+```
+
+传入投影后的 Q/K/V，头数分别为 8/2/2，每头宽度为 256。展开期间，已提交的缓存保持只读。
+调用方负责选词和验证，沿接受的路径推进已提交的缓存，再在图捕获之外调用
+`tree.reset(st)` 复用低秩记录缓冲区。
+
+若草稿长 3 个 token，首个词由根节点的 logits 给出。后续两层写入只需要 3 条由兄弟节点共享的
+父节点记录，每条为每个微头存 5 个 FP32 向量，合计 30 KiB。保存 3 份 FP16 状态需要 192 KiB。
+两者都不含共享根状态、KV、元数据和临时空间。Triton 按块还原，每次写入后舍入到 FP16。
+PyTorch 回退路径会临时生成完整状态。运行 `uv run pytest -q tests/test_micro_dplr.py -k binary_draft`
+可与各分支独立解码的结果对照，并在支持的设备上测试 CUDA Graph 重放。

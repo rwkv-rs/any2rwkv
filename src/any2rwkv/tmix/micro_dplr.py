@@ -287,6 +287,62 @@ if triton is not None:
 
         tl.store(State + (h * DK + k[:, None]) * DV + j[None, :], tl.trans(state))
 
+    # Binary Qwen draft: 8 micro-heads of 64 x 64, five FP32 vectors per head.
+    # Replay one column tile from the immutable root, rounding after *every* write.
+    @triton.jit
+    def _draft_tile(root, parts, path, head, row, col, LEVEL: tl.constexpr):
+        state = tl.load(root + head * 64 * 64 + row[:, None] * 64 + col[None, :]).to(tl.float32)
+        for level in tl.static_range(LEVEL):
+            node = (1 << level) - 1 + (path >> (LEVEL - 1 - level))
+            base = parts + (node * 5 * 8 + head) * 64
+            w = tl.load(base + row)
+            a = tl.load(base + 512 + row)
+            v = tl.load(base + 2 * 512 + col)
+            b = tl.load(base + 3 * 512 + row)
+            p = tl.load(base + 4 * 512 + col)
+            state = (
+                ((state * w[:, None] + a[:, None] * v[None, :]) - b[:, None] * p[None, :])
+                .to(tl.float16)
+                .to(tl.float32)
+            )
+        return state
+
+    @triton.jit
+    def _draft_append(root, parts, U, Eta, W0, Delta, V, LEVEL: tl.constexpr, WIDTH: tl.constexpr):
+        col = tl.program_id(0) * WIDTH + tl.arange(0, WIDTH)
+        head = tl.program_id(1)
+        parent = tl.program_id(2)
+        row = tl.arange(0, 64)
+        # Before the new write, two adjacent parents share their incoming state.
+        state = _draft_tile(root, parts, parent >> 1, head, row, col, LEVEL)
+        idx = head * (1 << LEVEL) + parent
+        u = tl.load(U + idx * 64 + row)
+        w = tl.load(W0 + idx * 64 + row)
+        pred = tl.sum((state * w[:, None]) * u[:, None], axis=0)
+        node = (1 << LEVEL) - 1 + parent
+        pos = (node * 5 * 8 + head) * 64 + col
+        a = tl.load(Eta + idx) * tl.load(U + idx * 64 + col)
+        tl.store(parts + pos, tl.load(W0 + idx * 64 + col))
+        tl.store(parts + pos + 512, a)
+        tl.store(parts + pos + 2 * 512, tl.load(V + (parent * 8 + head) * 64 + col).to(tl.float32))
+        tl.store(parts + pos + 3 * 512, a + tl.load(Delta + idx * 64 + col))
+        tl.store(parts + pos + 4 * 512, pred)
+
+    @triton.jit
+    def _draft_read(root, parts, R, Out, LEVEL: tl.constexpr, WIDTH: tl.constexpr):
+        col = tl.program_id(0) * WIDTH + tl.arange(0, WIDTH)
+        head = tl.program_id(1)
+        child = tl.program_id(2) // 2
+        q = tl.program_id(2) % 2 * 2
+        row = tl.arange(0, 64)
+        state = _draft_tile(root, parts, child >> 1, head, row, col, LEVEL)
+        for i in tl.static_range(2):
+            qhead = (head // 4) * 4 + q + i
+            off = qhead * 4 + head % 4
+            query = tl.load(R + (off * (1 << LEVEL) + child) * 64 + row)
+            out = tl.sum(state * query[:, None], axis=0)
+            tl.store(Out + (child * 32 + off) * 64 + col, out)
+
 
 def _mass_features(q: torch.Tensor, logz: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
     return torch.cat(
@@ -798,6 +854,93 @@ class MicroHeadDPLR(nn.Module):
             permute_reads=permute_reads, freeze_gate=freeze_gate, gate_scale=gate_scale,
         )
         return blended, state
+
+
+class BinaryDPLRJournal:
+    """Bounded speculative reads for Qwen's 2-group, 8-head ortho_dplr draft.
+
+    One breadth-first record per parent. Sibling queries share the same evicted
+    KV pair and therefore the same write. The caller owns the committed FP16
+    state and must leave it unchanged until this speculative tree is discarded.
+    Use reset() to reuse the factor buffer after accepting or rejecting a path.
+    """
+
+    def __init__(self, net: MicroHeadDPLR, root: torch.Tensor, levels: int):
+        if (net.groups, net.heads, net.blocks, net.rank, net.dv) != (2, 8, 4, 64, 64):
+            raise ValueError("expected 2 groups, 8 heads and four 64x64 blocks per group")
+        if net.mode != "ortho_dplr":
+            raise ValueError("expected an ortho_dplr draft")
+        if not 1 <= levels <= 6:
+            raise ValueError("expected 1 to 6 binary write levels")
+        self.net = net
+        self.levels = levels
+        self.parts = net.key.new_empty((2**levels - 1, 5, 8, 64), dtype=torch.float32)
+        self.reset(root)
+
+    def reset(self, root: torch.Tensor):
+        if (root.shape != (8, 64, 64) or root.dtype != torch.float16
+                or not root.is_contiguous() or root.device != self.parts.device):
+            raise ValueError("expected a contiguous FP16 [8, 64, 64] root on the draft device")
+        self.root = root
+        self.level = 0
+
+    @torch.no_grad()
+    def advance(self, key: torch.Tensor, value: torch.Tensor, query: torch.Tensor):
+        """Consume [2, P, 256] evictions and [2*P, 8, 256] queries in sibling order.
+
+        Return [2*P, 8, 4, 64] reads in the layout consumed by blend_reads.
+        The CUDA kernels never store the reconstructed child state in global memory.
+        """
+        n = 1 << self.level
+        if self.level >= self.levels:
+            raise ValueError("draft journal capacity exceeded")
+        if key.shape != (2, n, 256) or value.shape != key.shape or query.shape != (2 * n, 8, 256):
+            raise ValueError(f"expected one eviction per parent and two queries for {n} parents")
+        if any(x.device != self.root.device for x in (key, value, query)):
+            raise ValueError("all draft inputs must be on the root device")
+        u, eta, log_w, delta = self.net.writes(key)
+        w = log_w.exp()
+        v = value.transpose(0, 1).contiguous().view(n, 8, 64)
+        r = self.net.reads(query)
+        if triton is not None and self.root.is_cuda:
+            out = self.parts.new_empty(2 * n, 8, 4, 64)
+            opts = dict(num_warps=2, enable_fp_fusion=False)
+            with torch.cuda.device(self.root.device):
+                _draft_append[(8, 8, n)](
+                    self.root, self.parts, u.contiguous(), eta.contiguous(), w.contiguous(),
+                    delta.contiguous(), v, self.level, 8, **opts,
+                )
+                _draft_read[(8, 8, 4 * n)](
+                    self.root, self.parts, r.permute(0, 3, 1, 2, 4).contiguous(),
+                    out, self.level + 1, 8, **opts,
+                )
+        else:
+            out = self._reference(u, eta, w, delta, v, r)
+        self.level += 1
+        return out
+
+    def _reference(self, u, eta, w, delta, v, r):
+        # Portable oracle. Only the CUDA path avoids dense temporary states.
+        n = len(v)
+        state = self.root[None]
+        for i in range(self.level):
+            factors = self.parts[2**i - 1 : 2**(i + 1) - 1]
+            decay, write, value, erase, pred = factors.unbind(1)
+            state = (state.float() * decay[..., None] + write[..., None] * value[..., None, :]
+                     - erase[..., None] * pred[..., None, :]).half().repeat_interleave(2, dim=0)
+        u, eta, w, delta = (x.transpose(0, 1) for x in (u, eta, w, delta))
+        decayed = w[..., None] * state.float()
+        pred = (u.unsqueeze(-2) @ decayed).squeeze(-2)
+        write = eta * u
+        erase = write + delta
+        factors = self.parts[n - 1 : 2 * n - 1]
+        for dst, src in zip(factors.unbind(1), (w, write, v, erase, pred), strict=True):
+            dst.copy_(src)
+        state = (decayed + write[..., None] * v.float()[..., None, :]
+                 - erase[..., None] * pred[..., None, :]).half()
+        queries = r.permute(2, 0, 1, 3, 4).reshape(n, 2, 2, 4, 4, 64)
+        reads = queries @ state.float().view(n, 1, 2, 4, 64, 64)
+        return reads.transpose(-3, -2).reshape(2 * n, 8, 4, 64)
 
 
 class LESSPositiveState(nn.Module):
