@@ -1,6 +1,7 @@
 """Batch-one compact cache for the two exact policies, starting from a full prefill."""
 
 from contextlib import ExitStack, contextmanager
+from copy import copy
 from functools import partial
 from unittest.mock import patch
 
@@ -175,6 +176,74 @@ class CompactDraftTree:
             q, logits.logsumexp(-1).flatten(1), count, reads,
             local.reshape(children_count, 8, 4, 64),
         )
+
+
+class CompactDraftGraphs:
+    """Capture independent binary prefixes on one CUDA stream and reuse their scratch.
+
+    build(tree, depth) returns int64 sibling-ordered paths [2**depth, depth].
+    It selects the first pair from root logits, then calls tree.advance once per
+    additional token. Its inputs and the committed bank must stay at fixed addresses.
+    Update them in place on the construction stream before replay.
+    """
+
+    @torch.no_grad()
+    def __init__(self, net, st, build, *, levels=2):
+        if not st["state"].is_cuda:
+            raise ValueError("draft graphs require a CUDA state")
+        self.depth = levels + 1
+        self._tree = CompactDraftTree(net, st, levels)
+        self._build = build
+        self._paths = st["state"].new_empty((1 << self.depth, self.depth), dtype=torch.long)
+        self._graphs = {}
+        device = self._paths.device
+        self._owner = torch.cuda.current_stream(device)
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(self._owner)
+        with torch.cuda.device(device), torch.cuda.stream(stream):
+            pool = torch.cuda.graph_pool_handle()
+            for depth in range(self.depth, 0, -1):
+                self._expand(depth)  # Warm up every shape before capture.
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=pool, stream=stream):
+                    self._expand(depth)
+                self._graphs[depth] = graph
+        self._owner.wait_stream(stream)
+
+    def _expand(self, depth):
+        # Reset Python cursors without allocating a new journal or capturing
+        # reset's host-side prefill check. The pristine tree owns the root indices.
+        tree = copy(self._tree)
+        tree.journal = copy(tree.journal)
+        tree.journal.levels = depth - 1
+        paths = self._build(tree, depth)
+        if tree.journal.level != depth - 1:
+            raise ValueError("expected one tree advance per token after the root choice")
+        if (paths.shape != (1 << depth, depth) or paths.dtype != torch.long
+                or paths.device != self._paths.device):
+            raise ValueError("expected binary int64 paths on the draft device")
+        # Duplicate prefixes into their full-tree leaf slots. The verifier may
+        # only consume the first depth columns, even when zero is a valid token.
+        rows = self._paths.view(1 << depth, -1, self.depth)
+        rows[..., :depth].copy_(paths[:, None, :])
+        rows[..., depth:].zero_()
+
+    def replay(self, remaining: int, out: torch.Tensor) -> int:
+        """Copy the padded tree to caller-owned storage and return its usable width."""
+        if type(remaining) is not int or remaining < 0:
+            raise ValueError("expected a nonnegative remaining token budget")
+        if (out.shape != self._paths.shape or out.dtype != torch.long
+                or out.device != self._paths.device):
+            raise ValueError("expected an int64 output matching the full tree on the draft device")
+        if torch.cuda.current_stream(out.device) != self._owner:
+            raise RuntimeError("replay must run on the construction stream")
+        depth = min(self.depth, remaining)
+        if depth:
+            self._graphs[depth].replay()
+            out.copy_(self._paths)
+        else:
+            out.zero_()
+        return depth
 
 
 def forward(layer, hidden, v_first=None, *, cache, **kwargs):

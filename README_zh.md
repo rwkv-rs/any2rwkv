@@ -187,3 +187,29 @@ for q, k, v in projected_levels:  # 先 2 个子节点，再 4 个，兄弟节�
 每次写入后仍舍入到 FP16。
 PyTorch 回退路径会临时生成完整状态。运行 `uv run pytest -q tests/test_micro_dplr.py -k binary_draft`
 可与各分支独立解码的结果对照，并在支持的设备上测试 CUDA Graph 重放。
+
+### 不同草稿长度共用 CUDA Graph 显存池
+
+`CompactDraftGraphs` 捕获完整二叉树及各个较短的前缀。调用方提供可捕获的
+`build(tree, depth)`，先从根节点选出两个候选词，之后每增加一个词调用一次
+`tree.advance(q, k, v)`。返回草稿设备上的 int64 路径张量，形状为
+`[2**depth, depth]`，兄弟节点相邻。可运行的示例见
+[`test_binary_draft_shared_graphs`](tests/test_micro_dplr.py)。
+
+```python
+import torch
+from paper.experiments.compact import CompactDraftGraphs
+
+graphs = CompactDraftGraphs(net, st, build, levels=2)  # 最多三个词
+out = st["state"].new_empty((8, 3), dtype=torch.long)
+# 每次重放前原地更新已提交的缓存和 build 使用的输入。
+width = graphs.replay(remaining, out)
+```
+
+`remaining` 是验证器还能消费的草稿词数。若必须在块末写回，还需按放入当前词后
+剩余的空位数截短。允许跨越块边界时，只按请求剩余长度截短。传入零时跳过构树。
+短路径按完整树的叶序重复。零也可能是合法词元，因此只验证 `out[:, :width]`。
+
+输入缓冲区和权重须保持地址固定。每条流使用独立实例，在创建实例的流上重放。
+各深度共用临时空间和一份低秩记录，每次重放后将结果复制到调用方的缓冲区，
+避免被下一张图覆盖。同时在用的请求应分别保留自己的输出缓冲区。

@@ -17,7 +17,7 @@ from any2rwkv.tmix import (
     micro_dplr,
     sequential_dplr_scan,
 )
-from paper.experiments.compact import CompactDraftTree
+from paper.experiments.compact import CompactDraftGraphs, CompactDraftTree
 from paper.experiments.grouped import GroupedState
 from paper.experiments.longbench import blockwise_decode_step
 from paper.experiments.micro_eval import boundary_blend, exact_swa_full, window_targets
@@ -259,6 +259,8 @@ def test_binary_draft_tree(device):
 def test_binary_draft_limits():
     net = MicroHeadDPLR().eval()
     state = torch.zeros(8, 64, 64, dtype=torch.float16)
+    with pytest.raises(ValueError, match="CUDA state"):
+        CompactDraftGraphs(net, {"state": state}, None)
     with pytest.raises(ValueError, match="FP16"):
         micro_dplr.BinaryDPLRJournal(net, state.float(), levels=2)
     journal = micro_dplr.BinaryDPLRJournal(net, state, levels=2)
@@ -347,6 +349,60 @@ def test_binary_draft_graph_replay():
             torch.testing.assert_close(actual[i], expected[0], atol=5e-4, rtol=1e-4)
             children.append(state)
         parents = children
+
+
+@requires_triton
+@torch.no_grad()
+def test_binary_draft_shared_graphs():
+    """Compare mixed replay depths with eager expansion after changing the root in place."""
+    torch.manual_seed(47)
+    net = MicroHeadDPLR().cuda().eval()
+    net.d_up.normal_(0, 0.25)
+    net.ratio[:, -2].fill_(0.2)
+    geom = SimpleNamespace(attention_sink_size=1, sliding_window_size=4,
+                           heavy_hitter_slots=2, attn_scaling=256**-0.5)
+    keys, values = torch.randn(2, 1, 2, 7, 256, device="cuda")
+    cache = (torch.tensor([11], device="cuda"), keys, values, torch.rand(1, 2, 6, device="cuda"))
+    st = dict(geom=geom, cache=cache, count=torch.tensor([4], device="cuda"),
+              state=torch.randn(8, 64, 64, dtype=torch.float16, device="cuda"))
+    pair = torch.tensor([3, 7], device="cuda")
+    projection = torch.randn(256, 12, 256, device="cuda")
+
+    def build(tree, depth):
+        paths = pair[:, None]
+        for _ in range(depth - 1):
+            q, k, v = projection.index_select(0, paths[:, -1]).split((8, 2, 2), 1)
+            ids = tree.advance(q, k, v)[:, 0].topk(2).indices
+            paths = torch.cat((paths.repeat_interleave(2, dim=0), ids.reshape(-1, 1)), 1)
+        return paths
+
+    graphs = CompactDraftGraphs(net, st, build)
+    assert len({g.pool() for g in graphs._graphs.values()}) == 1
+    assert graphs._tree.journal.parts.nbytes == 10 * 1024
+    out = torch.empty(8, 3, dtype=torch.long, device="cuda")
+    saved = torch.empty_like(out)
+    for _ in range(2):
+        cache[0].add_(1)
+        keys.normal_()
+        st["state"].normal_()
+        pair.add_(1)
+        projection.normal_()
+        inputs = (*cache, st["state"], st["count"])
+        before = [t.clone() for t in inputs]
+        full = build(CompactDraftTree(net, st), 3)
+        assert graphs.replay(7, saved) == 3
+        for n in (1, 3, 0, 2, 1, 2, 3):
+            assert graphs.replay(n, out) == n
+            assert torch.equal(out[:, :n], full[:, :n])
+            assert not out[:, n:].count_nonzero()
+            assert torch.equal(saved, full)
+        assert all(torch.equal(a, b) for a, b in zip(inputs, before, strict=True))
+    with pytest.raises(ValueError, match="budget"):
+        graphs.replay(-1, out)
+    with pytest.raises(ValueError, match="output"):
+        graphs.replay(1, out[:, :1])
+    with torch.cuda.stream(torch.cuda.Stream()), pytest.raises(RuntimeError, match="stream"):
+        graphs.replay(2, out)
 
 
 @requires_triton

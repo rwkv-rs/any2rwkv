@@ -197,3 +197,32 @@ KV, metadata and scratch space. Triton fuses each update with its queries and
 rounds to FP16 after each write. The PyTorch fallback uses dense temporaries.
 Run `uv run pytest -q tests/test_micro_dplr.py -k binary_draft`
 to compare against independent, per-branch decode and test CUDA graph replay.
+
+### Reusing a CUDA graph pool across draft lengths
+
+`CompactDraftGraphs` captures the full binary tree and its shorter prefixes.
+Supply a graph-safe `build(tree, depth)` that selects the root pair, calls
+`tree.advance(q, k, v)` once per additional token, and returns sibling-ordered
+int64 paths of shape `[2**depth, depth]` on the draft device. See
+[`test_binary_draft_shared_graphs`](tests/test_micro_dplr.py) for a runnable example.
+
+```python
+import torch
+from paper.experiments.compact import CompactDraftGraphs
+
+graphs = CompactDraftGraphs(net, st, build, levels=2)  # up to three tokens
+out = st["state"].new_empty((8, 3), dtype=torch.long)
+# Refresh the committed bank and build's inputs in place before each replay.
+width = graphs.replay(remaining, out)
+```
+
+Pass the number of draft tokens the verifier can still consume. With a hard
+block boundary, also cap this by the available slots after the current input.
+For dynamic commits that can cross the boundary, use the request budget alone.
+Zero skips expansion. Short paths repeat in the corresponding full-tree leaf
+slots. Only verify `out[:, :width]`, since zero padding can be a valid token.
+
+Keep the input buffers and weights at fixed addresses. Use one instance per
+stream and replay on the construction stream. The graphs share scratch and a
+single journal. Each replay copies the result to the caller's buffer before
+the next graph can overwrite it. Use separate output buffers for live requests.
