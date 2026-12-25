@@ -287,6 +287,74 @@ if triton is not None:
 
         tl.store(State + (h * DK + k[:, None]) * DV + j[None, :], tl.trans(state))
 
+    # Binary Qwen draft: 8 micro-heads of 64 x 64, five FP32 vectors per head.
+    # Replay one column tile from the immutable root, rounding after *every* write.
+    @triton.jit
+    def _draft_tile(root, parts, path, head, row, col, LEVEL: tl.constexpr):
+        state = tl.load(root + head * 64 * 64 + row[:, None] * 64 + col[None, :]).to(tl.float32)
+        for level in tl.static_range(LEVEL):
+            node = (1 << level) - 1 + (path >> (LEVEL - 1 - level))
+            base = parts + (node * 5 * 8 + head) * 64
+            w = tl.load(base + row)
+            a = tl.load(base + 512 + row)
+            v = tl.load(base + 2 * 512 + col)
+            b = tl.load(base + 3 * 512 + row)
+            p = tl.load(base + 4 * 512 + col)
+            state = (
+                ((state * w[:, None] + a[:, None] * v[None, :]) - b[:, None] * p[None, :])
+                .to(tl.float16)
+                .to(tl.float32)
+            )
+        return state
+
+    @triton.jit
+    def _draft_update_read(
+        root, parts, U, Eta, LogW, Delta, V, R, Out,
+        VG: tl.constexpr, VP: tl.constexpr, VC: tl.constexpr,
+        LEVEL: tl.constexpr, LAST: tl.constexpr, SPLITS: tl.constexpr, WIDTH: tl.constexpr,
+    ):
+        col = tl.program_id(0) * WIDTH + tl.arange(0, WIDTH)
+        head = tl.program_id(1)
+        parent = tl.program_id(2) // SPLITS
+        split = tl.program_id(2) % SPLITS
+        row = tl.arange(0, 64)
+        # Replay earlier writes once per tile and query subset.
+        state = _draft_tile(root, parts, parent >> 1, head, row, col, LEVEL)
+        idx = head * (1 << LEVEL) + parent
+        u = tl.load(U + idx * 64 + row)
+        decay = libdevice.exp(tl.load(LogW + idx * 64 + row))
+        decayed = state * decay[:, None]
+        pred = tl.sum(decayed * u[:, None], axis=0)
+        eta = tl.load(Eta + idx)
+        a = eta * u
+        b = a + tl.load(Delta + idx * 64 + row)
+        # Consume [group, parent, channel] without transposing the value bank.
+        offset = (head // 4) * VG + parent * VP + ((head % 4) * 64 + col) * VC
+        v = tl.load(V + offset).to(tl.float32)
+        updated = (
+            (decayed + a[:, None] * v[None, :] - b[:, None] * pred[None, :])
+            .to(tl.float16)
+            .to(tl.float32)
+        )
+        if not LAST and split == 0:
+            # Each column tile owns a disjoint slice of the five factor vectors.
+            node = (1 << LEVEL) - 1 + parent
+            pos = (node * 5 * 8 + head) * 64 + col
+            write = eta * tl.load(U + idx * 64 + col)
+            tl.store(parts + pos, libdevice.exp(tl.load(LogW + idx * 64 + col)))
+            tl.store(parts + pos + 512, write)
+            tl.store(parts + pos + 2 * 512, v)
+            tl.store(parts + pos + 3 * 512, write + tl.load(Delta + idx * 64 + col))
+            tl.store(parts + pos + 4 * 512, pred)
+        for j in tl.static_range(8 // SPLITS):
+            i = split * (8 // SPLITS) + j
+            child = 2 * parent + i // 4
+            qhead = (head // 4) * 4 + i % 4
+            off = qhead * 4 + head % 4
+            query = tl.load(R + (off * (2 << LEVEL) + child) * 64 + row)
+            out = tl.sum(updated * query[:, None], axis=0)
+            tl.store(Out + (child * 32 + off) * 64 + col, out)
+
 
 def _mass_features(q: torch.Tensor, logz: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
     return torch.cat(
@@ -798,6 +866,94 @@ class MicroHeadDPLR(nn.Module):
             permute_reads=permute_reads, freeze_gate=freeze_gate, gate_scale=gate_scale,
         )
         return blended, state
+
+
+class BinaryDPLRJournal:
+    """Bounded speculative reads for Qwen's 2-group, 8-head ortho_dplr draft.
+
+    Sibling queries share one write. Retain a record only if a later level can
+    replay the write. The last level reads it directly. The caller owns the committed FP16
+    state and must leave it unchanged until this speculative tree is discarded.
+    Use reset() to reuse the factor buffer after accepting or rejecting a path.
+    """
+
+    def __init__(self, net: MicroHeadDPLR, root: torch.Tensor, levels: int):
+        if (net.groups, net.heads, net.blocks, net.rank, net.dv) != (2, 8, 4, 64, 64):
+            raise ValueError("expected 2 groups, 8 heads and four 64x64 blocks per group")
+        if net.mode != "ortho_dplr":
+            raise ValueError("expected an ortho_dplr draft")
+        if not 1 <= levels <= 6:
+            raise ValueError("expected 1 to 6 binary write levels")
+        self.net = net
+        self.levels = levels
+        records = (1 << (levels - 1)) - 1
+        self.parts = net.key.new_empty((records, 5, 8, 64), dtype=torch.float32)
+        self.reset(root)
+
+    def reset(self, root: torch.Tensor):
+        if (root.shape != (8, 64, 64) or root.dtype != torch.float16
+                or not root.is_contiguous() or root.device != self.parts.device):
+            raise ValueError("expected a contiguous FP16 [8, 64, 64] root on the draft device")
+        self.root = root
+        self.level = 0
+
+    @torch.no_grad()
+    def advance(self, key: torch.Tensor, value: torch.Tensor, query: torch.Tensor):
+        """Consume [2, P, 256] evictions and [2*P, 8, 256] queries in sibling order.
+
+        Return [2*P, 8, 4, 64] reads in the layout consumed by blend_reads.
+        The CUDA kernels never store the reconstructed child state in global memory.
+        """
+        n = 1 << self.level
+        if self.level >= self.levels:
+            raise ValueError("draft journal capacity exceeded")
+        if key.shape != (2, n, 256) or value.shape != key.shape or query.shape != (2 * n, 8, 256):
+            raise ValueError(f"expected one eviction per parent and two queries for {n} parents")
+        if any(x.device != self.root.device for x in (key, value, query)):
+            raise ValueError("all draft inputs must be on the root device")
+        u, eta, log_w, delta = self.net.writes(key)
+        r = self.net.reads(query)
+        if triton is not None and self.root.is_cuda:
+            out = self.parts.new_empty(2 * n, 8, 4, 64)
+            # Split the eight queries across more programs on narrow frontiers.
+            # Once there are four parents, each tile handles both siblings.
+            splits = max(1, 4 // n)
+            with torch.cuda.device(self.root.device):
+                _draft_update_read[(8, 8, n * splits)](
+                    self.root, self.parts, u.contiguous(), eta.contiguous(), log_w.contiguous(),
+                    delta.contiguous(), value, r.permute(0, 3, 1, 2, 4).contiguous(),
+                    out, *value.stride(), self.level, self.level + 1 == self.levels, splits, 8,
+                    num_warps=2, enable_fp_fusion=False,
+                )
+        else:
+            v = value.transpose(0, 1).contiguous().view(n, 8, 64)
+            out = self._reference(u, eta, log_w.exp(), delta, v, r)
+        self.level += 1
+        return out
+
+    def _reference(self, u, eta, w, delta, v, r):
+        # Portable oracle. Only the CUDA path avoids dense temporary states.
+        n = len(v)
+        state = self.root[None]
+        for i in range(self.level):
+            factors = self.parts[2**i - 1 : 2**(i + 1) - 1]
+            decay, write, value, erase, pred = factors.unbind(1)
+            state = (state.float() * decay[..., None] + write[..., None] * value[..., None, :]
+                     - erase[..., None] * pred[..., None, :]).half().repeat_interleave(2, dim=0)
+        u, eta, w, delta = (x.transpose(0, 1) for x in (u, eta, w, delta))
+        decayed = w[..., None] * state.float()
+        pred = (u.unsqueeze(-2) @ decayed).squeeze(-2)
+        write = eta * u
+        erase = write + delta
+        if self.level + 1 < self.levels:
+            factors = self.parts[n - 1 : 2 * n - 1]
+            for dst, src in zip(factors.unbind(1), (w, write, v, erase, pred), strict=True):
+                dst.copy_(src)
+        state = (decayed + write[..., None] * v.float()[..., None, :]
+                 - erase[..., None] * pred[..., None, :]).half()
+        queries = r.permute(2, 0, 1, 3, 4).reshape(n, 2, 2, 4, 4, 64)
+        reads = queries @ state.float().view(n, 1, 2, 4, 64, 64)
+        return reads.transpose(-3, -2).reshape(2 * n, 8, 4, 64)
 
 
 class LESSPositiveState(nn.Module):

@@ -162,3 +162,67 @@ with their default budgets, and run `--suites MATH-500 --context-length 36864
 The launcher compares the source and converted models using identical evaluation
 settings. Use `--source-only` to generate a source report and `--source-report`
 to reuse it in a later comparison.
+
+## Experimental binary MTP drafts (work in progress)
+
+[`CompactDraftTree`](paper/experiments/compact.py) expands a binary tree from one
+Qwen `rwkv384` compact cache. Iteration is ongoing. This opt-in experiment leaves
+the default generation path unchanged. It requires a full bank, a contiguous FP16
+recurrent state, a raw eviction count and the learned, uncapped `ortho_dplr` readout.
+
+```python
+from paper.experiments.compact import CompactDraftTree
+
+# net and st are the same objects used by longbench.blockwise_decode_step.
+tree = CompactDraftTree(net, st, levels=2)
+for q, k, v in projected_levels:  # 2 children, then 4, in sibling order
+    mixed = tree.advance(q, k, v)  # [children, 8, 256], before the outer gate
+```
+
+Supply projected Q/K/V with 8/2/2 heads of width 256. Keep the committed cache
+unchanged during expansion. The caller chooses and verifies tokens, advances the
+committed cache along the accepted path, then calls `tree.reset(st)` outside graph
+capture to reuse the factor buffer.
+
+Root logits supply the first choice. For three proposed tokens, the two write
+levels have one and two parents. Only the first update needs a record. The last
+level reads both siblings directly from the updated tiles and discards them.
+Each retained record holds five FP32 vectors per micro-head. For `levels=L`,
+the journal reserves `2**(L - 1) - 1` records, including zero for a single level.
+Stopping early does not resize the buffer.
+
+The three-token journal occupies 10 KiB, down from 30 KiB for all three writes
+or 192 KiB for three FP16 state copies. These figures exclude the shared root,
+KV, metadata and scratch space. Triton fuses each update with its queries and
+rounds to FP16 after each write. The PyTorch fallback uses dense temporaries.
+Run `uv run pytest -q tests/test_micro_dplr.py -k binary_draft`
+to compare against independent, per-branch decode and test CUDA graph replay.
+
+### Reusing a CUDA graph pool across draft lengths
+
+`CompactDraftGraphs` captures the full binary tree and its shorter prefixes.
+Supply a graph-safe `build(tree, depth)` that selects the root pair, calls
+`tree.advance(q, k, v)` once per additional token, and returns sibling-ordered
+int64 paths of shape `[2**depth, depth]` on the draft device. See
+[`test_binary_draft_shared_graphs`](tests/test_micro_dplr.py) for a runnable example.
+
+```python
+import torch
+from paper.experiments.compact import CompactDraftGraphs
+
+graphs = CompactDraftGraphs(net, st, build, levels=2)  # up to three tokens
+out = st["state"].new_empty((8, 3), dtype=torch.long)
+# Refresh the committed bank and build's inputs in place before each replay.
+width = graphs.replay(remaining, out)
+```
+
+Pass the number of draft tokens the verifier can still consume. With a hard
+block boundary, also cap this by the available slots after the current input.
+For dynamic commits that can cross the boundary, use the request budget alone.
+Zero skips expansion. Short paths repeat in the corresponding full-tree leaf
+slots. Only verify `out[:, :width]`, since zero padding can be a valid token.
+
+Keep the input buffers and weights at fixed addresses. Use one instance per
+stream and replay on the construction stream. The graphs share scratch and a
+single journal. Each replay copies the result to the caller's buffer before
+the next graph can overwrite it. Use separate output buffers for live requests.
