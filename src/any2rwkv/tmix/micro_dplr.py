@@ -308,39 +308,51 @@ if triton is not None:
         return state
 
     @triton.jit
-    def _draft_append(root, parts, U, Eta, W0, Delta, V, LEVEL: tl.constexpr, WIDTH: tl.constexpr):
+    def _draft_update_read(
+        root, parts, U, Eta, LogW, Delta, V, R, Out,
+        VG: tl.constexpr, VP: tl.constexpr, VC: tl.constexpr,
+        LEVEL: tl.constexpr, LAST: tl.constexpr, SPLITS: tl.constexpr, WIDTH: tl.constexpr,
+    ):
         col = tl.program_id(0) * WIDTH + tl.arange(0, WIDTH)
         head = tl.program_id(1)
-        parent = tl.program_id(2)
+        parent = tl.program_id(2) // SPLITS
+        split = tl.program_id(2) % SPLITS
         row = tl.arange(0, 64)
-        # Before the new write, two adjacent parents share their incoming state.
+        # Replay earlier writes once per tile and query subset.
         state = _draft_tile(root, parts, parent >> 1, head, row, col, LEVEL)
         idx = head * (1 << LEVEL) + parent
         u = tl.load(U + idx * 64 + row)
-        w = tl.load(W0 + idx * 64 + row)
-        pred = tl.sum((state * w[:, None]) * u[:, None], axis=0)
-        node = (1 << LEVEL) - 1 + parent
-        pos = (node * 5 * 8 + head) * 64 + col
-        a = tl.load(Eta + idx) * tl.load(U + idx * 64 + col)
-        tl.store(parts + pos, tl.load(W0 + idx * 64 + col))
-        tl.store(parts + pos + 512, a)
-        tl.store(parts + pos + 2 * 512, tl.load(V + (parent * 8 + head) * 64 + col).to(tl.float32))
-        tl.store(parts + pos + 3 * 512, a + tl.load(Delta + idx * 64 + col))
-        tl.store(parts + pos + 4 * 512, pred)
-
-    @triton.jit
-    def _draft_read(root, parts, R, Out, LEVEL: tl.constexpr, WIDTH: tl.constexpr):
-        col = tl.program_id(0) * WIDTH + tl.arange(0, WIDTH)
-        head = tl.program_id(1)
-        child = tl.program_id(2) // 2
-        q = tl.program_id(2) % 2 * 2
-        row = tl.arange(0, 64)
-        state = _draft_tile(root, parts, child >> 1, head, row, col, LEVEL)
-        for i in tl.static_range(2):
-            qhead = (head // 4) * 4 + q + i
+        decay = libdevice.exp(tl.load(LogW + idx * 64 + row))
+        decayed = state * decay[:, None]
+        pred = tl.sum(decayed * u[:, None], axis=0)
+        eta = tl.load(Eta + idx)
+        a = eta * u
+        b = a + tl.load(Delta + idx * 64 + row)
+        # Consume [group, parent, channel] without transposing the value bank.
+        offset = (head // 4) * VG + parent * VP + ((head % 4) * 64 + col) * VC
+        v = tl.load(V + offset).to(tl.float32)
+        updated = (
+            (decayed + a[:, None] * v[None, :] - b[:, None] * pred[None, :])
+            .to(tl.float16)
+            .to(tl.float32)
+        )
+        if not LAST and split == 0:
+            # Each column tile owns a disjoint slice of the five factor vectors.
+            node = (1 << LEVEL) - 1 + parent
+            pos = (node * 5 * 8 + head) * 64 + col
+            write = eta * tl.load(U + idx * 64 + col)
+            tl.store(parts + pos, libdevice.exp(tl.load(LogW + idx * 64 + col)))
+            tl.store(parts + pos + 512, write)
+            tl.store(parts + pos + 2 * 512, v)
+            tl.store(parts + pos + 3 * 512, write + tl.load(Delta + idx * 64 + col))
+            tl.store(parts + pos + 4 * 512, pred)
+        for j in tl.static_range(8 // SPLITS):
+            i = split * (8 // SPLITS) + j
+            child = 2 * parent + i // 4
+            qhead = (head // 4) * 4 + i % 4
             off = qhead * 4 + head % 4
-            query = tl.load(R + (off * (1 << LEVEL) + child) * 64 + row)
-            out = tl.sum(state * query[:, None], axis=0)
+            query = tl.load(R + (off * (2 << LEVEL) + child) * 64 + row)
+            out = tl.sum(updated * query[:, None], axis=0)
             tl.store(Out + (child * 32 + off) * 64 + col, out)
 
 
@@ -859,8 +871,8 @@ class MicroHeadDPLR(nn.Module):
 class BinaryDPLRJournal:
     """Bounded speculative reads for Qwen's 2-group, 8-head ortho_dplr draft.
 
-    One breadth-first record per parent. Sibling queries share the same evicted
-    KV pair and therefore the same write. The caller owns the committed FP16
+    Sibling queries share one write. Retain a record only if a later level can
+    replay the write. The last level reads it directly. The caller owns the committed FP16
     state and must leave it unchanged until this speculative tree is discarded.
     Use reset() to reuse the factor buffer after accepting or rejecting a path.
     """
@@ -874,7 +886,8 @@ class BinaryDPLRJournal:
             raise ValueError("expected 1 to 6 binary write levels")
         self.net = net
         self.levels = levels
-        self.parts = net.key.new_empty((2**levels - 1, 5, 8, 64), dtype=torch.float32)
+        records = (1 << (levels - 1)) - 1
+        self.parts = net.key.new_empty((records, 5, 8, 64), dtype=torch.float32)
         self.reset(root)
 
     def reset(self, root: torch.Tensor):
@@ -899,23 +912,22 @@ class BinaryDPLRJournal:
         if any(x.device != self.root.device for x in (key, value, query)):
             raise ValueError("all draft inputs must be on the root device")
         u, eta, log_w, delta = self.net.writes(key)
-        w = log_w.exp()
-        v = value.transpose(0, 1).contiguous().view(n, 8, 64)
         r = self.net.reads(query)
         if triton is not None and self.root.is_cuda:
             out = self.parts.new_empty(2 * n, 8, 4, 64)
-            opts = dict(num_warps=2, enable_fp_fusion=False)
+            # Split the eight queries across more programs on narrow frontiers.
+            # Once there are four parents, each tile handles both siblings.
+            splits = max(1, 4 // n)
             with torch.cuda.device(self.root.device):
-                _draft_append[(8, 8, n)](
-                    self.root, self.parts, u.contiguous(), eta.contiguous(), w.contiguous(),
-                    delta.contiguous(), v, self.level, 8, **opts,
-                )
-                _draft_read[(8, 8, 4 * n)](
-                    self.root, self.parts, r.permute(0, 3, 1, 2, 4).contiguous(),
-                    out, self.level + 1, 8, **opts,
+                _draft_update_read[(8, 8, n * splits)](
+                    self.root, self.parts, u.contiguous(), eta.contiguous(), log_w.contiguous(),
+                    delta.contiguous(), value, r.permute(0, 3, 1, 2, 4).contiguous(),
+                    out, *value.stride(), self.level, self.level + 1 == self.levels, splits, 8,
+                    num_warps=2, enable_fp_fusion=False,
                 )
         else:
-            out = self._reference(u, eta, w, delta, v, r)
+            v = value.transpose(0, 1).contiguous().view(n, 8, 64)
+            out = self._reference(u, eta, log_w.exp(), delta, v, r)
         self.level += 1
         return out
 
@@ -933,9 +945,10 @@ class BinaryDPLRJournal:
         pred = (u.unsqueeze(-2) @ decayed).squeeze(-2)
         write = eta * u
         erase = write + delta
-        factors = self.parts[n - 1 : 2 * n - 1]
-        for dst, src in zip(factors.unbind(1), (w, write, v, erase, pred), strict=True):
-            dst.copy_(src)
+        if self.level + 1 < self.levels:
+            factors = self.parts[n - 1 : 2 * n - 1]
+            for dst, src in zip(factors.unbind(1), (w, write, v, erase, pred), strict=True):
+                dst.copy_(src)
         state = (decayed + write[..., None] * v.float()[..., None, :]
                  - erase[..., None] * pred[..., None, :]).half()
         queries = r.permute(2, 0, 1, 3, 4).reshape(n, 2, 2, 4, 4, 64)

@@ -184,10 +184,16 @@ unchanged during expansion. The caller chooses and verifies tokens, advances the
 committed cache along the accepted path, then calls `tree.reset(st)` outside graph
 capture to reuse the factor buffer.
 
-For three proposed tokens, root logits supply the first choice. Two write levels
-need three shared parent records. Each stores five FP32 vectors per micro-head,
-so the journal occupies 30 KiB versus 192 KiB for three FP16 state copies.
-Both figures exclude the shared root, KV, metadata and scratch space. Triton
-replays tiles with FP16 rounding after each write. The PyTorch fallback uses
-dense temporaries. Run `uv run pytest -q tests/test_micro_dplr.py -k binary_draft`
+Root logits supply the first choice. For three proposed tokens, the two write
+levels have one and two parents. Only the first update needs a record. The last
+level reads both siblings directly from the updated tiles and discards them.
+Each retained record holds five FP32 vectors per micro-head. For `levels=L`,
+the journal reserves `2**(L - 1) - 1` records, including zero for a single level.
+Stopping early does not resize the buffer.
+
+The three-token journal occupies 10 KiB, down from 30 KiB for all three writes
+or 192 KiB for three FP16 state copies. These figures exclude the shared root,
+KV, metadata and scratch space. Triton fuses each update with its queries and
+rounds to FP16 after each write. The PyTorch fallback uses dense temporaries.
+Run `uv run pytest -q tests/test_micro_dplr.py -k binary_draft`
 to compare against independent, per-branch decode and test CUDA graph replay.

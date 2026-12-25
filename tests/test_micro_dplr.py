@@ -262,13 +262,43 @@ def test_binary_draft_limits():
     with pytest.raises(ValueError, match="FP16"):
         micro_dplr.BinaryDPLRJournal(net, state.float(), levels=2)
     journal = micro_dplr.BinaryDPLRJournal(net, state, levels=2)
-    assert journal.parts.nbytes == 3 * 10 * 1024
+    assert journal.parts.nbytes == 10 * 1024
     with pytest.raises(ValueError, match="eviction"):
         journal.advance(torch.zeros(2, 1, 256), torch.zeros(2, 1, 256), torch.zeros(1, 8, 256))
     for n in (1, 2):
         journal.advance(torch.zeros(2, n, 256), torch.ones(2, n, 256), torch.randn(2 * n, 8, 256))
     with pytest.raises(ValueError, match="capacity"):
         journal.advance(torch.zeros(2, 4, 256), torch.ones(2, 4, 256), torch.randn(8, 8, 256))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_triton)])
+@torch.no_grad()
+def test_binary_draft_terminal_read(device):
+    """Stopping at any level must give the same reads as continuing past it."""
+    torch.manual_seed(37)
+    net = MicroHeadDPLR().to(device).eval()
+    net.d_up.normal_(0, 0.25)
+    net.w_up.normal_(0, 0.1)
+    root = torch.randn(8, 64, 64, device=device, dtype=torch.float16)
+    full = micro_dplr.BinaryDPLRJournal(net, root, levels=6)
+    inputs = []
+    for level in range(6):
+        n = 1 << level
+        inputs.append((
+            torch.randn(2, n, 256, device=device),
+            torch.randn(2, n, 256, device=device),
+            torch.randn(2 * n, 8, 256, device=device),
+        ))
+        expected = full.advance(*inputs[-1])
+        short = micro_dplr.BinaryDPLRJournal(net, root, levels=level + 1)
+        assert short.parts.nbytes == (n - 1) * 10 * 1024
+        short.parts.fill_(torch.nan)
+        for row in inputs:
+            actual = short.advance(*row)
+        assert torch.equal(actual, expected)
+        assert torch.equal(short.parts, full.parts[:n - 1])
+        with pytest.raises(ValueError, match="capacity"):
+            short.advance(*inputs[-1])
 
 
 @requires_triton
@@ -281,8 +311,11 @@ def test_binary_draft_graph_replay():
     root = torch.randn(8, 64, 64, device="cuda", dtype=torch.float16)
     journal = micro_dplr.BinaryDPLRJournal(net, root, levels=2)
     inputs = [
-        (torch.randn(2, n, 256, device="cuda"), torch.randn(2, n, 256, device="cuda"),
-         torch.randn(2 * n, 8, 256, device="cuda"))
+        (
+            torch.randn(2, n, 256, device="cuda"),
+            torch.randn(n, 2, 512, device="cuda").transpose(0, 1)[..., ::2],
+            torch.randn(2 * n, 8, 256, device="cuda"),
+        )
         for n in (1, 2)
     ]
 
